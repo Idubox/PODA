@@ -52,6 +52,22 @@ La comparación con GPT-6 Luna al esfuerzo máximo permite estudiar cómo varía
 | [Tree-sitter](https://github.com/tree-sitter/tree-sitter) y [Serena](https://github.com/oraios/serena) | ¿Cuándo basta analizar un archivo y cuándo se necesita resolver referencias entre archivos? |
 | [Git Trees](https://docs.github.com/en/rest/git/trees) | ¿Cuánto se reduce la descarga al consultar primero el árbol de una revisión autorizada y después solo los archivos pertinentes? |
 
+### Revisión documental del 28 de diciembre de 2026
+
+Según el informe local `docs/poda/code-exploration.md` asociado a [#795](https://github.com/Idubox/PODA/issues/795), Codex consultó los siguientes archivos en HEAD. Las versiones y licencias son las observadas durante esa lectura. Falta fijar los SHA para reproducirla. No se adoptaron dependencias ni se ejecutó código de esos repositorios.
+
+| Proyecto y fuentes | Versión y licencia observadas | Qué aporta y qué omite |
+| --- | --- | --- |
+| [Aider](https://github.com/Aider-AI/aider/blob/HEAD/aider/repomap.py), [versión](https://github.com/Aider-AI/aider/blob/HEAD/aider/__init__.py), [licencia](https://github.com/Aider-AI/aider/blob/HEAD/LICENSE.txt) | 0.86.3.dev, Apache-2.0 | Prioriza definiciones relacionadas en un presupuesto. Las coincidencias de nombres pueden unir símbolos distintos. |
+| [ripgrep](https://github.com/BurntSushi/ripgrep/blob/HEAD/README.md), [manifiesto](https://github.com/BurntSushi/ripgrep/blob/HEAD/Cargo.toml) | 16.0.0, Unlicense o MIT | Recorrido paralelo, filtros, autómatas y optimizaciones de literales con SIMD. Para texto exacto usar semántica de cadena fija. Ignorados, ocultos y binarios pueden quedar fuera. Hay binarios Windows. |
+| [Tree-sitter](https://github.com/tree-sitter/tree-sitter/blob/HEAD/README.md), [manifiesto](https://github.com/tree-sitter/tree-sitter/blob/HEAD/Cargo.toml) | 0.28.0, MIT | Árbol sintáctico concreto incremental, tolerante a errores. Requiere gramática por lenguaje y conservar el árbol para aprovechar cambios. No resuelve por sí mismo importaciones ni tipos. |
+| [ast-grep](https://github.com/ast-grep/ast-grep/blob/HEAD/README.md), [manifiesto](https://github.com/ast-grep/ast-grep/blob/HEAD/Cargo.toml) | 0.51.4, MIT | Patrones de código con metavariables sobre Tree-sitter. Útil para distinguir llamadas de comentarios. Las formas sintácticas alternativas necesitan otros patrones. Aquí solo interesa lectura. |
+| [Serena](https://github.com/oraios/serena/blob/HEAD/src/serena/tools/symbol_tools.py), [descripción](https://github.com/oraios/serena/blob/HEAD/README.md), [manifiesto](https://github.com/oraios/serena/blob/HEAD/pyproject.toml) | 2.1.1.dev0, aplicación GPL-3.0-or-later, SolidLSP MIT, conjunto GPL | Vista general, búsqueda de símbolos, referencias, implementaciones y jerarquía vía servidores de lenguaje. Requiere entorno y servidor adecuados. Un proyecto incompleto reduce la cobertura. No arrancar servidores configurados por un repositorio externo. |
+
+La [documentación de Git Trees](https://docs.github.com/en/rest/git/trees#get-a-tree) confirma los límites de 100.000 entradas y 7 MB en consultas recursivas. Si se indica truncamiento, consultar subárboles por separado antes de concluir que falta un archivo. Queda pendiente medirlo en PODA.
+
+**Decisión provisional.** Mantener TypeScript y comparar primero 15 preguntas de respuesta conocida con lectura directa y selección progresiva de fragmentos. Registrar falsos negativos y coste por respuesta correcta. La comparación de lenguajes es cualitativa. Blood queda pendiente de validación en Windows.
+
 ### Elección del lenguaje
 
 Medir antes el flujo actual de TypeScript. Si la búsqueda o la actualización local domina el tiempo, probar un componente pequeño y opcional. Comparar [Rust](https://docs.rs/tree-sitter/latest/tree_sitter/) como primer candidato y [Go](https://github.com/tree-sitter/go-tree-sitter) como alternativa con la misma entrada y salida. Para [Blood](https://github.com/anomalyco/blood), comprobar primero compilación reproducible, distribución en Windows e integración con el analizador. Ninguna adopción decidida.
