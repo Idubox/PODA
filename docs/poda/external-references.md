@@ -40,6 +40,26 @@ La comparación con GPT-6 Luna al esfuerzo máximo permite estudiar cómo varía
 
 [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent), [Pi](https://github.com/badlogic/pi-mono) y [Codex](https://github.com/openai/codex) aparecen en la frontera de Pareto de la gráfica de Luna consultada. ¿Qué herramientas e instrucciones exponen al modelo y cómo cambia el número de solicitudes por tarea? Fijar versiones antes de atribuir diferencias a una decisión de diseño.
 
+## Exploración de código para idu_do · 2026-12-28
+
+**Propuesta para [#795](https://github.com/Idubox/PODA/issues/795), por investigar.** Ante una pregunta sobre código, entregar el fragmento pertinente con archivo, líneas y revisión. Distinguir un resultado parcial, un índice desactualizado y una búsqueda sin coincidencias. Si faltan datos, indicar qué quedó fuera. Mantener en PODA la autorización por tarea, la revocación y el presupuesto de contexto.
+
+| Referencia | Pregunta para el prototipo |
+| --- | --- |
+| CodeGraph del entorno local | ¿Cuándo basta el índice de símbolos y cuándo hace falta buscar texto literal como `compact_boundary`? Registrar origen y versión antes de comparar. |
+| [Aider](https://aider.chat/docs/repomap.html) | ¿Cómo priorizar definiciones relacionadas dentro del presupuesto de contexto? |
+| [ripgrep](https://github.com/BurntSushi/ripgrep) y [ast-grep](https://github.com/ast-grep/ast-grep) | ¿Qué consultas se resuelven con texto y cuáles requieren estructura sintáctica? |
+| [Tree-sitter](https://github.com/tree-sitter/tree-sitter) y [Serena](https://github.com/oraios/serena) | ¿Cuándo basta analizar un archivo y cuándo se necesita resolver referencias entre archivos? |
+| [Git Trees](https://docs.github.com/en/rest/git/trees) | ¿Cuánto se reduce la descarga al consultar primero el árbol de una revisión autorizada y después solo los archivos pertinentes? |
+
+### Elección del lenguaje
+
+Medir antes el flujo actual de TypeScript. Si la búsqueda o la actualización local domina el tiempo, probar un componente pequeño y opcional. Comparar [Rust](https://docs.rs/tree-sitter/latest/tree_sitter/) como primer candidato y [Go](https://github.com/tree-sitter/go-tree-sitter) como alternativa con la misma entrada y salida. Para [Blood](https://github.com/anomalyco/blood), comprobar primero compilación reproducible, distribución en Windows e integración con el analizador. Ninguna adopción decidida.
+
+Usar las mismas revisiones y respuestas esperadas para símbolos exactos, cadenas, consultas amplias, referencias entre archivos, edición de un archivo y resultados truncados. Separar red de CPU y arranque en frío de consultas con índice listo. Medir aciertos, omisiones silenciosas, caracteres entregados, peticiones externas, latencia mediana y p95, memoria máxima, disco y tiempo de actualización. Probar cancelación, cambio de tarea y revocación durante una lectura, también con caché.
+
+Adoptar un componente adicional solo si mejora el trabajo correcto de extremo a extremo frente al flujo actual, mantiene los permisos y justifica su coste de distribución y mantenimiento. Si domina la red, priorizar la selección de archivos y la reutilización autorizada.
+
 ## Revisión histórica de Borg, Dracula y Batatui · 2026-12-23
 
 Las comparaciones y recomendaciones siguientes corresponden al estado de PODA en esa fecha.
