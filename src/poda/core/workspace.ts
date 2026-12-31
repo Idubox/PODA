@@ -6,10 +6,10 @@
  */
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { redactSecretsInText } from "../../security-scan.js";
 import { KEY_FILE } from "../terminal/manos.js";
-import { fileScope, PRIVATE_FILE } from "../terminal/task-sources.js";
+import { PRIVATE_FILE } from "../terminal/task-sources.js";
 import type { CoreEvidence } from "./contract.js";
 
 export const MAX_READ_LINES = 400;
@@ -49,6 +49,32 @@ export interface Reading {
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 const folded = (path: string): string => (process.platform === "win32" ? path.toLowerCase() : path);
 const slashes = (path: string): string => path.replaceAll("\\", "/");
+const pathKey = (path: string): string => folded(slashes(path)).replace(/\/+$/, "");
+
+/** Where a path leads, also when its last part is gone: a short name or a link among its folders is followed. */
+function resolvedPath(path: string): string {
+	let at = path;
+	const rest: string[] = [];
+	for (let depth = 0; depth < 1024; depth++) {
+		try {
+			const real = realpathSync.native(at);
+			return rest.length === 0 ? real : join(real, ...rest);
+		} catch {
+			const parent = dirname(at);
+			if (parent === at) return path;
+			rest.unshift(basename(at));
+			at = parent;
+		}
+	}
+	return path;
+}
+
+/** Whether a path is the folder or lies inside it, by the names as written. */
+function sameOrInside(folder: string, path: string): boolean {
+	const outer = pathKey(folder);
+	const inner = pathKey(path);
+	return inner === outer || inner.startsWith(outer === "" ? "/" : `${outer}/`);
+}
 
 /** Why a name inside the project is not shown, or null. */
 function hiddenName(name: string): string | null {
@@ -109,7 +135,16 @@ export class Workspace {
 	assertGranted(real?: string): void {
 		const withdrawn = this.#deps.withdrawn();
 		if (withdrawn === null) throw new NotAllowed("PODA no puede leer ahora la tarea, así que no sabe qué retiró el usuario");
-		if (real !== undefined && withdrawn.some((scope) => folded(scope) === folded(fileScope(real)))) throw new NotAllowed("el usuario retiró ese archivo de la tarea");
+		if (real === undefined) return;
+		const targets = [real, resolvedPath(real)];
+		for (const scope of withdrawn) {
+			if (!scope.startsWith("file:")) continue;
+			const written = scope.slice(5);
+			// Bare `file:` withdraws every external file, not the files of the project.
+			if (written === "") continue;
+			const folders = [written, resolvedPath(written)];
+			if (folders.some((folder) => targets.some((path) => sameOrInside(folder, path)))) throw new NotAllowed("el usuario retiró ese archivo de la tarea");
+		}
 	}
 
 	/** Whether what was read of a file may still be used. */
