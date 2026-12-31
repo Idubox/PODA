@@ -33,6 +33,8 @@ export interface CorePlanStart {
 	readonly limits: CorePlanLimits;
 	readonly withdrawn: () => readonly string[] | null;
 	readonly places: Places;
+	/** Its name, when whoever starts it has to know it before. */
+	readonly runId?: string;
 	/** Each time that something of it goes on. */
 	readonly onStep?: () => void;
 }
@@ -89,7 +91,7 @@ const tierOf = (inputs: readonly Done[], own: DataTier | null = null): DataTier 
 export function runPlan(deps: { readonly engine: CoreApiEngine; readonly journalDir?: string }, input: CorePlanStart): CoreRun {
 	const { request, spec, limits } = input;
 	const startedAt = Date.now();
-	const id = newRunId(PLAN_ALIAS);
+	const id = input.runId ?? newRunId(PLAN_ALIAS);
 	const dir = deps.journalDir ?? coreJournalDir();
 	const keys = [...new Set([...input.steps.values()].map((one) => one.key))];
 	/** Of every step: what one of them reads may have the key of another. */

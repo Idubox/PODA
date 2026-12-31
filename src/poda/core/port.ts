@@ -7,11 +7,12 @@
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../terminal/agents.js";
 import type { PodaRunOutcome } from "../terminal/delegations.js";
 import { accountInput, accountOutput } from "../terminal/token-accounting.js";
-import { detectDataFloor } from "../../data-tiers.js";
+import { detectDataFloor, higherTier } from "../../data-tiers.js";
+import type { DataTier } from "../../types.js";
 import { CORE_HARNESS, PLAN_ALIAS, readCoreConfig, type CoreAgentProfile, type CoreConfig } from "./config.js";
 import { unknown, type CoreEvidence, type CoreOutcome, type CorePlan, type CoreRequest, type CoreResult, type CoreRun, type CoreStart } from "./contract.js";
 import { Places } from "./places.js";
-import { noRoom, runPlan, type PlannedStep } from "./plan-runner.js";
+import { noRoom, runPlan, type CorePlanStart, type PlannedStep } from "./plan-runner.js";
 import { PlanError, readPlan, type PlanSpec, type PlanStep } from "./plan-spec.js";
 import { CorePlanner, modelLabel } from "./planner.js";
 
@@ -39,6 +40,10 @@ export interface PodaCoreOptions {
 	readonly withdrawn?: () => readonly string[] | null;
 	/** Where plans keep their record. Another one in tests. */
 	readonly journalDir?: string;
+	/** Who does a plan. By default, here, each step with `engine`. */
+	readonly plans?: (input: CorePlanStart) => CoreRun;
+	/** The least level of data of a project, by what the user set for it and not by what the work says. */
+	readonly floorOf?: (workingDir: string) => DataTier | undefined;
 }
 
 const BROKEN = "core.error";
@@ -53,7 +58,7 @@ export function coreReply(result: CoreResult, model: string): PodaAgentReply {
 	// Nor did one that had no budget for the rest, and what it has is worth reading.
 	const ran = result.started || result.outcome === "finished" || (result.outcome === "incomplete" && result.resolved.alias === PLAN_ALIAS && result.logPath !== undefined);
 	return {
-		ok: result.outcome === "finished" || (ran && result.outcome === "incomplete" && result.text !== ""),
+		ok: !result.unconfirmed && (result.outcome === "finished" || (ran && result.outcome === "incomplete" && result.text !== "")),
 		text: result.text,
 		slot: result.resolved.alias,
 		harness: CORE_HARNESS,
@@ -68,8 +73,8 @@ export function coreReply(result: CoreResult, model: string): PodaAgentReply {
 		...(result.logPath ? { logPath: result.logPath } : {}),
 		delivered: [],
 		runId: ran ? result.runId : null,
-		outcome: ran || result.outcome === "cancelled" ? OUTCOMES[result.outcome] : "not_started",
-		...(result.outcome === "cancelled" ? { stop: "stopped" as const } : {}),
+		outcome: result.unconfirmed ? "unknown" : ran || result.outcome === "cancelled" ? OUTCOMES[result.outcome] : "not_started",
+		...(result.unconfirmed ? { stop: "unconfirmed" as const } : result.outcome === "cancelled" ? { stop: "stopped" as const } : {}),
 		...(result.errorClass ? { errorClass: result.errorClass } : {}),
 		...(result.failureOrigin ? { failureOrigin: result.failureOrigin } : {}),
 		...(result.partial ? { partial: result.partial } : {}),
@@ -86,10 +91,10 @@ function callOf(run: CoreRun, model: string): PodaAgentCall {
 			const { lastActivityAt, activity, signatures, account, reads } = run.snapshot();
 			return { lastActivityAt, activity, signatures, account, tokens: account ? { input: accountInput(account), output: accountOutput(account) } : null, counts: { reads, edits: 0, commands: 0, others: 0 } };
 		},
-		// It works in this process: once `done`, there is nothing left of it to stop.
 		retryStop: async () => {
 			run.cancel();
 			const reply = await done;
+			if (reply.stop === "unconfirmed") return { outcome: (await run.endAgain?.()) === true ? "stopped" : "unconfirmed" };
 			return reply.stop === "stopped" ? { outcome: "stopped" } : { outcome: "finished", reply };
 		},
 	};
@@ -121,15 +126,19 @@ export function withPodaCore(port: PodaAgentPort, options: PodaCoreOptions): Pod
 					...(planLimits ? [{ slot: PLAN_ALIAS, harness: CORE_HARNESS, model: PLAN_MODEL, effort: null, role: "core", canWrite: false, account: null }] : []),
 				]
 			: [{ slot: BROKEN, harness: CORE_HARNESS, model: "sin modelo", effort: null, role: "core", canWrite: false, account: null }];
-	const requestOf = (params: { readonly slot: string; readonly text: string; readonly files: readonly string[]; readonly dataFloor?: "libre" | "normal" | "critico"; readonly workingDir: string; readonly sessionId: string | null; readonly parent?: string }): CoreRequest => ({
-		alias: params.slot,
-		task: params.text,
-		workingDir: params.workingDir,
-		files: params.files,
-		...(params.dataFloor ? { dataFloor: params.dataFloor } : {}),
-		sessionId: params.sessionId,
-		askedBy: params.parent ?? "poda-terminal",
-	});
+	const requestOf = (params: { readonly slot: string; readonly text: string; readonly files: readonly string[]; readonly dataFloor?: "libre" | "normal" | "critico"; readonly workingDir: string; readonly sessionId: string | null; readonly parent?: string }): CoreRequest => {
+		const set = options.floorOf?.(params.workingDir);
+		const floor = set ? higherTier(params.dataFloor, set) : params.dataFloor;
+		return {
+			alias: params.slot,
+			task: params.text,
+			workingDir: params.workingDir,
+			files: params.files,
+			...(floor ? { dataFloor: floor } : {}),
+			sessionId: params.sessionId,
+			askedBy: params.parent ?? "poda-terminal",
+		};
+	};
 	/** What was shown at the beginning of the turn is what may run: a change waits for the next one. */
 	const changedSince = (profile: CoreAgentProfile): string | null =>
 		told.get(profile.alias) === planner.identityOf(profile) ? null : `No inicié ${profile.alias}: su configuración o su clave cambió después de enseñarse. Ahora iría a ${modelLabel(profile)}, en ${new URL(profile.provider.endpoint).host}; eso vale desde el próximo turno.`;
@@ -178,7 +187,8 @@ export function withPodaCore(port: PodaAgentPort, options: PodaCoreOptions): Pod
 			}
 			const each = unknown("cada paso tiene el suyo");
 			const destination = { alias: PLAN_ALIAS, role: "core", engine: "api" as const, fleet: unknown("un plan de PODA Core no es de ninguna flota"), cli: unknown("no usa ninguna CLI"), provider: each, model: each, effort: each, account: each, profileRevision: each };
-			const run = runPlan({ engine: options.engine, ...(options.journalDir ? { journalDir: options.journalDir } : {}) }, { request, plan: { id: spec.hash, destination, ...plan }, spec, steps, limits: planLimits!, withdrawn: options.withdrawn ?? (() => []), places, onStep });
+			const does = options.plans ?? ((input: CorePlanStart) => runPlan({ engine: options.engine, ...(options.journalDir ? { journalDir: options.journalDir } : {}) }, input));
+			const run = does({ request, plan: { id: spec.hash, destination, ...plan }, spec, steps, limits: planLimits!, withdrawn: options.withdrawn ?? (() => []), places, onStep });
 			return callOf(run, PLAN_MODEL);
 		} catch (err) {
 			return refusedCall(PLAN_ALIAS, PLAN_MODEL, planError(err));
@@ -249,7 +259,8 @@ export function withPodaCore(port: PodaAgentPort, options: PodaCoreOptions): Pod
 				free();
 				throw err;
 			}
-			void run.done.then(free, free);
+			// One that nobody could end goes on, and keeps its place until it is gone.
+			void (run.gone ?? run.done).then(free, free);
 			return callOf(run, model);
 		},
 	};

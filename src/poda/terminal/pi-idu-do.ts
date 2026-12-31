@@ -1046,7 +1046,7 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 	const resumed = env.PODA_RESUMED === "1";
 	const taskStore = filePodaTaskStore(env.PODA_DO_CWD || process.cwd());
 	const options: DelegateToolOptions = {
-		port: podaCorePort(port, taskId ? () => taskStore.getTask(taskId) : undefined),
+		port: podaCorePort(port, taskId ? { id: taskId, workingDir: env.PODA_DO_CWD || process.cwd() } : undefined),
 		workingDir: env.PODA_DO_CWD || process.cwd(),
 		clean: env.PODA_DO_CLEAN !== "0",
 		parent: `poda-terminal:${env.PODA_TERMINAL_ID ?? "unknown"}:${env.PODA_TURN_ID ?? "unknown"}`,
