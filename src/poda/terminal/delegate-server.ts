@@ -27,6 +27,8 @@ import { mayExist, PodaLineBuffer } from "./process-kill.js";
 import { pickForRole, type RolePick } from "./role-pick.js";
 import { idupiAgentPort, logEndedWithError, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
 import { within } from "./run-stop.js";
+import { CORE_HARNESS } from "../core/config.js";
+import { podaCorePort } from "../core/index.js";
 import { takeUserInbox, type PodaTakenMessages, type PodaUserInbox } from "./user-inbox.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictArmarioShadow, predictSkills, predictSkillsShadow, readArmario, recordArmario, type ArmarioPrediction, type ArmarioRecord, type ArmarioShadow } from "./armario.js";
 import { ARMARIO_FAILED, ArmarioBroker, readArmarioRequests, textOfResult, type ArmarioBrokerSpec, type ArmarioRequest } from "./armario-broker.js";
@@ -1146,7 +1148,8 @@ async function quotaAdvisoryLines(options: DelegateToolOptions, agents: readonly
 			canWrite: agent.canWrite,
 			...(account ? { accountKey: group ?? account } : {}),
 			// It may be spending the very quota that ran out: never offered as the alternative.
-			...(account && !group ? { allowed: false } : {}),
+			// Nor one paid by API: only the user decides to spend there.
+			...((account && !group) || agent.harness === CORE_HARNESS ? { allowed: false } : {}),
 			...(reading ? { windows: reading.windows, capturedAt: reading.at, ...(reading.resets ? { resetsAt: reading.resets } : {}), ...(reading.balance ? { balanceRemaining: reading.balance.remaining, balanceUnit: reading.balance.unit } : {}) } : {}),
 		};
 	});
@@ -4904,7 +4907,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		input: process.stdin,
 		output: process.stdout,
 		options: {
-			port: idupiAgentPort(),
+			port: podaCorePort(idupiAgentPort(), taskId ? () => taskStore.getTask(taskId) : undefined),
 			workingDir,
 			clean: process.env.PODA_DO_CLEAN !== "0",
 			parent,

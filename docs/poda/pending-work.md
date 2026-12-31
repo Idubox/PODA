@@ -20,6 +20,15 @@ Al día del 2026-12-25. Cada uno se aborda por separado y ninguno está empezado
 | Revisión voluntaria de secretos en datos antiguos | Diseñada | Decidir si se implementa; no se ha tocado ningún dato |
 | Respuestas de un servidor MCP que habla directamente con el agente | Límite conocido | PODA no pasa por ahí: solo se evita dándole esas herramientas mediante el armario |
 
+**PODA Core (2026-12-30), experimental y apagado por defecto:** #883 y #884 están en dos PR encima de la serie de la 2.6.0. Qué hace y sus límites, en [poda-core.md](poda-core.md).
+
+| Trabajo que deja | Estado | Qué falta |
+| --- | --- | --- |
+| Una petición real a un proveedor | Sin hacer | Permiso para gastar, un proveedor y su clave |
+| Leer Norma y ARTEX, que cita el plan | Sin permiso de lectura | `/fuentes permitir …` con cada dirección |
+| Reanudar desde `idu_do` | Hecho solo en el motor | Decidir cómo se pide |
+| Costo y cuota de estas cuentas | No se miden | Un precio por modelo y de dónde leerlo |
+
 ### Defectos conocidos que esperan a la siguiente versión (2026-12-29)
 
 Ninguno pierde trabajo. Los tres primeros son límites de la protección y no solo molestias: PODA no conoce todas las formas de decir algo, ni todos los nombres que un servidor puede dar a la misma fuente.
