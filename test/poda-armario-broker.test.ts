@@ -68,7 +68,7 @@ process.stdin.on("data", (chunk) => {
 process.stdin.on("end", () => process.exit(0));
 `;
 
-test("armario: how to start a user's MCP server is read from each CLI's configuration, with Engram read-only and no URL servers", () => {
+test("armario: how to start a user's MCP server is read from each CLI's configuration, with Engram read-only and URL servers represented", () => {
 	const box = sandbox();
 	try {
 		mkdirSync(join(box.homeDir, ".pi", "agent"), { recursive: true });
@@ -84,14 +84,14 @@ test("armario: how to start a user's MCP server is read from each CLI's configur
 		assert.deepEqual(resolveWorkerMcpLaunch("pi", "engram", home)?.args.slice(0, 1), ["mcp"]);
 		assert.match(resolveWorkerMcpLaunch("pi", "engram", home)!.args[1]!, /^--tools=/, "Engram starts with its read-only tools");
 		assert.deepEqual(resolveWorkerMcpLaunch("pi", "engram", { ...home, allowEngramWrite: true })?.args, ["mcp"]);
-		assert.equal(resolveWorkerMcpLaunch("pi", "remote", home), null, "a URL server is not started by command");
+		assert.deepEqual(resolveWorkerMcpLaunch("pi", "remote", home), { command: "", args: [], url: "https://x" }, "a URL server is represented, not started by command");
 		assert.equal(resolveWorkerMcpLaunch("pi", "idu-pi", home), null, "idu-pi is never handed to a worker");
 		assert.equal(resolveWorkerMcpLaunch("pi", "fleet", home), null, "nor under another name");
 		assert.match(resolveWorkerMcpLaunch("pi", "memory", home)!.args.join(" "), /^mcp --tools=mem_search/, "Engram under another name starts read-only");
 		assert.equal(resolveWorkerMcpLaunch("pi", "off", home), null, "a server the user turned off is not started");
 		assert.ok(!listWorkerMcpOffer("pi", home).includes("off"));
 		assert.deepEqual(resolveWorkerMcpLaunch("opencode", "codegraph", home), { command: "codegraph", args: ["serve"], env: { B: "2" } });
-		assert.equal(resolveWorkerMcpLaunch("opencode", "context7", home), null);
+		assert.deepEqual(resolveWorkerMcpLaunch("opencode", "context7", home), { command: "", args: [], url: "https://y" });
 		assert.deepEqual(resolveWorkerMcpLaunch("codex", "node_repl", home), { command: "node", args: ["repl.js"], cwd: "C:/r" });
 		assert.deepEqual(resolveWorkerMcpLaunch("claude", "blender", home), { command: "uvx", args: ["blender-mcp"] });
 		// Engram started through a wrapper: read-only starts Engram itself, because the wrapper's arguments are what it replaces.
