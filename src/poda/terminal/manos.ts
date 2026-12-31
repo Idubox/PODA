@@ -1114,6 +1114,7 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 		if (released) return;
 		if (stopState.closed && stopState.confirmed) {
 			releaseTesting();
+			cleanupRunTmp(runId);
 			if (retryTimer) {
 				clearTimeout(retryTimer);
 				retryTimer = null;
@@ -1192,9 +1193,13 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 			};
 			// All that was seen of the test is gone and its output is still open: something that it started, and that nobody saw, holds the
 			// other end. That is no confirmed stop. It is not waited for either: it stays open, and when it closes nothing is left.
+			const letGo = (): void => {
+				for (const output of [child.stdout, child.stderr]) (output as { unref?: () => void } | null)?.unref?.();
+				child.unref();
+			};
 			const leaveOpen = (): void => {
 				treeStopped = false;
-				for (const output of [child.stdout, child.stderr]) (output as { unref?: () => void } | null)?.unref?.();
+				letGo();
 				finish({ code: exit?.code ?? null, error: "something that it started still holds its output" });
 			};
 			const stopIsOver = (): void => {
@@ -1237,16 +1242,19 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 			};
 			const giveUp = (): void => {
 				if (treeStopped && exit) return leaveOpen();
-				child.stdout?.destroy();
-				child.stderr?.destroy();
+				// Its output is not closed from here: Node would then say that nobody holds it, which is what tells that something is left.
+				letGo();
 				treeStopped = false;
 				finish({ code: null, error: "process tree did not close after being stopped" });
 			};
+			// One stop is enough: what asked for it first is what ended the test.
 			const onAbort = (): void => {
+				if (killCheck) return;
 				aborted = true;
 				kill();
 			};
 			const timer = setTimeout(() => {
+				if (killCheck) return;
 				timedOut = true;
 				kill();
 			}, timeoutMs);
@@ -1255,7 +1263,9 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 			else signal?.addEventListener("abort", onAbort, { once: true });
 			child.stdout?.on("data", (chunk: Buffer) => append("out", chunk));
 			child.stderr?.on("data", (chunk: Buffer) => append("err", chunk));
-			child.once("error", (err) => {
+			child.on("error", (err) => {
+				// Once it has started, this says that an order to end it failed: neither that it did not start nor that it is over.
+				if (child.pid !== undefined) return;
 				startFailed = true;
 				finish({ code: null, error: err.message });
 			});

@@ -154,10 +154,10 @@ test("decideServer: capability by resolved package and URL, never by name", (t) 
 	assert.equal(decideServer(sources, { ...codegraph, args: [real.cli, "serve"] }, workDir).use, "suspend", "not the MCP arguments");
 	assert.equal(decideServer(sources, { ...codegraph, env: { CODEGRAPH_HOME: dir } }, workDir).use, "suspend", "env changes scope");
 	assert.equal(decideServer(sources, { ...codegraph, cwd: join(dir, "other") }, workDir).use, "suspend", "other cwd changes scope");
-	// Through a codegraph.cmd shim the real package is still proven.
+	// Through a codegraph.cmd shim the real package is still proven. Only Windows starts one: elsewhere it proves nothing.
 	const cmd = join(dir, "codegraph.cmd");
 	writeFileSync(cmd, `@echo off\r\n"%_prog%" "%~dp0${real.cli.slice(dir.length + 1).replace(/\\/g, "\\")}" %*\r\n`, "utf8");
-	assert.equal(decideServer(sources, { command: cmd, args: ["serve", "--mcp"] }, workDir).use, "keep");
+	assert.equal(decideServer(sources, { command: cmd, args: ["serve", "--mcp"] }, workDir).use, process.platform === "win32" ? "keep" : "suspend", "codegraph.cmd");
 
 	// Inside the folder of the real one, and of another package: what counts is its own.
 	const nested = writePackageServer(join(dir, "real", "node_modules", "other"), "other");

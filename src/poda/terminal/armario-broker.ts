@@ -12,7 +12,7 @@ import { unwrapCmdExecutable } from "../../cmdline.js";
 import { redactSecretsDeep, redactSecretsInText, scanFileContent } from "../../security-scan.js";
 import { resolveWorkerMcpLaunch, type WorkerMcpLaunch } from "../../worker-capsule.js";
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
-import { killProcessTreeAsync } from "./process-kill.js";
+import { killChildTreeAsync } from "./process-kill.js";
 import { confineProjectPath, decideServer, isCodegraphLaunch, sourceGuard, suspensionMessage, type ServerDecision, type SourceGuard } from "./source-isolation.js";
 import { checkedMochilaServerLaunch, mochilaItemFor } from "./mochila.js";
 
@@ -377,9 +377,7 @@ export class McpChild {
 		} catch {
 			// Already gone.
 		}
-		if (this.proc.exitCode === null && this.proc.signalCode === null) {
-			await killProcessTreeAsync(this.proc.pid);
-		}
+		await killChildTreeAsync(this.proc);
 		let timer: NodeJS.Timeout | undefined;
 		await Promise.race([this.gone, new Promise<void>((done) => (timer = setTimeout(done, STOP_GRACE_MS)))]);
 		if (timer) clearTimeout(timer);

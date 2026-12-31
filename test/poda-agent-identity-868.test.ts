@@ -805,7 +805,34 @@ test("872 C: a stop that takes long to answer is waited for, and not said to be 
 	assert.equal(testing.count, 0);
 });
 
-test("872 C: a stop is not confirmed while something that the test started holds its output, and it is once that is gone", async (t) => {
+test("872 C: an order to end the test that fails is not a test that did not start, and its deadline does not stop it twice", async (t) => {
+	const { dir } = testProject(t);
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { longer: "node -e \"setTimeout(()=>{},60000)\"" } }));
+	approveTest(dir, "longer", process.env.IDU_HOME!);
+	const testing = { count: 0 };
+	const controller = new AbortController();
+	let asked = 0;
+	const running = runManosAction("test", { action: "test", run: "longer" }, {
+		workingDir: dir,
+		manos: true,
+		testing,
+		testTimeoutMs: 600,
+		stopTree: async (child) => {
+			asked++;
+			// As Node says that Windows did not let it end a process: twice, since it may be asked for again.
+			for (let n = 0; n < 2; n++) child.emit("error", Object.assign(new Error("kill EPERM"), { code: "EPERM" }));
+			await new Promise((resolve) => setTimeout(resolve, 1_200));
+			return killChildTreeAsync(child);
+		},
+	}, controller.signal);
+	setTimeout(() => controller.abort(), 80);
+	const reply = await running;
+	assert.equal(reply.outcome, "cancelled", reply.text);
+	assert.equal(asked, 1);
+	assert.equal(testing.count, 0);
+});
+
+for (const atOnce of [true, false]) test(`872 C: a stop is not confirmed while something that the test started holds its output, and it is once that is gone (${atOnce ? "what was seen ended at the first try" : "at a later one"})`, { timeout: 90_000 }, async (t) => {
 	const { dir } = testProject(t);
 	const pidFile = join(dir, "stranger.pid");
 	// It outlives the test and keeps its output open, as one does that was born while the tree was being ended and that nobody saw.
@@ -821,6 +848,7 @@ test("872 C: a stop is not confirmed while something that the test started holds
 	const controller = new AbortController();
 	let held = 0;
 	let stranger = 0;
+	let asked = 0;
 	try {
 		const running = runManosAction("test", { action: "test", run: "held" }, {
 			workingDir: dir,
@@ -829,9 +857,10 @@ test("872 C: a stop is not confirmed while something that the test started holds
 			testTimeoutMs: 60_000,
 			// All that was seen of the test is ended, and confirmed; this one was not seen.
 			stopTree: async (child) => {
+				if (++asked > 1) return true;
 				process.kill(held, "SIGKILL");
 				child.kill("SIGKILL");
-				return true;
+				return atOnce;
 			},
 		}, controller.signal);
 		const until = Date.now() + 20_000;
@@ -846,6 +875,10 @@ test("872 C: a stop is not confirmed while something that the test started holds
 		assert.equal(reply.outcome, "uncertain", reply.text);
 		assert.match(reply.text, /stop not confirmed/);
 		assert.doesNotThrow(() => process.kill(stranger, 0), "it is still there");
+		// Asked again, all that was seen is gone: its output still says that something is left.
+		for (const until = Date.now() + 20_000; asked < 3 && Date.now() < until; ) await new Promise((resolve) => setTimeout(resolve, 25));
+		assert.ok(asked >= 3, "it was asked again");
+		await new Promise((resolve) => setTimeout(resolve, 200));
 		assert.equal(testing.count, 1, "nobody writes while it may be at work");
 		process.kill(stranger, "SIGKILL");
 		stranger = 0;
