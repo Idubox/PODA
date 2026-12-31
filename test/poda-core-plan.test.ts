@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { apiEngine } from "../src/poda/core/api-engine.js";
+import { apiEngine, claimsOf, unreadQuotes } from "../src/poda/core/api-engine.js";
 import { PlanBudget } from "../src/poda/core/budget.js";
 import type { ModelAnswer, ModelRequest } from "../src/poda/core/chat-provider.js";
 import { CORE_LIMITS, CORE_PLAN_LIMITS, type CoreAgentProfile, type CoreConfig, type CorePlanLimits } from "../src/poda/core/config.js";
@@ -155,8 +155,10 @@ test("the order in which they end does not change the result, and no more work a
 	}
 	// The limit of the agent also holds, whatever the plan allows.
 	most = 0;
-	await bench(where, scripts, { agents: [profile({ limits: { ...CORE_LIMITS, maxAtOnce: 1 } })], plan: { maxAtOnce: 4 } }).done(plan);
+	const one = await bench(where, scripts, { agents: [profile({ limits: { ...CORE_LIMITS, maxAtOnce: 1 } })], plan: { maxAtOnce: 4 } }).done(plan);
 	assert.equal(most, 1);
+	assert.equal(one.outcome, "finished", "and it waits for its place, instead of leaving any out");
+	assert.match(one.text, /dato 1[\s\S]*dato 2[\s\S]*dato 3[\s\S]*dato 4/);
 });
 
 test("a plan that cannot be done as it is written is refused before anything is spent", async (t) => {
@@ -294,7 +296,8 @@ test("stopping a plan stops all its steps, starts no other and leaves another pr
 	const where = folder(t);
 	const other = folder(t);
 	let asked = 0;
-	const hangs: Turn = (request) => (asked++, waitsForStop(request));
+	let hanging = true;
+	const hangs: Turn = (request) => (asked++, hanging ? waitsForStop(request) : says("a vale 1 (src/a.ts:1)"));
 	const mine = bench(where, { ...WHOLE_SCRIPTS, "lector-uno": [hangs], "lector-dos": [hangs] });
 	let free = (): void => {};
 	const held = new Promise<void>((next) => (free = next));
@@ -309,9 +312,30 @@ test("stopping a plan stops all its steps, starts no other and leaves another pr
 	assert.match(reply.text, /- revisa .*cancelado · no llegó a empezar/);
 	free();
 	assert.equal((await theirCall.done).outcome, "finished");
-	// And its places are free again.
-	const again = await mine.port.send.call(null, { slot: READER, text: "x", sessionId: null, clean: true, workingDir: where.root, onProgress: () => {}, contextFiles: [] } as never).done;
-	assert.match(again.text, /nadie ha visto todavía/, "refused for having no plan, and not for having no place");
+	// And its places are free again, all of them.
+	hanging = false;
+	const again = await Promise.all(Array.from({ length: CORE_LIMITS.maxAtOnce }, () => alone(mine.port, where, "lector-uno").done));
+	for (const one of again) assert.match(one.text, /a vale 1/);
+});
+
+/** Asks one agent, without a plan. */
+function alone(port: PodaAgentPort, where: Place, text: string): PodaAgentCall {
+	const shown = port.resolveProfile!({ slot: READER, task: text, files: [], workingDir: where.root });
+	if ("error" in shown) throw new Error(shown.error);
+	return port.send({ slot: READER, text, sessionId: null, clean: true, workingDir: where.root, onProgress: () => {}, contextFiles: [] });
+}
+
+test("an engine that cannot even start leaves its place free", async (t) => {
+	const where = folder(t);
+	let broken = true;
+	const wrap = (engine: CoreApiEngine): CoreApiEngine => (input) => {
+		if (broken) throw new Error("disco lleno");
+		return engine(input);
+	};
+	const { port } = bench(where, { solo: looks("src/a.ts", "a vale 1 (src/a.ts:1)") }, { wrap });
+	for (let time = 0; time <= CORE_LIMITS.maxAtOnce; time++) assert.throws(() => alone(port, where, "solo"), /disco lleno/);
+	broken = false;
+	assert.equal((await alone(port, where, "solo").done).outcome, "finished");
 });
 
 test("a plan out of time stops and says what it has", async (t) => {
@@ -474,7 +498,113 @@ test("going on does not spend beyond the total of the plan, and says so", async 
 	assert.equal(second.seen.length, 0);
 	assert.match(reply.text, /- revisa .*no quedaba presupuesto/);
 	assert.match(reply.text, /Presupuesto: 60\.000 de 60\.000 tokens/);
-	assert.notEqual(reply.outcome, "finished");
+	assert.deepEqual([reply.outcome, reply.ok, reply.runId?.startsWith("CORE-")], ["incomplete", true, true], "it asked nobody, but it did go on and it has something to say");
+});
+
+test("a step that will not be done keeps no budget from the others", async (t) => {
+	const where = folder(t);
+	const steps = [{ id: "r1", agent: READER, need: "nada" }, { id: "r3", agent: READER, need: "otro" }, { id: "r2", agent: READER, need: "otro", after: ["r1"] }];
+	const reply = await bench(where, { nada: [says("", { account: null })], otro: looks("src/b.ts", "b (src/b.ts:1)") }, { plan: { maxTokens: 36_000, maxAtOnce: 1 } }).done({ steps });
+	assert.match(reply.text, /- r2 .*r1 no dejó nada/);
+	const given = readFileSync(join(where.logs, `${reply.runId}.jsonl`), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { kind: string; step?: string; tokens?: number }).filter((one) => one.kind === "step_started");
+	assert.deepEqual(given.map((one) => [one.step, one.tokens]), [["r1", 12_000], ["r3", 24_000]], "r3 is given what r2 will not need");
+});
+
+test("lines are quoted by the whole name of their file, in any order and of any length", async (t) => {
+	const at = (path: string, from: number, to: number) => ({ path, from, to, sha256: "" });
+	const long = "src/mi nota.ts";
+	assert.deepEqual(unreadQuotes("dice X en src/mi nota.ts:450", [at(long, 1, 1)]), ["src/mi nota.ts:450"]);
+	assert.deepEqual(unreadQuotes("dice X en mi nota.ts:450", [at(long, 450, 450)]), []);
+	assert.deepEqual(unreadQuotes("src/foo_bar.ts:3 y bar.ts:99", [at("src/foo_bar.ts", 1, 9)]), ["bar.ts:99"]);
+	assert.deepEqual(unreadQuotes("src/a.ts:20-10", [at("src/a.ts", 10, 12)]), ["src/a.ts:20-10"]);
+	assert.deepEqual(unreadQuotes("src/a.ts:20-10", [at("src/a.ts", 15, 20), at("src/a.ts", 1, 14)]), []);
+	assert.deepEqual(unreadQuotes("src/a.ts:1-9000", [at("src/a.ts", 1, 8_999)]), ["src/a.ts:1-9000"]);
+	assert.deepEqual(unreadQuotes("src/a.ts:0, ./src/a.ts:2 y src/a.ts:1,5-9", [at("src/a.ts", 1, 6)]), ["src/a.ts:0", "src/a.ts:5-9"]);
+	assert.deepEqual(unreadQuotes("index.ts:1", [at("a/index.ts", 1, 1), at("b/index.ts", 1, 1)]), ["index.ts:1"], "which of the two is not known");
+	assert.deepEqual(claimsOf("Mira src/a.ts. Y src/a.ts.map, no; tampoco otro/src/a.ts", ["src/a.ts"]), [{ path: "src/a.ts" }]);
+
+	const where = folder(t);
+	writeFileSync(join(where.root, "src", "mi nota.ts"), "dato\n".repeat(500));
+	const part = (path: string, from: number, to: number): ModelAnswer => says("", { finish: "tools", calls: [{ id: "p", name: "read", args: JSON.stringify({ path, from, to }) }] });
+	const steps = [{ id: "uno", agent: READER, need: "lector" }, { id: "revisa", kind: "audit", agent: AUDITOR, need: "auditor", after: ["uno"] }];
+	for (const [from, said, outcome] of [[1, /solo en parte: revisa no leyó src\/mi nota\.ts:450/, "incomplete"], [450, /uno: sin defectos/, "finished"]] as const) {
+		const reply = await bench(where, { lector: [part(long, 440, 460), says("dice dato en src/mi nota.ts:450")], auditor: [part(long, from, from), says(CLEAN)] }).done({ steps });
+		assert.match(reply.text, said);
+		assert.equal(reply.outcome, outcome);
+	}
+});
+
+test("of several audits of the same, one that did not end leaves it unchecked", async (t) => {
+	const where = folder(t);
+	const steps = [{ id: "uno", agent: READER, need: "lector-uno" }, { id: "r1", kind: "audit", agent: AUDITOR, need: "auditor", after: ["uno"] }, { id: "r2", kind: "audit", agent: AUDITOR, need: "roto", after: ["uno"] }];
+	const reply = await bench(where, { ...WHOLE_SCRIPTS, roto: [new Error("se fue la luz")] }).done({ steps });
+	assert.match(reply.text, /- uno: la revisión de r2 no terminó/);
+	assert.equal(reply.outcome, "incomplete");
+});
+
+test("what is said of delicate data does not go to a provider that may see less than who said it", async (t) => {
+	const where = folder(t);
+	const scripts = { ...WHOLE_SCRIPTS, "lector-uno": looks("src/a.ts", "la contraseña de la cuenta se escribe en src/a.ts:1") };
+	const weaker = bench(where, scripts, { agents: [profile({ provider: { name: "propio", dataTier: "critico" } }), profile({ alias: AUDITOR, model: "modelo-b" })] });
+	const reply = await weaker.done(WHOLE);
+	assert.ok(!weaker.seen.some((one) => one.step === "auditor"));
+	assert.match(reply.text, /- revisa .*rechazado · no se hizo: recibiría lo que dijo junta/);
+	// Between two that may see the same, what one was let read is not hidden from the other.
+	assert.ok((await bench(where, scripts).done(WHOLE)).text.includes("- uno: sin defectos según revisa"));
+});
+
+test("going on believes no record that is not whole or does not agree with the other", async (t) => {
+	type Row = Record<string, any>;
+	const rewrite = (path: string, change: (rows: Row[]) => Row[]): void => {
+		const rows = readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Row);
+		writeFileSync(path, `${change(rows).map((row) => JSON.stringify(row)).join("\n")}\n`);
+	};
+	const each = (kind: string, change: (row: Row) => Row, step?: string) => (rows: Row[]): Row[] => rows.map((row) => (row.kind === kind && (step === undefined || row.step === step) ? change(row) : row));
+	const steps = WHOLE.steps.slice(0, 3);
+	const goOn = async (inStep: ((rows: Row[]) => Row[]) | null, inPlan: ((rows: Row[]) => Row[]) | null): Promise<{ readonly reply: PodaAgentReply; readonly again: readonly string[] }> => {
+		const where = folder(t);
+		const first = await bench(where, WHOLE_SCRIPTS).done({ steps });
+		assert.equal(first.outcome, "finished");
+		const plan = join(where.logs, `${first.runId}.jsonl`);
+		const uno = readFileSync(plan, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Row).find((row) => row.kind === "step_started" && row.step === "uno")!;
+		if (inStep) rewrite(join(where.logs, `${uno.runId}.jsonl`), inStep);
+		if (inPlan) rewrite(plan, inPlan);
+		const second = bench(where, WHOLE_SCRIPTS);
+		return { reply: await second.done({ steps, resume: first.runId }), again: [...new Set(second.seen.map((one) => one.step))] };
+	};
+	assert.deepEqual((await goOn(null, null)).again, [], "as it was left, nothing is done again");
+	const doubtful: readonly [string, ((rows: Row[]) => Row[]) | null, ((rows: Row[]) => Row[]) | null][] = [
+		["it did not finish", each("ended", (row) => ({ ...row, outcome: "incomplete" })), null],
+		["of another folder", each("header", (row) => ({ ...row, workingDir: "/otra" })), null],
+		["with another configuration", each("header", (row) => ({ ...row, revision: "otra" })), null],
+		["less than nothing pending", each("header", (row) => ({ ...row, pending: -1 })), null],
+		["an answer without its shape", each("model_answer", (row) => ({ ...row, answer: { text: 1 } })), null],
+		["a line that is nothing", (rows) => [...rows, null as never], null],
+		["it looked at nothing", (rows) => rows.filter((row) => row.kind !== "tool_done"), null],
+		["it read another thing", null, each("step_ended", (row) => ({ ...row, evidence: [] }), "uno")],
+		["it said another thing", null, each("step_ended", (row) => ({ ...row, text: "inventado (src/a.ts:1)" }), "uno")],
+	];
+	for (const [name, inStep, inPlan] of doubtful) {
+		const { reply, again } = await goOn(inStep, inPlan);
+		assert.deepEqual([reply.outcome, again], ["finished", ["lector-uno"]], name);
+		assert.ok(!reply.text.includes("inventado"), name);
+	}
+	const union = await goOn(null, each("step_ended", (row) => ({ ...row, text: "inventado" }), "junta"));
+	assert.deepEqual([union.again, union.reply.text.includes("inventado"), union.reply.text.includes("a vale 1")], [[], false, true], "a union is made again of what it joins");
+	const impossible: readonly [string, (rows: Row[]) => Row[]][] = [
+		["of another run", each("plan", (row) => ({ ...row, runId: "CORE-20260101000000-core.plan-00000000" }))],
+		["it goes on after its end", (rows) => [...rows, rows.find((row) => row.kind === "step_ended")!]],
+		["a step ends twice", (rows) => rows.flatMap((row) => (row.kind === "step_ended" && row.step === "uno" ? [row, row] : [row]))],
+		["a step starts twice", (rows) => rows.flatMap((row) => (row.kind === "step_started" && row.step === "uno" ? [row, row] : [row]))],
+		["a step ends without starting", (rows) => rows.filter((row) => row.kind !== "step_started" || row.step !== "uno")],
+		["lines that no file has", each("step_ended", (row) => ({ ...row, evidence: row.evidence.map((one: Row) => ({ ...one, from: 0 })) }), "uno")],
+		["a step without a name", each("plan", (row) => ({ ...row, steps: [...row.steps, { id: null }] }))],
+	];
+	for (const [name, inPlan] of impossible) {
+		const { reply, again } = await goOn(null, inPlan);
+		assert.match(reply.text, /No puedo seguir ese plan/, name);
+		assert.deepEqual(again, [], name);
+	}
 });
 
 test("going on looks again also for what was not found, and takes nothing from a plan given other files", async (t) => {

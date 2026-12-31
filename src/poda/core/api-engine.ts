@@ -88,28 +88,66 @@ function argsOf(call: ToolCall): Record<string, unknown> {
 	return value as Record<string, unknown>;
 }
 
-/** The places of files that a text names as `src/a.ts:12` or `src/a.ts:12-20`, once each. */
-export function quotesOf(text: string): readonly { readonly path: string; readonly from: number; readonly to: number }[] {
-	const quotes = new Set([...text.matchAll(/(?<![\w/.:-])((?:[\w@+.-]+\/)*[\w@+-][\w@+.-]*\.[A-Za-z]\w{0,9}):(\d{1,7})(?:-(\d{1,7}))?/g)].map(([, path, from, to]) => JSON.stringify({ path, from: Number(from), to: Number(to ?? from) })));
-	return [...quotes].map((quote) => JSON.parse(quote) as { path: string; from: number; to: number });
+/** A place that a text gives as its proof: some lines, or a whole file that it only names. */
+export interface Claim {
+	readonly path: string;
+	readonly lines?: readonly [number, number];
+}
+export const claimLabel = ({ path, lines }: Claim): string => (lines ? `${path}:${lines[0]}${lines[1] === lines[0] ? "" : `-${lines[1]}`}` : path);
+
+const WORD = String.raw`\p{L}\p{N}_`;
+const LINES = String.raw`:(\d{1,7}(?:[-–]\d{1,7})?(?:,\d{1,7}(?:[-–]\d{1,7})?)*)`;
+/** What looks like `src/a.ts:12`, `src/a.ts:12-20` or `src/a.ts:12,30-31`. */
+const QUOTE = new RegExp(`(?<![${WORD}/.:-])((?:[${WORD}@+.-]+/)*[${WORD}@+-][${WORD}@+.-]*\\.[A-Za-z]\\w{0,9})${LINES}`, "gu");
+
+/**
+ * The places that a text gives, once each and in its order. The files that were read go first, by the whole of their name and the longest one
+ * first: a name may have spaces, and its end may be the name of another. By its name alone counts too, when only one is called so.
+ */
+export function claimsOf(text: string, read: Iterable<string>): readonly Claim[] {
+	const files = new Set(read);
+	const names = new Map<string, string | null>([...files].map((path) => [path, path]));
+	for (const path of files) {
+		const name = path.slice(path.lastIndexOf("/") + 1);
+		if (!files.has(name)) names.set(name, names.has(name) ? null : path);
+	}
+	const found: { readonly at: number; readonly claim: Claim }[] = [];
+	const add = (at: number, path: string, places: string): void => {
+		for (const place of places.split(",")) {
+			const [from, to] = place.split(/[-–]/).map(Number);
+			found.push({ at, claim: { path, lines: [from!, to ?? from!] } });
+		}
+	};
+	let rest = text.replace(new RegExp(`(?<![${WORD}/.-])\\./`, "gu"), "");
+	for (const [name, path] of [...names].sort(([a], [b]) => b.length - a.length)) {
+		if (path === null || !rest.includes(name)) continue;
+		const whole = new RegExp(`(?<![${WORD}/.@+-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![${WORD}/-]|\\.[${WORD}])(?:${LINES})?`, "gu");
+		rest = rest.replace(whole, (said: string, places: string | undefined, at: number) => {
+			if (places !== undefined) add(at, path, places);
+			else if (name === path) found.push({ at, claim: { path } });
+			// As long as it was: the place of what follows does not change.
+			return " ".repeat(said.length);
+		});
+	}
+	for (const quote of rest.matchAll(QUOTE)) add(quote.index, quote[1]!, quote[2]!);
+	const exact = new Set(found.filter(({ claim }) => claim.lines).map(({ claim }) => claim.path));
+	const claims = found.sort((a, b) => a.at - b.at).map(({ claim }) => claim).filter((claim) => claim.lines || !exact.has(claim.path));
+	return [...new Map(claims.map((claim) => [claimLabel(claim), claim])).values()];
 }
 
-/** The file that a quote means among those that were read: that very path or, by its name alone, the only one called so. Otherwise, what it says. */
-export function quotedFile(path: string, read: ReadonlySet<string>): string {
-	if (read.has(path) || path.includes("/")) return path;
-	const ends = [...read].filter((one) => one.endsWith(`/${path}`));
-	return ends.length === 1 ? ends[0]! : path;
+/** Whether what was read of a file has all those lines, also when they are given the other way round. */
+export function covers(seen: readonly CoreEvidence[], [one, other]: readonly [number, number]): boolean {
+	let next = Math.min(one, other);
+	if (next < 1) return false;
+	for (const { from, to } of [...seen].sort((a, b) => a.from - b.from)) if (from <= next) next = Math.max(next, to + 1);
+	return next > Math.max(one, other);
 }
 
 /** Lines that the answer quotes and that were not given to the model. */
 export function unreadQuotes(text: string, evidence: readonly CoreEvidence[]): string[] {
-	const read = new Set(evidence.map((one) => one.path));
-	return quotesOf(text).flatMap(({ path, from, to }) => {
-		const file = quotedFile(path, read);
-		const seen = evidence.filter((one) => one.path === file);
-		for (let line = from; line <= Math.min(to, from + 5_000); line++) if (!seen.some((one) => one.from <= line && line <= one.to)) return [`${path}:${from}${to === from ? "" : `-${to}`}`];
-		return [];
-	});
+	return claimsOf(text, evidence.map((one) => one.path))
+		.filter(({ path, lines }) => lines && !covers(evidence.filter((one) => one.path === path), lines))
+		.map(claimLabel);
 }
 
 /** Where it read, once each and joined: what is asked to be checked is where it was, not how many times it looked. */
@@ -140,13 +178,26 @@ const useTool = async (workspace: Workspace, call: ToolCall, signal: AbortSignal
 	return call.name === "search" ? await workspace.search(args.text, args.path, signal) : workspace.read(args.path, args.from, args.to);
 };
 
+/** A run as somebody else wrote it down: what its own record has to say too. */
+export interface ToldRun {
+	readonly runId: string;
+	readonly revision: string;
+	readonly workingDir: string;
+	readonly text: string;
+	readonly evidence: readonly CoreEvidence[];
+	/** It only concluded: it looked at nothing. */
+	readonly closing: boolean;
+}
+
 /**
- * What an earlier run looked at and would not find the same now, also what it looked for in vain; null when its record is not there. Done
- * again, and not by its lines alone: something new to be found changes none of those that were.
+ * What an earlier run looked at and would not find the same now, also what it looked for in vain; null when its record is not there or does
+ * not say what was told of it. Done again, and not by its lines alone: something new to be found changes none of those that were.
+ * `onTime`: throws when there is no time or will to go on.
  */
-export async function changedReadings(runId: string, dir: string, workspace: Workspace, signal: AbortSignal): Promise<string[] | null> {
-	const earlier = readJournal(runId, dir);
-	if (!earlier) return null;
+export async function changedReadings(told: ToldRun, dir: string, workspace: Workspace, signal: AbortSignal, onTime: () => Promise<void>): Promise<string[] | null> {
+	const earlier = readJournal(told.runId, dir);
+	if (!earlier?.finished || earlier.revision !== told.revision || earlier.workingDir !== told.workingDir || earlier.answers.at(-1)?.text !== told.text) return null;
+	if ((earlier.evidence.size === 0) !== told.closing || JSON.stringify([...earlier.evidence.values()].flat()) !== JSON.stringify(told.evidence)) return null;
 	const changed: string[] = [];
 	const looked = new Set<string>();
 	for (const [index, answer] of earlier.answers.entries()) {
@@ -154,6 +205,7 @@ export async function changedReadings(runId: string, dir: string, workspace: Wor
 			const signature = `${call.name}\0${canonical(call.args)}`;
 			if (looked.has(signature)) continue;
 			looked.add(signature);
+			await onTime();
 			const was = earlier.evidence.get(`${index + 1}:${call.id}`);
 			let now: readonly CoreEvidence[] | undefined;
 			try {
@@ -373,11 +425,12 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 					answer = await provider({ model: profile.model, effort: profile.effort, messages, tools: why || input.closing ? [] : TOOLS, maxAnswerTokens: limits.maxAnswerTokens, signal: controller.signal });
 				} catch (err) {
 					if (!(err instanceof ProviderError)) throw err;
-					inFlight = false;
-					emit({ kind: "model_failed", request: name, uncertain: err.uncertain });
-					// It never left, or it was refused: that one cost nothing.
+					// It never left, or it was refused: that one cost nothing. Known before it is written, which may fail too.
 					if (!err.sent && turn === 1) sent = false;
 					if (err.uncertain) accountPartial = true;
+					inFlight = err.uncertain;
+					emit({ kind: "model_failed", request: name, uncertain: err.uncertain });
+					inFlight = false;
 					return ended(err.uncertain ? "uncertain" : "failed", `${err.message}${err.uncertain ? " La petición pudo cobrarse, así que no la repetí." : ""}`, { errorClass: err.errorClass, failureOrigin: err.failureOrigin, ...partialOf(err.partial || written) });
 				}
 				inFlight = false;

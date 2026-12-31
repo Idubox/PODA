@@ -1,6 +1,6 @@
 # PODA Core: un agente propio que lee por API
 
-**Experimental y apagado por defecto** (#883 y #884). No forma parte de la 2.6.0. Solo se ha probado con proveedores simulados: que funcione con el simulador no demuestra que funcione con uno real.
+**Experimental y apagado por defecto** (#883, #884 y la primera parte de #885). No forma parte de la 2.6.0. Solo se ha probado con proveedores simulados: que funcione con el simulador no demuestra que funcione con uno real.
 
 ## Qué es
 
@@ -50,6 +50,57 @@ Pide «que `core.lectura` busque dónde se define…». Antes de gastar, la list
 - **Leído de verdad:** archivos y líneas que recibió.
 - **Citas sin leer:** líneas que nombra y no llegó a ver.
 
+## Planes de varios pasos
+
+Para un encargo que se reparte entre varios: dos leen, otro lo comprueba y otro lo resume. Es un segundo interruptor. Sin `"plan": {}` en `poda-core.json` hay agentes, pero no planes.
+
+El orquestador escribe el plan y lo manda a `core.plan`. PODA no decide pasos, no los añade y no los repite sola.
+
+```json
+{
+  "steps": [
+    { "id": "entrada", "agent": "core.lectura", "need": "Dónde entra una petición y qué la valida" },
+    { "id": "salida", "agent": "core.lectura", "need": "Quién escribe la respuesta" },
+    { "id": "junta", "kind": "join", "after": ["entrada", "salida"] },
+    { "id": "revisa", "kind": "audit", "agent": "core.auditor", "need": "Comprueba las dos partes", "after": ["junta"] },
+    { "id": "resume", "kind": "summary", "agent": "core.lectura", "need": "Explica el recorrido en diez líneas", "after": ["junta", "revisa"] }
+  ]
+}
+```
+
+| Paso | Qué hace | Lee archivos |
+| --- | --- | --- |
+| `read` (si no se pone `kind`) | Busca y responde | Sí |
+| `join` | PODA junta los resultados, sin modelo ni gasto | No |
+| `audit` | Comprueba en los archivos lo que dicen otros pasos | Sí |
+| `summary` | Concluye con lo que recibe, en una petición | No |
+
+Antes de gastar se comprueba el plan entero: 12 pasos como mucho, sin esperas en círculo, agentes que existen, nivel de datos y sitio en el presupuesto. Si un paso no puede hacerse, no empieza ninguno.
+
+**El presupuesto es uno para todo el plan.** Por defecto son 400.000 tokens, 15 minutos y 2 pasos a la vez. Para cada paso que comprueba o concluye se apartan 40.000, que los lectores no pueden usar. Se cambia en `plan` con `maxTokens`, `maxMs`, `maxAtOnce` y `reserveTokens`. La respuesta dice lo gastado, y qué parte se cuenta por su máximo porque el proveedor no dio la cifra.
+
+**Una revisión cuenta solo por lo que abrió.** PODA compara lo que cita cada parte con lo que el auditor leyó de verdad, y dice una de estas cosas:
+
+- sin defectos;
+- con observaciones;
+- solo en parte, con lo que el auditor no leyó;
+- la revisión no terminó, aunque otra de la misma parte sí lo hiciera;
+- ya no vale, porque un archivo cambió después;
+- nadie lo revisó.
+
+Salvo en el primer caso y en el último, el plan consta como incompleto. También avisa si revisó el mismo modelo que hizo el trabajo.
+
+**Lo leído viaja con el texto.** Si un paso recibe lo que otro sacó de un archivo que su proveedor no puede ver, no se hace, aunque haya pasos en medio. Tampoco si lo que otro escribió habla de claves, pagos o datos personales y quien lo escribió podía ver datos más delicados que él.
+
+**Un plan cortado se puede seguir.** Se manda el mismo plan con `"resume": "CORE-…"`, el identificador que da la respuesta. PODA vuelve a mirar lo que miró cada paso terminado: si encuentra lo mismo, lo conserva sin pagarlo otra vez; si no, lo repite con todo lo que dependía de él. También lo repite si el registro del plan y el del paso no dicen lo mismo. Si el registro del plan está dañado, no lo sigue. Lo gastado antes sigue contando.
+
+Límites de los planes:
+
+- Si se sigue dos veces a la vez el mismo plan, cada una lleva su propia cuenta.
+- Si aparece un archivo nuevo mientras el plan trabaja, las búsquedas ya hechas no se repiten. Solo se nota al seguirlo.
+- Que una cita se haya leído no demuestra que lo que se dice de ella sea cierto: eso depende del auditor.
+- Que un texto hable de datos delicados se decide por sus palabras. Puede rechazar uno inofensivo, y no reconoce uno que no las use.
+
 ## Qué garantiza
 
 - **Apagado no cambia nada.** `withPodaCore` devuelve el mismo objeto que recibió. Encendido, las llamadas a una CLI pasan con sus mismos argumentos.
@@ -68,7 +119,7 @@ Pide «que `core.lectura` busque dónde se define…». Antes de gastar, la list
 - `/limite` y `/cuota` no miden estas cuentas, y no se calcula su costo en dinero.
 - La pantalla no enseña el detalle de una ejecución de PODA Core, solo su progreso y su resultado.
 - Escribir a `core.lectura` desde la pantalla no funciona: solo se llega por `idu_do`.
-- Reanudar está hecho y probado en el motor, pero `idu_do` todavía no lo pide.
+- Un plan se puede seguir desde `idu_do`. Un agente suelto no: está hecho y probado en el motor, pero `idu_do` todavía no lo pide.
 - No recibe habilidades, instrucciones del proyecto ni servidores MCP.
 - Codex puede no pasar la variable de la clave al servidor de PODA. En ese caso se dice que falta.
 - La búsqueda es de texto literal y no mira en `node_modules`, `dist` y carpetas parecidas. Dice siempre qué no miró.
@@ -89,6 +140,11 @@ Todo vive en `src/poda/core/`. El resto de PODA solo lo conoce en dos sitios, do
 | `chat-provider.ts` | Una petición al modelo y su respuesta por partes |
 | `journal.ts` | El registro de cada ejecución. Guarda rutas, líneas y huellas, no el texto de los archivos |
 | `api-engine.ts` | El ciclo: pedir, comprobar, leer y concluir |
+| `plan-spec.ts` | Leer un plan y rechazar el que no se puede hacer |
+| `plan-runner.ts` | Hacer los pasos en su orden y decir qué quedó comprobado |
+| `budget.ts` | Los tokens de un plan: lo apartado, lo prestado y lo gastado |
+| `places.ts` | Cuántos trabajos tiene cada agente a la vez |
+| `plan-journal.ts` | El registro de un plan, para poder seguirlo |
 
 ### Decisiones
 
@@ -113,6 +169,6 @@ Sale de leer los adaptadores, no de ejecutarlas con cuentas reales. Los detalles
 
 ## Probarlo
 
-`test/poda-core-contract.test.ts` y `test/poda-core-engine.test.ts`. La segunda levanta un servidor en este equipo y recorre el camino completo desde `idu_do`: respuesta en trozos, cortada o ilegible, error, redirección, cancelación, límite y reanudación.
+`test/poda-core-contract.test.ts`, `test/poda-core-engine.test.ts` y, para los planes, `test/poda-core-plan.test.ts`. La segunda levanta un servidor en este equipo y recorre el camino completo desde `idu_do`: respuesta en trozos, cortada o ilegible, error, redirección, cancelación, límite y reanudación.
 
 Falta, y necesita permiso para gastar: una petición real a un proveedor.

@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TokenAccount } from "../terminal/token-accounting.js";
 import type { CoreEvidence, CoreOutcome } from "./contract.js";
-import { coreJournalDir, RunLog, RUN_ID } from "./journal.js";
+import { coreJournalDir, isCount, isPlace, isRecord, RunLog, RUN_ID } from "./journal.js";
 import type { StepKind } from "./plan-spec.js";
 
 export interface PlanHeader {
@@ -74,9 +74,6 @@ export interface EarlierPlan {
 	readonly outcome: CoreOutcome | null;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-const isCount = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
-const isPlace = (value: unknown): value is CoreEvidence => isRecord(value) && typeof value.path === "string" && Number.isInteger(value.from) && Number.isInteger(value.to) && typeof value.sha256 === "string";
 const OUTCOMES: ReadonlySet<unknown> = new Set<CoreOutcome>(["finished", "incomplete", "failed", "refused", "cancelled", "uncertain"]);
 const isTexts = (value: unknown): boolean => value === undefined || (Array.isArray(value) && value.every((one) => typeof one === "string"));
 
@@ -85,7 +82,7 @@ function isWhole(entry: Record<string, unknown>, steps: ReadonlySet<unknown>): b
 	if (entry.kind === "plan_ended") return OUTCOMES.has(entry.outcome);
 	if (!steps.has(entry.step)) return false;
 	if (entry.kind === "step_started") return typeof entry.runId === "string" && isCount(entry.tokens);
-	return entry.kind === "step_ended" && OUTCOMES.has(entry.outcome) && typeof entry.text === "string" && Array.isArray(entry.evidence) && entry.evidence.every(isPlace) && isCount(entry.spent) && typeof entry.measured === "boolean" && (entry.runId === null || typeof entry.runId === "string") && (entry.model === null || typeof entry.model === "string") && isTexts(entry.unread);
+	return entry.kind === "step_ended" && OUTCOMES.has(entry.outcome) && typeof entry.text === "string" && Array.isArray(entry.evidence) && entry.evidence.every(isPlace) && isCount(entry.spent) && typeof entry.measured === "boolean" && (entry.runId === null || typeof entry.runId === "string") && (entry.model === null || typeof entry.model === "string") && isTexts(entry.unread) && (entry.from === undefined || typeof entry.from === "string");
 }
 
 /** A plan as its record tells it, or null when it is not there or cannot be trusted. A last line cut by a sudden end is left out. */
@@ -105,15 +102,22 @@ export function readPlanJournal(runId: string, dir = coreJournalDir()): EarlierP
 		}
 	}
 	const [header, ...rest] = entries;
-	if (header?.kind !== "plan" || !Array.isArray(header.steps) || !isRecord(header.revisions) || !isCount(header.before?.measured) || !isCount(header.before.assumed)) return null;
+	if (header?.kind !== "plan" || header.runId !== runId || !Array.isArray(header.steps) || !isRecord(header.revisions) || !isCount(header.before?.measured) || !isCount(header.before.assumed)) return null;
 	const steps = new Set<unknown>(header.steps.map((step) => step?.id));
+	if (steps.size !== header.steps.length || ![...steps].every((id) => typeof id === "string")) return null;
 	if (!rest.every((entry) => isRecord(entry) && isWhole(entry, steps))) return null;
 	const ended = new Map<string, StepEnded>();
 	const cut = new Map<string, StepStarted>();
 	let outcome: CoreOutcome | null = null;
 	for (const entry of rest) {
-		if (entry.kind === "step_started") cut.set(entry.step, entry);
-		else if (entry.kind === "step_ended") {
+		// In an order that no plan writes, what it says that was spent or done is not to be believed.
+		if (outcome !== null) return null;
+		if (entry.kind === "step_started") {
+			if (cut.has(entry.step) || ended.has(entry.step)) return null;
+			cut.set(entry.step, entry);
+		} else if (entry.kind === "step_ended") {
+			const started = cut.get(entry.step)?.runId ?? null;
+			if (ended.has(entry.step) || started !== (entry.from === undefined ? entry.runId : null)) return null;
 			cut.delete(entry.step);
 			ended.set(entry.step, entry);
 		} else if (entry.kind === "plan_ended") outcome = entry.outcome;

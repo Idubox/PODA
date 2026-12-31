@@ -50,9 +50,10 @@ const OUTCOMES: Readonly<Record<CoreOutcome, PodaRunOutcome>> = { finished: "fin
 export function coreReply(result: CoreResult, model: string): PodaAgentReply {
 	const { account } = result;
 	// A plan that goes on may find all of it done: it asked nobody for anything, and it did end.
-	const ran = result.started || result.outcome === "finished";
+	// Nor did one that had no budget for the rest, and what it has is worth reading.
+	const ran = result.started || result.outcome === "finished" || (result.outcome === "incomplete" && result.resolved.alias === PLAN_ALIAS && result.logPath !== undefined);
 	return {
-		ok: result.outcome === "finished" || (result.outcome === "incomplete" && result.text !== ""),
+		ok: result.outcome === "finished" || (ran && result.outcome === "incomplete" && result.text !== ""),
 		text: result.text,
 		slot: result.resolved.alias,
 		harness: CORE_HARNESS,
@@ -233,15 +234,21 @@ export function withPodaCore(port: PodaAgentPort, options: PodaCoreOptions): Pod
 			const model = modelLabel(taken.profile);
 			const { alias } = taken.profile;
 			if (!places.take(alias, taken.profile.limits.maxAtOnce)) return refusedCall(params.slot, model, `No inicié ${alias}: ya tiene ${places.busy(alias)} trabajos en marcha, que es su límite.`);
-			const run = options.engine({
-				request: requestOf({ ...params, files: params.contextFiles ?? [] }),
-				plan: taken.plan,
-				profile: taken.profile,
-				key: taken.key,
-				withdrawn: options.withdrawn ?? (() => []),
-				onEvent: news,
-			});
 			const free = (): void => places.free(alias);
+			let run: CoreRun;
+			try {
+				run = options.engine({
+					request: requestOf({ ...params, files: params.contextFiles ?? [] }),
+					plan: taken.plan,
+					profile: taken.profile,
+					key: taken.key,
+					withdrawn: options.withdrawn ?? (() => []),
+					onEvent: news,
+				});
+			} catch (err) {
+				free();
+				throw err;
+			}
 			void run.done.then(free, free);
 			return callOf(run, model);
 		},

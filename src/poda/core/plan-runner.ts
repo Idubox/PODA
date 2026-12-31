@@ -4,7 +4,9 @@
  */
 import { AUDIT_COMPLETE } from "../terminal/learning.js";
 import { accountInput, accountOutput, type TokenAccount } from "../terminal/token-accounting.js";
-import { addAccounts, changedReadings, placesOf, quotedFile, quotesOf, refusedBy } from "./api-engine.js";
+import { detectDataFloor, higherTier, isBelowTier } from "../../data-tiers.js";
+import type { DataTier } from "../../types.js";
+import { addAccounts, changedReadings, claimLabel, claimsOf, covers, placesOf, refusedBy } from "./api-engine.js";
 import { PlanBudget } from "./budget.js";
 import { PLAN_ALIAS, shortHash, type CoreAgentProfile, type CorePlanLimits } from "./config.js";
 import { unknown, type CoreEvidence, type CoreOutcome, type CorePlan, type CoreRequest, type CoreResult, type CoreRun } from "./contract.js";
@@ -73,13 +75,16 @@ interface Done {
 	readonly sources: readonly CoreEvidence[];
 	/** The steps whose words these are: a `join` has those of others. */
 	readonly parts: readonly string[];
+	/** The most delicate data that its words may have, by who wrote them; null when nobody did. */
+	readonly tier: DataTier | null;
 	readonly model: string | null;
 	readonly note: string;
 	readonly unread?: readonly string[];
 	readonly kept?: boolean;
 }
 const union = (lists: readonly (readonly CoreEvidence[])[]): readonly CoreEvidence[] => [...new Map(lists.flat().map((one) => [JSON.stringify([one.path, one.from, one.to, one.sha256]), one])).values()];
-const nothing = (step: PlanStep, outcome: CoreOutcome, note: string): Done => ({ step, outcome, text: "", read: [], sources: [], parts: [step.id], model: null, note });
+const nothing = (step: PlanStep, outcome: CoreOutcome, note: string): Done => ({ step, outcome, text: "", read: [], sources: [], parts: [step.id], tier: null, model: null, note });
+const tierOf = (inputs: readonly Done[], own: DataTier | null = null): DataTier | null => inputs.reduce((most, one) => (one.tier === null ? most : higherTier(most ?? undefined, one.tier)), own);
 
 export function runPlan(deps: { readonly engine: CoreApiEngine; readonly journalDir?: string }, input: CorePlanStart): CoreRun {
 	const { request, spec, limits } = input;
@@ -121,35 +126,47 @@ export function runPlan(deps: { readonly engine: CoreApiEngine; readonly journal
 	};
 	const notDone = (step: PlanStep, why: string, outcome: CoreOutcome = "failed"): void => settle(nothing(step, outcome, `no se hizo: ${why}`));
 
-	const join = (step: PlanStep, inputs: readonly Done[]): void => {
+	const joined = (step: PlanStep, inputs: readonly Done[]): Done => {
 		const missing = inputs.filter((one) => !one.text).map((one) => one.step.id);
-		settle({
+		return {
 			step,
 			outcome: inputs.every((one) => one.outcome === "finished") ? "finished" : "incomplete",
 			text: inputs.filter((one) => one.text).map((one) => `### ${one.step.id}${one.outcome === "finished" ? "" : " (incompleto)"}\n${one.text}`).join("\n\n"),
 			read: [],
 			sources: union(inputs.map((one) => one.sources)),
 			parts: [...new Set(inputs.flatMap((one) => (one.text ? one.parts : [])))],
+			tier: tierOf(inputs),
 			model: null,
 			note: missing.length > 0 ? `falta lo de ${missing.join(", ")}` : "",
-		});
+		};
+	};
+
+	const inputsOf = (step: PlanStep): readonly Done[] => step.after.map((one) => done.get(one)!);
+	/** Ends a step that needs nobody: it only joins, it has nothing to work with or its provider may not see it. False when it has to be done. */
+	const settledAlone = (step: PlanStep): boolean => {
+		const inputs = inputsOf(step);
+		const empty = inputs.filter((one) => !one.text);
+		// Who joins, checks or concludes does it with what there is, and says what is missing; a reader was asked to start from all of it.
+		if (step.kind === "read" ? empty.length > 0 : empty.length === inputs.length) return notDone(step, `${empty.map((one) => one.step.id).join(", ")} no dejó nada con lo que trabajar`), true;
+		if (step.kind === "join") return settle(joined(step, inputs)), true;
+		// What others read goes now to this one's provider, that may not be allowed to see it.
+		const { profile } = input.steps.get(step.id)!;
+		const refuses = refusedBy(profile);
+		const refused = [...new Set(inputs.flatMap((one) => one.sources.map((place) => place.path)))].filter((path) => refuses(path) !== null);
+		if (refused.length > 0) return notDone(step, `recibiría lo leído en ${refused.slice(0, 5).join(", ")}, y su proveedor no puede ver esos datos`, "refused"), true;
+		// Neither what was said by somebody who may see more, when it is of what this one may not: the name of a file does not tell it.
+		const own = profile.provider.dataTier;
+		const delicate = inputs.filter((one) => one.tier !== null && isBelowTier(own, one.tier) && isBelowTier(own, detectDataFloor({ task: one.text }).tier));
+		if (delicate.length > 0) return notDone(step, `recibiría lo que dijo ${delicate.map((one) => one.step.id).join(", ")}, que habla de datos que su proveedor no puede ver`, "refused"), true;
+		return false;
 	};
 
 	/** True when the step started or was settled without starting; false when it has to wait for something of another one. */
 	const begin = (step: PlanStep): boolean => {
-		const inputs = step.after.map((one) => done.get(one)!);
-		const empty = inputs.filter((one) => !one.text);
-		// Who joins, checks or concludes does it with what there is, and says what is missing; a reader was asked to start from all of it.
-		if (step.kind === "read" ? empty.length > 0 : empty.length === inputs.length) return notDone(step, `${empty.map((one) => one.step.id).join(", ")} no dejó nada con lo que trabajar`), true;
-		if (step.kind === "join") return join(step, inputs), true;
 		if (running.size >= limits.maxAtOnce) return false;
 		const { plan, profile, key } = input.steps.get(step.id)!;
-		const given = inputs.filter((one) => one.text);
+		const given = inputsOf(step).filter((one) => one.text);
 		const inherited = union(given.map((one) => one.sources));
-		// What others read goes now to this one's provider, that may not be allowed to see it.
-		const refuses = refusedBy(profile);
-		const refused = [...new Set(inherited.map((one) => one.path))].filter((path) => refuses(path) !== null);
-		if (refused.length > 0) return notDone(step, `recibiría lo leído en ${refused.slice(0, 5).join(", ")}, y su proveedor no puede ver esos datos`, "refused"), true;
 		const waiting = spec.steps.filter((one) => !done.has(one.id) && !running.has(one.id));
 		const readers = waiting.filter((one) => one.kind === "read" && one !== step);
 		const part = budget.offer(step.id, profile.limits.maxTokens, leastFor(step, profile), readers.map((one) => leastFor(one, input.steps.get(one.id)!.profile)));
@@ -202,7 +219,7 @@ export function runPlan(deps: { readonly engine: CoreApiEngine; readonly journal
 			for (const note of result.notes) notes.push(`${step.id}: ${note}`);
 			const text = result.outcome === "finished" || result.outcome === "incomplete" ? hide(result.answer ?? "") : "";
 			const model = `${profile.provider.name}/${result.observed.model.known ? result.observed.model.value : profile.model}`;
-			settle({ step, outcome: result.outcome, text, read: result.evidence, sources: union([inherited, result.evidence]), parts: [step.id], model, note: text ? "" : hide(result.text).slice(0, 300), ...(text && result.unread ? { unread: result.unread } : {}) }, runId, result.account, spent, figure !== null);
+			settle({ step, outcome: result.outcome, text, read: result.evidence, sources: union([inherited, result.evidence]), parts: [step.id], tier: tierOf(given, profile.provider.dataTier), model, note: text ? "" : hide(result.text).slice(0, 300), ...(text && result.unread ? { unread: result.unread } : {}) }, runId, result.account, spent, figure !== null);
 		};
 		const crashed = (err: unknown): void => {
 			broken ??= err;
@@ -245,29 +262,39 @@ export function runPlan(deps: { readonly engine: CoreApiEngine; readonly journal
 
 	/** Takes from an earlier run what it finished, as long as looking again finds the same and all that it came from is taken too. */
 	const keep = async (earlier: EarlierPlan): Promise<void> => {
+		const onTime = async (): Promise<void> => {
+			// So that a stop is heard among many readings.
+			await new Promise((next) => setImmediate(next));
+			if (timeLeft() <= 0) halt("time");
+			halted.signal.throwIfAborted();
+		};
+		const again = { note: "de la ejecución anterior", kept: true };
 		for (const step of spec.steps) {
-			const was = earlier.ended.get(step.id);
-			const inputs = step.after.map((one) => done.get(one));
-			if (!was || was.outcome !== "finished" || !was.text || !inputs.every((one) => one?.kept)) continue;
-			if (step.kind !== "join") {
-				const workspace = new Workspace({ root: request.workingDir, withdrawn: input.withdrawn, hide, refuses: refusedBy(input.steps.get(step.id)!.profile) });
-				let changed: string[] | null;
-				try {
-					changed = was.runId === null ? null : await changedReadings(was.runId, dir, workspace, halted.signal);
-				} catch (err) {
-					if (stop !== null) return;
-					throw err;
-				}
-				if (changed === null || changed.length > 0) {
-					notes.push(`${step.id}: se repite, porque ${changed ? `ya no da lo mismo ${changed.slice(0, 5).join(", ")}` : "no está su registro"}`);
-					continue;
-				}
-			}
-			const before = inputs as readonly Done[];
-			const parts = step.kind === "join" ? [...new Set(before.flatMap((one) => one.parts))] : [step.id];
-			settle({ step, outcome: "finished", text: was.text, read: was.evidence, sources: union([...before.map((one) => one.sources), was.evidence]), parts, model: was.model, note: "de la ejecución anterior", ...(was.unread ? { unread: was.unread } : {}), kept: true }, was.runId, null, 0, true, spec.resume!);
 			if (timeLeft() <= 0) halt("time");
 			if (stop !== null) return;
+			const was = earlier.ended.get(step.id);
+			if (!was || was.outcome !== "finished" || !was.text || !step.after.every((one) => done.get(one)?.kept)) continue;
+			const inputs = inputsOf(step);
+			if (step.kind === "join") {
+				// Made again of what it joins, and not believed.
+				settle({ ...joined(step, inputs), ...again }, null, null, 0, true, spec.resume!);
+				continue;
+			}
+			const { profile } = input.steps.get(step.id)!;
+			const workspace = new Workspace({ root: request.workingDir, withdrawn: input.withdrawn, hide, refuses: refusedBy(profile) });
+			let changed: string[] | null;
+			try {
+				const told = was.runId === null ? null : { runId: was.runId, revision: profile.revision, workingDir: request.workingDir, text: was.text, evidence: was.evidence, closing: step.kind === "summary" };
+				changed = told && (await changedReadings(told, dir, workspace, halted.signal, onTime));
+			} catch (err) {
+				if (stop !== null) return;
+				throw err;
+			}
+			if (changed === null || changed.length > 0) {
+				notes.push(`${step.id}: se repite, porque ${changed ? `ya no da lo mismo ${changed.slice(0, 5).join(", ")}` : "su registro no está o no dice lo mismo"}`);
+				continue;
+			}
+			settle({ step, outcome: "finished", text: was.text, read: was.evidence, sources: union([...inputs.map((one) => one.sources), was.evidence]), parts: [step.id], tier: tierOf(inputs, profile.provider.dataTier), model: was.model, ...(was.unread ? { unread: was.unread } : {}), ...again }, was.runId, null, 0, true, spec.resume!);
 		}
 	};
 
@@ -291,15 +318,13 @@ export function runPlan(deps: { readonly engine: CoreApiEngine; readonly journal
 		journal = new PlanJournal(id, dir, hide);
 		journal.add({ kind: "plan", runId: id, resumes: spec.resume, plan: print, workingDir: request.workingDir, revisions, before, steps: spec.steps.map(({ id: step, kind, agent, after }) => ({ id: step, kind, agent, after })) });
 		if (earlier) await keep(earlier);
-		while (done.size < spec.steps.length && stop === null) {
-			let some = false;
-			for (const step of spec.steps) {
-				// The clock cannot ring while something is read: it is looked at too.
-				if (timeLeft() <= 0) halt("time");
-				if (stop !== null) break;
-				if (!done.has(step.id) && !running.has(step.id) && step.after.every((one) => done.has(one)) && begin(step)) some = true;
-			}
-			if (some || stop !== null) continue;
+		while (done.size < spec.steps.length) {
+			// The clock cannot ring while something is read: it is looked at too.
+			if (timeLeft() <= 0) halt("time");
+			if (stop !== null) break;
+			const ready = spec.steps.filter((step) => !done.has(step.id) && !running.has(step.id) && step.after.every((one) => done.has(one)));
+			// First, and until there are no more, those that need nobody: one that will not be done must not keep budget from the others.
+			if (ready.some(settledAlone) || ready.some(begin)) continue;
 			const place = input.places.wait();
 			await Promise.race([stopped, place.freed, ...[...running.values()].map((one) => one.over)]);
 			place.leave();
@@ -368,18 +393,6 @@ export function runPlan(deps: { readonly engine: CoreApiEngine; readonly journal
 	};
 }
 
-/** The places that a text gives as its proof, each with the file that it means: lines, or a whole file that it only names. */
-function claimsOf(one: Done): readonly { readonly path: string; readonly from?: number; readonly to?: number }[] {
-	const known = new Set(one.sources.map((place) => place.path));
-	const named = [...known].filter((path) => one.text.includes(path));
-	const quoted = quotesOf(one.text).flatMap(({ path, from, to }) => {
-		const file = quotedFile(path, known);
-		// The end of a longer name that is there whole, as one with spaces: it is asked for by that name.
-		return !known.has(file) && named.some((other) => other.endsWith(path)) ? [] : [{ path: file, from, to }];
-	});
-	return [...quoted, ...named.filter((path) => !quoted.some((quote) => quote.path === path)).map((path) => ({ path }))];
-}
-
 /** Whether what a step said was checked, and by whom. `open`: it was to be checked and in the end it is not. */
 function reviewOf(one: Done, audits: readonly Done[], all: readonly Done[], workspace: Workspace): { readonly said: string; readonly open: boolean } {
 	const names = (list: readonly Done[]): string => list.map((audit) => audit.step.id).join(", ");
@@ -391,19 +404,18 @@ function reviewOf(one: Done, audits: readonly Done[], all: readonly Done[], work
 	const wrong = mine.filter((audit) => audit.text && audit.text.trim() !== AUDIT_COMPLETE);
 	if (wrong.length > 0) return { said: `con observaciones de ${names(wrong)}`, open: true };
 	const clean = mine.filter(isClean);
-	if (clean.length === 0) return { said: `la revisión de ${names(mine)} no terminó`, open: true };
+	// One that was asked for and did not end may be the one that would have found something.
+	if (clean.length < mine.length) return { said: `la revisión de ${names(mine.filter((audit) => !isClean(audit)))} no terminó`, open: true };
 	// Several may check it by parts: what counts is what they looked at together, and that it is still so.
 	const seen = clean.flatMap((audit) => audit.read);
 	const since = workspace.changed(seen);
 	if (since.length > 0) return { said: `${some(since)} cambió después de la revisión de ${names(clean)}: ya no vale`, open: true };
-	const claims = claimsOf(one);
+	const claims = claimsOf(one.text, one.sources.map((place) => place.path));
 	if (claims.length === 0) return { said: `${names(clean)} no puso pegas, pero no cita ningún archivo que comprobar`, open: true };
-	const unseen = claims.filter(({ path, from, to }) => {
+	const unseen = claims.filter(({ path, lines }) => {
 		const there = seen.filter((place) => place.path === path);
-		if (from === undefined || to === undefined) return there.length === 0;
-		for (let line = from; line <= Math.min(to, from + 5_000); line++) if (!there.some((place) => place.from <= line && line <= place.to)) return true;
-		return false;
+		return lines ? !covers(there, lines) : there.length === 0;
 	});
-	if (unseen.length > 0) return { said: `solo en parte: ${names(clean)} no leyó ${some(unseen.map(({ path, from }) => (from === undefined ? path : `${path}:${from}`)))}`, open: true };
+	if (unseen.length > 0) return { said: `solo en parte: ${names(clean)} no leyó ${some(unseen.map(claimLabel))}`, open: true };
 	return { said: `sin defectos según ${names(clean)}`, open: false };
 }
