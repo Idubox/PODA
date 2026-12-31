@@ -15,6 +15,7 @@ import { Places } from "./places.js";
 import { noRoom, runPlan, type CorePlanStart, type PlannedStep } from "./plan-runner.js";
 import { PlanError, readPlan, type PlanSpec, type PlanStep } from "./plan-spec.js";
 import { CorePlanner, modelLabel } from "./planner.js";
+import { watchTree } from "./tree-seen.js";
 
 export interface CoreApiStart extends CoreStart {
 	readonly profile: CoreAgentProfile;
@@ -210,6 +211,8 @@ export function withPodaCore(port: PodaAgentPort, options: PodaCoreOptions): Pod
 		},
 		...(setModel ? { setModel: (params: Parameters<typeof setModel>[0]) => (isCore(params.slot) ? notHere() : setModel(params)) } : {}),
 		...(configureAgent ? { configureAgent: (params: Parameters<typeof configureAgent>[0]) => (isCore(params.slot) ? notHere() : configureAgent(params)) } : {}),
+		// Of a CLI too: with one of the two ways looked at and the other not, nothing could be said of both.
+		...(config.state === "on" ? { watch: watchTree } : {}),
 		...(pingModel ? { pingModel: (params: Parameters<typeof pingModel>[0]) => (params.harness === CORE_HARNESS ? notHere() : pingModel(params)) } : {}),
 		resolveProfile: (params) => {
 			if (!isCore(params.slot)) return resolveProfile ? resolveProfile(params) : {};

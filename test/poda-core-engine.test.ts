@@ -3,7 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { addAccounts, apiEngine, unreadQuotes } from "../src/poda/core/api-engine.js";
 import { chatAccount, chatProvider, chatUsage, ProviderError, type ModelAnswer, type ModelProvider, type ModelRequest, type ToolCall } from "../src/poda/core/chat-provider.js";
@@ -159,6 +159,42 @@ test("what the user takes away is not read, and stops an agent that already had 
 	}
 });
 
+test("a withdrawal reaches a file or a folder by whichever of its names is written", async (t) => {
+	const where = folder(t);
+	const alias = join(dirname(where.root), "acceso");
+	symlinkSync(where.root, alias, process.platform === "win32" ? "junction" : "dir");
+	const realScope = fileScope(join(where.root, "src", "saludo.ts"));
+	const aliasScope = fileScope(join(alias, "src", "saludo.ts"));
+	for (const [root, scope] of [[alias, aliasScope], [where.root, aliasScope], [alias, realScope], [where.root, realScope]] as const) {
+		const workspace = new Workspace({ root, withdrawn: () => [scope] });
+		assert.throws(() => workspace.read("src/saludo.ts"), /el usuario retiró ese archivo/, `${root} / ${scope}`);
+		assert.equal(workspace.stillGranted("src/saludo.ts"), false, `${root} / ${scope}`);
+		assert.equal(workspace.stillGranted("src/main.ts"), true, `${root} / ${scope}`);
+	}
+	// A folder withdrawn by another name hides what is inside it.
+	for (const [root, scope] of [[alias, fileScope(join(alias, "src"))], [where.root, fileScope(join(alias, "src"))]] as const) {
+		const workspace = new Workspace({ root, withdrawn: () => [scope] });
+		assert.throws(() => workspace.read("src/saludo.ts"), /el usuario retiró/, `${root} / ${scope}`);
+		assert.equal(workspace.stillGranted("src/main.ts"), false, `${root} / ${scope}`);
+		assert.equal(workspace.stillGranted("node_modules/x/index.js"), true, `${root} / ${scope}`);
+	}
+	// A file no longer on disk is still compared as it was written.
+	rmSync(join(where.root, "src", "main.ts"));
+	const gone = new Workspace({ root: alias, withdrawn: () => [fileScope(join(alias, "src", "main.ts"))] });
+	assert.equal(gone.stillGranted("src/main.ts"), false);
+	// Bare `file:` withdraws every external file, not the files of the project.
+	for (const root of [where.root, alias]) {
+		const workspace = new Workspace({ root, withdrawn: () => ["file:"] });
+		assert.match(workspace.read("src/saludo.ts").text, /^src\/saludo\.ts:1-/, root);
+		assert.equal(workspace.stillGranted("src/saludo.ts"), true, root);
+	}
+	// The same with the engine and the project opened by its other name.
+	const denied = script(asks(call("read", { path: "src/saludo.ts" })), says("no se debe pedir"));
+	const result = await start({ ...where, root: alias }, denied.provider, { withdrawn: () => [aliasScope] }).done;
+	assert.match(lastTool(denied.seen[1]!), /el usuario retiró ese archivo/);
+	assert.equal(result.outcome, "incomplete");
+});
+
 test("what the model asks for wrongly is answered to it, and nothing outside its two tools exists", async (t) => {
 	const where = folder(t);
 	const wrong: readonly [ToolCall, RegExp][] = [
@@ -231,7 +267,7 @@ test("it goes on from where it was without asking the model again for what it ha
 	assert.match(model.seen[0]!.messages[3]!.content, /cambió desde la vez anterior[\s\S]*adiós/);
 	assert.ok(!/cambió/.test(model.seen[0]!.messages[4]!.content));
 	assert.ok(second.notes.some((one) => /sin respuesta y pudieron cobrarse.*: 1$/.test(one)));
-	assert.deepEqual([second.accountPartial, second.account?.inputTotal], [true, 200], "what was spent before counts");
+	assert.deepEqual([first.account?.inputTotal, first.accountPartial, second.account?.inputTotal, second.accountPartial], [100, true, 100, false], "each one has its own, and adding them counts nothing twice");
 	for (const other of [{ sessionId: second.runId }, { sessionId: first.runId, task: "otra cosa" }, { sessionId: "CORE-20260101000000-core.lectura-00000000" }, { sessionId: "../../x" }]) {
 		const refused = await start(where, script(says("no")).provider, other).done;
 		assert.deepEqual([refused.outcome, refused.refusal, refused.started], ["refused", "session_mismatch", false]);
@@ -343,7 +379,8 @@ test("what is taken away while the last answer is being written does not come ou
 	assert.deepEqual([refused.outcome, none.seen.length], ["refused", 0], "what it had said was written with it");
 	assert.match(refused.text, /ya había leído src\/saludo\.ts/);
 	const again = await start(where, script(says("src/saludo.ts:3")).provider, { sessionId: result.runId }).done;
-	assert.deepEqual([again.outcome, again.account?.inputTotal], ["finished", 300], "given back, it goes on, and the answer thrown away still counts");
+	assert.deepEqual([again.outcome, again.account?.inputTotal], ["finished", 100], "given back, it goes on, and pays only for what it asks for");
+	assert.equal(readJournal(again.runId, where.logs)!.discarded.length, 1, "the answer thrown away still takes its place in the margin");
 });
 
 test("nothing is asked for once its time is over, also when the clock could not ring", async (t) => {
@@ -513,7 +550,7 @@ test("what an earlier run spent is not forgotten: neither an answer thrown away 
 	assert.deepEqual([stopped.outcome, stopped.started], ["cancelled", false]);
 	const model = script(says("src/saludo.ts:3 y src/main.ts:1"));
 	const last = await start(where, model.provider, { sessionId: stopped.runId }).done;
-	assert.deepEqual([last.outcome, last.account?.inputTotal, model.seen[0]!.messages.filter((one) => one.role === "tool").length], ["finished", 300, 2]);
+	assert.deepEqual([last.outcome, last.account?.inputTotal, model.seen[0]!.messages.filter((one) => one.role === "tool").length], ["finished", 100, 2]);
 	assert.deepEqual([readJournal(last.runId, where.logs)!.uncertain, readJournal(last.runId, where.logs)!.uncertainTokens], [1, pending]);
 });
 

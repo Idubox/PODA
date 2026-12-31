@@ -4,16 +4,17 @@
  * A read-only auditor often cannot run git, and finding that out costs a whole run. PODA reads the diff itself, without a model,
  * and hands it over with the request. When there is nothing it can hand over, it says so and nobody is started.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { relative, resolve } from "node:path";
-import { safeGitEnv } from "../../git-safe.js";
+import { safeGitEnv, safeGitEnvAsync } from "../../git-safe.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import type { PodaDelegationRecord } from "./delegations.js";
 import { fileKey } from "./file-key.js";
 import { AUDIT_COMPLETE, screenOf } from "./learning.js";
 import { containedPath, forbiddenReason } from "./manos.js";
+import { killChildTreeAsync } from "./process-kill.js";
 import { hashTaskContent } from "./task-recovery.js";
 
 /**
@@ -27,7 +28,7 @@ const MAX_NEW_FILE_BYTES = 1_000_000;
 const MAX_COMMITS = 5;
 const MAX_NAMES = 12;
 /** The tree of a repository with nothing in it: what the first commit is compared with. */
-const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 export type AuditEvidence =
 	/** The request is not about changes: it goes as it is. */
@@ -148,6 +149,79 @@ export function gitIn(dir: string, timeout: number): Git {
 			return null;
 		}
 	};
+	return git;
+}
+
+export interface GitAsync {
+	(...args: string[]): Promise<string | null>;
+	/** One of its questions ran out of time: that one has no answer, which is not a "no". */
+	readonly late: boolean;
+}
+
+/** Same as `gitIn`, but does not block the event loop. `remaining` is asked before each question so all may share one deadline. */
+export async function gitInAsync(dir: string, remaining: () => number): Promise<GitAsync> {
+	let late = false;
+	let env: NodeJS.ProcessEnv | null = null;
+	const left = remaining();
+	if (!(left > 0)) {
+		late = true;
+	} else {
+		env = await safeGitEnvAsync(dir, left);
+		if (!(remaining() > 0)) late = true;
+	}
+	const git = ((...args: string[]) => {
+		return new Promise<string | null>((resolve) => {
+			const ms = remaining();
+			if (env === null || !(ms > 0)) {
+				late = true;
+				resolve(null);
+				return;
+			}
+			let settled = false;
+			let timer: NodeJS.Timeout | undefined;
+			let child: ReturnType<typeof spawn>;
+			const finish = (value: string | null): void => {
+				if (settled) return;
+				settled = true;
+				if (timer) clearTimeout(timer);
+				resolve(value);
+			};
+			const cut = (): void => {
+				if (settled) return;
+				late = true;
+				if (timer) clearTimeout(timer);
+				settled = true;
+				child.stdout?.removeAllListeners("data");
+				child.stderr?.removeAllListeners("data");
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				void killChildTreeAsync(child).catch(() => undefined);
+				resolve(null);
+			};
+			try {
+				child = spawn("git", ["-C", dir, "-c", "core.quotepath=false", ...args], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+			} catch {
+				resolve(null);
+				return;
+			}
+			const chunks: Buffer[] = [];
+			let size = 0;
+			timer = setTimeout(cut, ms);
+			child.stdout?.on("data", (chunk: Buffer) => {
+				if (settled) return;
+				size += chunk.length;
+				if (size > GIT_MAX_BYTES) {
+					cut();
+					return;
+				}
+				chunks.push(chunk);
+			});
+			child.stderr?.on("data", () => undefined);
+			child.on("error", () => finish(null));
+			child.on("close", (code) => finish(code === 0 ? Buffer.concat(chunks).toString("utf8") : null));
+		});
+	}) as GitAsync;
+	Object.defineProperty(git, "late", { get: () => late });
 	return git;
 }
 
