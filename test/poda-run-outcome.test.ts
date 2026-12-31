@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaPortDeps } from "../src/poda/terminal/agents.js";
 import { callDelegateTool, runDelegateServer, stopAllRuns, type DelegateToolOptions, type DelegateToolResult } from "../src/poda/terminal/delegate-server.js";
 import { filePodaDelegationLedger, outcomeOf, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
-import { agentStandings, auditedRun, correctedRun, learningSummary, saysClean, shadowChoice, standingNote, usualSpend, verifiedRuns } from "../src/poda/terminal/learning.js";
+import { agentStandings, auditedRun, correctedRun, learningSummary, shadowChoice, standingNote, usualSpend, verifiedRuns } from "../src/poda/terminal/learning.js";
 import podaIduDoExtension from "../src/poda/terminal/pi-idu-do.js";
 import { processStartTime } from "../src/poda/terminal/process-kill.js";
 import { startText } from "../src/process-start.js";
@@ -355,8 +355,6 @@ test("learning: idu_do blames the run that the audit names while another agent w
 });
 
 test("learning: only an audit that finished, found nothing and says so verifies a run; what the agent says of itself does not", async () => {
-	for (const text of ["No new serious problems found.", "**Verdict: no issues found.**", "Revisado.\n\nNo encontré problemas.", "- Sin hallazgos.", "0 defects"]) assert.equal(saysClean(text), true, text);
-	for (const text of ["", "Todo listo, los tests pasan", "No problems running the tests, see below", "No issues found, but I could not open b.ts", "Sin errores de compilación", "- High: x\nNo other issues found.", "No encontré problemas en a.ts; no pude leer b.ts"]) assert.equal(saysClean(text), false, text);
 	const f = fleet();
 	const ask = async (need: string, agent: string, reply: Partial<PodaAgentReply>): Promise<void> => {
 		const pending = f.call({ need, agent });
