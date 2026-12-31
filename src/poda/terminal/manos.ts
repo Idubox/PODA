@@ -570,7 +570,8 @@ function stateOf(options: PodaDirectOptions): DirectState {
 
 const FALLBACK_TESTING = new WeakMap<object, { count: number }>();
 
-function testingState(options: object & { readonly testing?: { count: number } }): { count: number } {
+/** The count of the tests at work of these options. A copy of them has to carry it, or it counts apart. */
+export function testingState(options: object & { readonly testing?: { count: number } }): { count: number } {
 	if (options.testing) return options.testing;
 	let state = FALLBACK_TESTING.get(options);
 	if (!state) {
@@ -610,7 +611,7 @@ function hasUncommitted(workingDir: string, rel: string): boolean {
 
 function recordDirect(
 	options: PodaDirectOptions,
-	fields: { readonly direct: "edit" | "undo" | "test"; readonly ok: boolean; readonly file?: string; readonly dirty?: boolean; readonly testName?: string; readonly durationMs?: number },
+	fields: { readonly direct: "edit" | "undo" | "test"; readonly ok?: boolean; readonly file?: string; readonly dirty?: boolean; readonly testName?: string; readonly durationMs?: number },
 ): void {
 	try {
 		options.ledger?.record({
@@ -625,7 +626,7 @@ function recordDirect(
 			files: 0,
 			labels: [],
 			direct: fields.direct,
-			ok: fields.ok,
+			...(fields.ok !== undefined ? { ok: fields.ok } : {}),
 			...(fields.file ? { file: fields.file, changed: [fields.file], wrote: true, ...(fields.dirty ? { dirty: [fields.file] } : {}) } : {}),
 			...(fields.testName ? { testName: fields.testName } : {}),
 			...(fields.durationMs !== undefined ? { durationMs: fields.durationMs } : {}),
@@ -1336,8 +1337,11 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 	const output = pickOutput(`${combined}${preserved.length ? `\n${preserved.join("\n")}` : ""}`, !accepted);
 	const full = output ? `${header}\n${output}` : header;
 	const text = full.length > MANOS_TEST_MAX_CHARS ? full.slice(0, MANOS_TEST_MAX_CHARS) : full;
-	recordDirect(options, { direct: "test", ok: accepted, testName: name, durationMs });
-	return { text, isError: !accepted, outcome: nothingRan ? "failed" : replyOutcome };
+	const outcomeSaid: ManosOutcome = nothingRan ? "failed" : replyOutcome;
+	// One that was cancelled, or whose end is not known, neither passed nor failed.
+	const ended = outcomeSaid === "done" || outcomeSaid === "failed";
+	recordDirect(options, { direct: "test", ...(ended ? { ok: accepted } : {}), testName: name, durationMs });
+	return { text, isError: !accepted, outcome: outcomeSaid };
 }
 
 export async function runManosAction(
