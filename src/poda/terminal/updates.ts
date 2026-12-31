@@ -8,14 +8,21 @@
  */
 import { execFile } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { unwrapCmdExecutable } from "../../cmdline.js";
+import { compareVersions, isNewerThan, parseVersion } from "../../doctor.js";
+import { contractForPackage } from "../../harness-contract.js";
+import { checkCliCapabilities, installedCapabilityFrom, invalidateCapabilityReport, localCheckSupported, sanitizeCliReason, saveCapabilityReport, summarizeErrorOutput } from "../../cli-capabilities.js";
+import { redactSecretsDeep } from "../../security-scan.js";
 import { ASCII_JSON } from "../../process-start.js";
 
 export interface PodaInstalledCapability {
 	readonly state: "works" | "not-operational" | "not-checked";
 	readonly reason: string;
+	readonly version?: string | null;
+	readonly at?: string | null;
+	readonly doubtful?: boolean;
 }
 
 export interface PodaUpdateItem {
@@ -34,6 +41,19 @@ export interface PodaUpdateItem {
 	readonly notes: readonly string[];
 	/** Functional state of the installed CLI, read from its saved capability report. */
 	readonly capability?: PodaInstalledCapability;
+	/** The update needs an elevated session (for example winget at machine scope). */
+	readonly requiresAdmin?: boolean;
+}
+
+export interface PodaUpdateAttempt {
+	readonly id: string;
+	readonly name: string;
+	readonly from: string | null;
+	readonly to: string | null;
+	readonly result: "applied" | "failed";
+	readonly reason: string;
+	readonly at: string;
+	readonly rollback: string | null;
 }
 
 export interface PodaUpdateFeed {
@@ -64,8 +84,12 @@ export interface PodaUpdatesPort {
 	preview(id: string): Promise<{ readonly verdict: PodaUpdateVerdict; readonly reason: string; readonly to: string | null }>;
 	processes(): Promise<readonly PodaProcess[]>;
 	run(plan: PodaUpdatePlan): Promise<{ readonly ok: boolean; readonly output: string }>;
-	load(): { readonly feed: PodaUpdateFeed | null; readonly auto: boolean };
-	save(state: { readonly feed: PodaUpdateFeed | null; readonly auto: boolean }): void;
+	/** Reads the version that PATH resolves to now for this item; null when it cannot be read. */
+	installedVersion?(item: PodaUpdateItem): Promise<string | null>;
+	/** Invalidates the saved report and checks the CLI again locally; null when it has no local check. */
+	recheckCapability?(item: PodaUpdateItem): Promise<PodaInstalledCapability | null>;
+	load(): { readonly feed: PodaUpdateFeed | null; readonly auto: boolean; readonly attempts?: readonly PodaUpdateAttempt[] };
+	save(state: { readonly feed: PodaUpdateFeed | null; readonly auto: boolean; readonly attempts?: readonly PodaUpdateAttempt[] }): void;
 	/** What was applied, one line each, so that every update leaves a trace. */
 	log(entry: Record<string, unknown>): void;
 }
@@ -83,10 +107,19 @@ const ITEM_ID = /^[a-z-]+:[\w@./+-]{1,160}$/i;
 
 const same = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((value, index) => value === b[index]);
 
-/** The command of an item, only when it is exactly the one idu-pi emits for it. Anything else is done by hand. */
+/** True only for a real update: a newer candidate, or a real repair of a broken tool that is not reinstalling the same version. */
+export function isUpdatePending(item: PodaUpdateItem): boolean {
+	const newer = isNewerThan(item.installed, item.latest);
+	if (newer === true) return true;
+	if (newer === false) return false;
+	return item.status === "broken" && !item.installed && item.updateAvailable === true;
+}
+
+/** The command of an item, only when it is exactly the one idu-pi emits for it and the candidate is newer. Anything else is done by hand. */
 export function planPodaUpdate(item: PodaUpdateItem): PodaUpdatePlan | null {
 	const argv = item.update;
-	if (!argv || !item.latest) return null;
+	if (!argv || !item.latest || item.requiresAdmin) return null;
+	if (!isUpdatePending(item)) return null;
 	if (item.id === `npm:${item.name}` && NPM_NAME.test(item.name)) {
 		if (!EXACT_VERSION.test(item.latest)) return null;
 		const base = ["npm", "install", "-g", `${item.name}@${item.latest}`];
@@ -160,7 +193,11 @@ export function podaUpdateStateText(state: PodaUpdateState | undefined): string 
 		case "checking":
 			return "comprobando…";
 		case "verdict":
-			return state.verdict === "compatible" ? "compatible" : state.verdict === "review" ? `revisar: ${state.reason}` : "sin comprobar: idu-pi no maneja su línea de comandos";
+			return state.verdict === "compatible"
+				? "compatible como agente (como orquestador: sin comprobar)"
+				: state.verdict === "review"
+					? `revisar: ${state.reason}`
+					: "sin comprobar: idu-pi no maneja su línea de comandos";
 		case "waiting":
 			return `esperando: lo usa ${state.users.slice(0, 3).join(", ")}${state.users.length > 3 ? ` y ${state.users.length - 3} más` : ""}`;
 		case "installing":
@@ -183,20 +220,55 @@ export interface PodaUpdaterOptions {
 
 const DEFAULT_REFRESH_MS = 4 * 60 * 60 * 1000;
 const DEFAULT_RECHECK_MS = 2 * 60 * 1000;
-const shortError = (err: unknown): string => (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim().slice(0, 300);
+const shortError = (err: unknown): string => sanitizeCliReason((err instanceof Error ? err.message : String(err)) || "sin detalle");
+
+const sanitizeEntry = (value: unknown): unknown => {
+	if (typeof value === "string") return sanitizeCliReason(value);
+	if (Array.isArray(value)) return value.map(sanitizeEntry);
+	if (!value || typeof value !== "object") return value;
+	return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, sanitizeEntry(item)]));
+};
+
+const cleanAttempt = (attempt: PodaUpdateAttempt): PodaUpdateAttempt => ({
+	id: attempt.id,
+	name: attempt.name,
+	from: attempt.from ?? null,
+	to: attempt.to ?? null,
+	result: attempt.result === "applied" ? "applied" : "failed",
+	reason: sanitizeCliReason(attempt.reason ?? ""),
+	at: typeof attempt.at === "string" ? attempt.at : "",
+	rollback: attempt.rollback ? sanitizeCliReason(attempt.rollback) : null,
+});
+
+/** The exact command to go back to the previous version; it is only told, never run on its own. */
+export function podaUpdateRollbackCommand(item: PodaUpdateItem, plan: PodaUpdatePlan, previous: string | null): string | null {
+	if (!previous) return null;
+	if (plan.kind === "npm" && NPM_NAME.test(item.name) && EXACT_VERSION.test(previous)) {
+		const allow = plan.args.filter((arg) => arg.startsWith("--allow-scripts="));
+		return ["npm", "install", "-g", `${item.name}@${previous}`, ...allow].join(" ");
+	}
+	if (plan.kind === "winget" && item.id.startsWith("winget:")) {
+		const id = item.id.slice("winget:".length);
+		if (WINGET_ID.test(id) && WINGET_VERSION.test(previous)) {
+			return ["winget", "install", "--id", id, "--version", previous, ...WINGET_TAIL].join(" ");
+		}
+	}
+	return null;
+}
 
 /**
  * The updates while PODA is open: the last list, the state of each item, and the queue of what waits to be applied. One install at a
  * time; what is in use waits, and is looked at again every few minutes. It says what happened through `onEvent`, and asks to be drawn
  * again through `onChange`.
  */
-const isPending = (item: PodaUpdateItem): boolean => item.updateAvailable === true || item.status === "broken" || item.capability?.state === "not-operational";
+const isPending = isUpdatePending;
 
 export class PodaUpdater {
 	public feed: PodaUpdateFeed | null = null;
 	public auto = false;
 	public checking = false;
 	private readonly states = new Map<string, PodaUpdateState>();
+	private attempts: PodaUpdateAttempt[] = [];
 	/** The version each state and each queued item is about. A state never passes to another version. */
 	private readonly versions = new Map<string, string | null>();
 	/** Ids to apply as soon as nothing uses them, in the order in which they were asked for, each with the version that was asked for. */
@@ -238,6 +310,11 @@ export class PodaUpdater {
 			const saved = port.load();
 			this.feed = saved.feed;
 			this.auto = saved.auto;
+			this.attempts = Array.isArray(saved.attempts) ? saved.attempts.map(cleanAttempt) : [];
+			for (const attempt of this.attempts) {
+				this.versions.set(attempt.id, attempt.to);
+				this.states.set(attempt.id, attempt.result === "applied" ? { kind: "applied", version: attempt.to } : { kind: "failed", reason: attempt.reason });
+			}
 		} catch {
 			// Without a saved list, the first check makes one.
 		}
@@ -268,12 +345,22 @@ export class PodaUpdater {
 		return this.draining !== null;
 	}
 
+	/** Updates that really apply a newer version (or repair a broken tool). */
 	public pending(): readonly PodaUpdateItem[] {
 		return (this.feed?.items ?? []).filter(isPending);
 	}
 
+	/** Installed CLIs that did not work when they were checked; shown apart from updates, never as a version bump. */
+	public notOperational(): readonly PodaUpdateItem[] {
+		return (this.feed?.items ?? []).filter((item) => item.capability?.state === "not-operational");
+	}
+
 	public state(id: string): PodaUpdateState | undefined {
 		return this.states.get(id);
+	}
+
+	public lastAttempt(id: string): PodaUpdateAttempt | undefined {
+		return [...this.attempts].reverse().find((attempt) => attempt.id === id);
 	}
 
 	public item(id: string): PodaUpdateItem | undefined {
@@ -303,7 +390,12 @@ export class PodaUpdater {
 			this.failures = 0;
 			this.retryAt = 0;
 			const fresh = this.pending().filter((item) => !before.has(`${item.id}@${item.latest}`));
-			if (!quiet || fresh.length > 0) this.onEvent(`Actualizaciones: ${this.pending().length} pendientes de ${this.feed!.tracked} cosas que usa PODA.${quiet && fresh.length ? ` Nuevas: ${fresh.map((item) => item.name).join(", ")}.` : ""} /actualizaciones para verlas.`, "system");
+			const degraded = this.notOperational().length;
+			if (!quiet || fresh.length > 0)
+				this.onEvent(
+					`Actualizaciones: ${this.pending().length} pendientes de ${this.feed!.tracked} cosas que usa PODA.${degraded ? ` ${degraded} no operativas (aparte).` : ""}${quiet && fresh.length ? ` Nuevas: ${fresh.map((item) => item.name).join(", ")}.` : ""} /actualizaciones para verlas.`,
+					"system",
+				);
 		} catch (err) {
 			// Each try starts npm, winget and git: without network, one a minute is work for nothing.
 			this.failures += 1;
@@ -384,6 +476,11 @@ export class PodaUpdater {
 	public async request(id: string): Promise<string> {
 		const item = this.item(id);
 		if (!item) return "Esa actualización ya no está en la lista: búscalas de nuevo.";
+		if (item.requiresAdmin) return `${item.name}: necesita administrador (ámbito máquina); actualízala desde una terminal elevada o a mano.`;
+		if (!isUpdatePending(item)) {
+			const detail = item.installed && item.latest ? ` (instalada ${item.installed}, candidata ${item.latest})` : "";
+			return `${item.name}: no hay una versión nueva que instalar${detail}.`;
+		}
 		const plan = planPodaUpdate(item);
 		if (!plan) return `${item.name} se actualiza a mano${item.notes.length ? `: ${item.notes.join(" · ")}` : ""}.`;
 		if (this.stopped) return "PODA se está cerrando: no empiezo instalaciones.";
@@ -452,7 +549,7 @@ export class PodaUpdater {
 			if (this.stopped || !this.auto) return;
 			// The list may have changed while the previous one was checked.
 			const item = this.item(listed.id);
-			if (!item || !isPending(item)) continue;
+			if (!item || !isPending(item) || item.requiresAdmin) continue;
 			// Automatic mode only installs what pins its version: the npm packages. idu-pi checks no other kind.
 			if (planPodaUpdate(item)?.kind !== "npm" || this.queue.includes(item.id)) continue;
 			const known = this.states.get(item.id);
@@ -500,9 +597,9 @@ export class PodaUpdater {
 			let next: { item: PodaUpdateItem; plan: PodaUpdatePlan } | null = null;
 			for (const id of [...this.queue]) {
 				const item = this.item(id);
-				const plan = item ? planPodaUpdate(item) : null;
-				// Only the version that was asked for.
-				if (!item || !plan || item.latest !== (this.versions.get(id) ?? null)) {
+				const plan = item && !item.requiresAdmin ? planPodaUpdate(item) : null;
+				// Only the version that was asked for, and never a same or older candidate.
+				if (!item || !plan || !isPending(item) || item.latest !== (this.versions.get(id) ?? null)) {
 					this.forget(id);
 					continue;
 				}
@@ -520,12 +617,25 @@ export class PodaUpdater {
 		}
 	}
 
-	private async install(item: PodaUpdateItem, plan: PodaUpdatePlan): Promise<void> {
+	private async install(listed: PodaUpdateItem, plan: PodaUpdatePlan): Promise<void> {
 		const since = new Date(this.now()).toISOString();
 		// Out of the queue, it no longer belongs to automatic mode: whatever happens next, a retry is the user's.
-		this.autoQueued.delete(item.id);
-		this.busyWith = item.name;
-		this.setState(item.id, { kind: "installing", since });
+		this.autoQueued.delete(listed.id);
+		this.busyWith = listed.name;
+		this.setState(listed.id, { kind: "installing", since });
+		let item = listed;
+		if (this.port.installedVersion) {
+			// The list may be hours old and another terminal may have updated it since: what counts is what is there now.
+			const before = await this.port.installedVersion(listed).catch(() => null);
+			if (this.stopped) return;
+			const unread = before === null && listed.installed !== null && listed.id.startsWith("npm:");
+			if (unread || (before !== null && isNewerThan(before, listed.latest) !== true)) {
+				const reason = unread ? "no pude leer qué versión hay instalada ahora; no instalé nada, búscalas de nuevo" : `ahora está en ${before} y la lista era antigua; no instalé nada, búscalas de nuevo`;
+				this.setState(listed.id, { kind: "failed", reason });
+				return this.onEvent(`${listed.name}: ${reason}.`, "error");
+			}
+			if (before !== null) item = { ...listed, installed: before };
+		}
 		this.onEvent(`Instalando ${item.name} ${item.installed ?? "?"} → ${item.latest}…`, "system");
 		let result: { ok: boolean; output: string };
 		try {
@@ -533,19 +643,27 @@ export class PodaUpdater {
 		} catch (err) {
 			result = { ok: false, output: shortError(err) };
 		}
-		this.log({ id: item.id, from: item.installed, to: item.latest, plan, ok: result.ok, auto: this.auto, at: since, output: result.output.slice(-1500) });
+		const summary = result.ok ? "ok" : summarizeErrorOutput(result.output, "el instalador falló");
+		this.log({ id: item.id, from: item.installed, to: item.latest, plan, ok: result.ok, auto: this.auto, at: since, result: summary });
 		if (!result.ok) {
-			this.setState(item.id, { kind: "failed", reason: result.output.trim().split(/\r?\n/).filter(Boolean).at(-1)?.slice(0, 200) ?? "sin detalle" });
+			// It may have failed half way: what is there now is said, and how to go back.
+			const left = this.port.installedVersion ? await this.port.installedVersion(item).catch(() => null) : undefined;
+			const rollback = left === undefined || left === item.installed ? null : podaUpdateRollbackCommand(item, plan, item.installed);
+			const reason = `${summary}${left === undefined ? "" : left === null ? "; no pude leer qué versión quedó" : left === item.installed ? `; sigue en ${left}` : `; quedó en ${left}`}${rollback ? `; para volver a ${item.installed}: ${rollback}` : ""}`;
+			this.setState(item.id, { kind: "failed", reason });
+			this.rememberAttempt({ id: item.id, name: item.name, from: item.installed, to: item.latest, result: "failed", reason, at: since, rollback });
 			this.onEvent(`No se pudo actualizar ${item.name}: ${podaUpdateStateText(this.states.get(item.id))}`, "error");
 			return;
 		}
-		// Applied only when the list, read again, no longer has that version pending.
+		// Read the real version, invalidate the old report and check the CLI again when it has a local check.
 		let feed: PodaUpdateFeed;
 		const seq = ++this.feedSeq;
 		try {
 			feed = await this.port.check();
 		} catch (err) {
-			this.setState(item.id, { kind: "failed", reason: `el instalador terminó bien, pero no pude confirmarlo (${shortError(err)}); búscalas de nuevo` });
+			const reason = `el instalador terminó bien, pero no pude confirmarlo (${shortError(err)}); búscalas de nuevo`;
+			this.setState(item.id, { kind: "failed", reason });
+			this.rememberAttempt({ id: item.id, name: item.name, from: item.installed, to: item.latest, result: "failed", reason, at: since, rollback: podaUpdateRollbackCommand(item, plan, item.installed) });
 			return this.onEvent(`${item.name}: el instalador terminó bien, pero no pude volver a leer la lista para confirmarlo.`, "error");
 		}
 		// A read that started later was already taken: that one is the newer truth, and the result is judged on it.
@@ -553,13 +671,71 @@ export class PodaUpdater {
 			this.takenSeq = seq;
 			this.feed = feed;
 		}
-		// The same rule that lists it as pending: a broken item that is still broken was not fixed.
-		const still = (this.feed?.items ?? feed.items).find((candidate) => candidate.id === item.id && isPending(candidate) && candidate.latest === item.latest);
+		const current = (this.feed ?? feed).items;
+		let actual: string | null | undefined;
+		let versionKnown = false;
+		if (this.port.installedVersion) {
+			try {
+				actual = await this.port.installedVersion(item);
+				versionKnown = true;
+			} catch {
+				actual = null;
+				versionKnown = true;
+			}
+		}
+		if (!versionKnown) {
+			const fresh = current.find((candidate) => candidate.id === item.id);
+			actual = fresh ? fresh.installed : item.latest;
+		}
+		const rollback = podaUpdateRollbackCommand(item, plan, item.installed);
+		if (actual === null || actual === undefined) {
+			const reason = `el instalador terminó bien, pero no pude leer la versión instalada; búscalas de nuevo`;
+			this.setState(item.id, { kind: "failed", reason });
+			this.rememberAttempt({ id: item.id, name: item.name, from: item.installed, to: item.latest, result: "failed", reason, at: since, rollback });
+			return this.onEvent(`${item.name}: el instalador terminó bien, pero no pude leer la versión que quedó instalada.`, "error");
+		}
+		const order = item.installed ? compareVersions(actual, item.installed) : 1;
+		const wanted = item.latest ? compareVersions(actual, item.latest) : 0;
+		const isNew = order !== null && order > 0 && wanted !== null && wanted >= 0;
+		if (!isNew) {
+			const reason = `el instalador terminó bien, pero sigue en ${actual}`;
+			this.setState(item.id, { kind: "failed", reason });
+			this.rememberAttempt({ id: item.id, name: item.name, from: item.installed, to: item.latest, result: "failed", reason, at: since, rollback });
+			if (this.feed) this.takeFeed(this.feed);
+			return this.onEvent(`${item.name}: ${reason}.`, "error");
+		}
+		let capability: PodaInstalledCapability | null | undefined;
+		let checkError: string | null = null;
+		if (this.port.recheckCapability) {
+			try {
+				capability = await this.port.recheckCapability(item);
+			} catch (err) {
+				checkError = shortError(err);
+			}
+		}
+		let failure = "";
+		if (checkError) failure = `subió a ${actual}, pero no pude comprobarla: ${checkError}`;
+		else if (capability && capability.state !== "works") {
+			failure = `subió a ${actual}, pero ${capability.state === "not-operational" ? "la comprobación falló" : "la comprobación quedó sin validar"}: ${sanitizeCliReason(capability.reason)}`;
+		}
+		if (failure) {
+			const reason = `${failure}${rollback ? `; para volver a ${item.installed ?? "?"}: ${rollback}` : ""}`;
+			this.setState(item.id, { kind: "failed", reason });
+			this.rememberAttempt({ id: item.id, name: item.name, from: item.installed, to: item.latest, result: "failed", reason, at: since, rollback });
+			if (this.feed) this.takeFeed(this.feed);
+			return this.onEvent(`${item.name}: ${reason}.`, "error");
+		}
 		// The state is set before the list is taken: an install in progress is the only state that the list does not clear.
-		if (still) this.setState(item.id, { kind: "failed", reason: `el instalador terminó bien, pero sigue en ${still.installed ?? "?"}` });
-		else this.setState(item.id, { kind: "applied", version: item.latest });
+		this.setState(item.id, { kind: "applied", version: actual });
+		this.rememberAttempt({ id: item.id, name: item.name, from: item.installed, to: item.latest, result: "applied", reason: capability?.state === "works" ? "aplicada y comprobada" : "aplicada", at: since, rollback });
 		if (this.feed) this.takeFeed(this.feed);
-		this.onEvent(still ? `${item.name}: el instalador terminó bien, pero sigue en ${still.installed ?? "?"}.` : `${item.name} quedó en ${item.latest}.`, still ? "error" : "system");
+		const back = rollback ? ` Para volver a ${item.installed ?? "?"}: ${rollback}` : "";
+		this.onEvent(`${item.name} quedó en ${actual}.${back}`, "system");
+	}
+
+	private rememberAttempt(attempt: PodaUpdateAttempt): void {
+		this.attempts = [...this.attempts.slice(-49), cleanAttempt(attempt)];
+		this.save();
 	}
 
 	private enqueue(id: string): void {
@@ -576,7 +752,7 @@ export class PodaUpdater {
 
 	private save(): void {
 		try {
-			this.port.save({ feed: this.feed, auto: this.auto });
+			this.port.save({ feed: this.feed, auto: this.auto, attempts: this.attempts });
 		} catch {
 			// The list is still in memory; it is only not kept for the next start.
 		}
@@ -630,9 +806,32 @@ export function podaUpdateItems(value: unknown): PodaUpdateItem[] {
 		const capabilityState =
 			rawCapability?.state === "works" || rawCapability?.state === "not-operational" || rawCapability?.state === "not-checked" ? rawCapability.state : null;
 		const capability: PodaInstalledCapability | undefined = capabilityState
-			? { state: capabilityState, reason: text(rawCapability?.reason) ?? "" }
+			? {
+					state: capabilityState,
+					reason: sanitizeCliReason(text(rawCapability?.reason) ?? ""),
+					...(typeof rawCapability?.version === "string" || rawCapability?.version === null ? { version: text(rawCapability.version) } : {}),
+					...(typeof rawCapability?.at === "string" || rawCapability?.at === null ? { at: text(rawCapability.at) } : {}),
+					...(rawCapability?.doubtful === true ? { doubtful: true } : {}),
+				}
 			: undefined;
-		return [{ id, name, kind: text(row.kind) ?? "?", source: text(row.source) ?? "?", installed: text(row.installed), latest: text(row.latest), updateAvailable: typeof row.updateAvailable === "boolean" ? row.updateAvailable : null, usedBy: texts(row.usedBy), update, status: text(row.status) ?? "ok", notesUrl: text(row.notesUrl), notes: texts(row.notes), ...(capability ? { capability } : {}) }];
+		return [
+			{
+				id,
+				name,
+				kind: text(row.kind) ?? "?",
+				source: text(row.source) ?? "?",
+				installed: text(row.installed),
+				latest: text(row.latest),
+				updateAvailable: typeof row.updateAvailable === "boolean" ? row.updateAvailable : null,
+				usedBy: texts(row.usedBy),
+				update,
+				status: text(row.status) ?? "ok",
+				notesUrl: text(row.notesUrl),
+				notes: texts(row.notes),
+				...(capability ? { capability } : {}),
+				...(row.requiresAdmin === true ? { requiresAdmin: true } : {}),
+			},
+		];
 	});
 }
 
@@ -649,15 +848,84 @@ export function parsePodaProcesses(text: string): PodaProcess[] {
 		.filter((row) => Number.isInteger(row.pid) && row.pid > 0);
 }
 
+const WINGET_COMMANDS: readonly (readonly [string, string])[] = [
+	["git.git", "git"],
+	["github.cli", "gh"],
+	["openjs.nodejs", "node"],
+	["python.python", "python"],
+	["anthropic.claude", "claude"],
+	["google.antigravity", "agy"],
+];
+
+function commandForItem(item: PodaUpdateItem): string | null {
+	if (item.id.startsWith("npm:")) {
+		const contract = contractForPackage(item.name);
+		if (contract) return contract.bin;
+		return item.name.split("/").pop() || null;
+	}
+	if (item.id.startsWith("family:")) return item.name;
+	if (item.id.startsWith("winget:")) {
+		const id = item.id.slice("winget:".length).toLowerCase();
+		return WINGET_COMMANDS.find(([prefix]) => id.startsWith(prefix))?.[1] ?? null;
+	}
+	return null;
+}
+
+/** The version there is now: what its program says or, for a package of npm, what npm has installed. `run` only for the tests. */
+export async function installedVersionOf(item: PodaUpdateItem, run: typeof capture = capture): Promise<string | null> {
+	const command = commandForItem(item);
+	if (command) {
+		try {
+			const resolved = unwrapCmdExecutable(command, ["--version"]);
+			const result = await run(resolved.command, resolved.args);
+			// One that fails may name the version of anything else.
+			const version = result.ok ? parseVersion(`${result.stdout}\n${result.stderr}`) : null;
+			if (version) return version;
+		} catch {
+			// Not a program, or one that does not start: what npm installed says it too.
+		}
+	}
+	if (!item.id.startsWith("npm:")) return null;
+	try {
+		const npm = unwrapCmdExecutable("npm", ["root", "-g"]);
+		const root = await run(npm.command, npm.args);
+		const folder = root.stdout.trim();
+		if (!root.ok || !isAbsolute(folder)) return null;
+		const found = JSON.parse(readFileSync(join(folder, ...item.name.split("/"), "package.json"), "utf8")) as { version?: unknown };
+		return typeof found.version === "string" ? parseVersion(found.version) : null;
+	} catch {
+		return null;
+	}
+}
+
+async function recheckItemCapability(item: PodaUpdateItem): Promise<PodaInstalledCapability | null> {
+	const contract = contractForPackage(item.name);
+	const harness = contract?.cases[0];
+	if (!harness || !localCheckSupported(harness)) return null;
+	invalidateCapabilityReport(harness);
+	const report = await checkCliCapabilities(harness);
+	saveCapabilityReport(report);
+	const capability = installedCapabilityFrom({ [report.harness]: report }, report.harness, report.version, { cliBinarySha256: report.sha, cliVersion: report.version });
+	return {
+		state: capability.state,
+		reason: capability.reason,
+		...(capability.version !== undefined ? { version: capability.version } : {}),
+		...(capability.at !== undefined ? { at: capability.at } : {}),
+		...(capability.doubtful ? { doubtful: true } : {}),
+	};
+}
+
 export function idupiUpdatesPort(root = join(getIduHome(), "runtime", "poda-terminal")): PodaUpdatesPort {
 	const statePath = join(root, "updates.json");
 	return {
 		check: async () => {
 			const result = await idupi(["updates", "--json"]);
-			if (!result.ok && !result.stdout.trim()) throw new Error(result.stderr.trim().slice(-300) || "idu-pi updates falló");
+			if (!result.ok && !result.stdout.trim()) throw new Error(sanitizeCliReason(result.stderr.trim().slice(-300)) || "idu-pi updates falló");
 			const parsed = parseJsonOutput(result.stdout);
 			return { items: podaUpdateItems(parsed.items), tracked: typeof parsed.tracked === "number" ? parsed.tracked : 0, checkedAt: new Date().toISOString() };
 		},
+		installedVersion: (item) => installedVersionOf(item),
+		recheckCapability: recheckItemCapability,
 		notes: async (id) => {
 			if (!ITEM_ID.test(id)) throw new Error("id no válido");
 			const result = await idupi(["updates", "--notes", id, "--json"]);
@@ -670,7 +938,7 @@ export function idupiUpdatesPort(root = join(getIduHome(), "runtime", "poda-term
 			const result = await idupi(["updates", "--preview", id, "--json"]);
 			const preview = parseJsonOutput(result.stdout).preview as { verdict?: unknown; reason?: unknown; to?: unknown } | undefined;
 			const verdict = preview?.verdict === "compatible" || preview?.verdict === "review" ? preview.verdict : "unchecked";
-			return { verdict, reason: typeof preview?.reason === "string" ? preview.reason : "", to: typeof preview?.to === "string" ? preview.to : null };
+			return { verdict, reason: typeof preview?.reason === "string" ? sanitizeCliReason(preview.reason) : "", to: typeof preview?.to === "string" ? preview.to : null };
 		},
 		processes: async () => {
 			if (process.platform === "win32") {
@@ -712,22 +980,38 @@ export function idupiUpdatesPort(root = join(getIduHome(), "runtime", "poda-term
 		},
 		load: () => {
 			try {
-				const saved = JSON.parse(readFileSync(statePath, "utf8")) as { feed?: unknown; auto?: unknown };
+				const saved = JSON.parse(readFileSync(statePath, "utf8")) as { feed?: unknown; auto?: unknown; attempts?: unknown };
 				const feed = saved.feed && typeof saved.feed === "object" ? (saved.feed as PodaUpdateFeed) : null;
-				return { feed: feed && Array.isArray(feed.items) && typeof feed.checkedAt === "string" ? { ...feed, items: podaUpdateItems(feed.items) } : null, auto: saved.auto === true };
+				const attempts = Array.isArray(saved.attempts)
+					? saved.attempts
+							.filter((entry): entry is PodaUpdateAttempt => !!entry && typeof entry === "object" && typeof (entry as PodaUpdateAttempt).id === "string")
+							.map((entry) => cleanAttempt(entry))
+					: [];
+				return {
+					feed: feed && Array.isArray(feed.items) && typeof feed.checkedAt === "string" ? { ...feed, items: podaUpdateItems(feed.items) } : null,
+					auto: saved.auto === true,
+					attempts,
+				};
 			} catch {
-				return { feed: null, auto: false };
+				return { feed: null, auto: false, attempts: [] };
 			}
 		},
 		save: (state) => {
 			mkdirSync(root, { recursive: true });
 			const temp = `${statePath}.${process.pid}.tmp`;
-			writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+			const clean = sanitizeEntry(
+				redactSecretsDeep({
+					feed: state.feed ? { ...state.feed, items: podaUpdateItems(state.feed.items) } : null,
+					auto: state.auto,
+					attempts: (state.attempts ?? []).map(cleanAttempt),
+				}),
+			);
+			writeFileSync(temp, `${JSON.stringify(clean, null, 2)}\n`, "utf8");
 			renameSync(temp, statePath);
 		},
 		log: (entry) => {
 			mkdirSync(root, { recursive: true });
-			appendFileSync(join(root, "updates-log.jsonl"), `${JSON.stringify(entry)}\n`, "utf8");
+			appendFileSync(join(root, "updates-log.jsonl"), `${JSON.stringify(sanitizeEntry(redactSecretsDeep(entry)))}\n`, "utf8");
 		},
 	};
 }
