@@ -10,14 +10,14 @@ import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal
 
 const report = (sections: number, lines: number): string => Array.from({ length: sections }, (_, s) => `## Sección ${s + 1}\n${Array.from({ length: lines }, (_, l) => `s${s + 1} l${l + 1}: ${"dato ".repeat(12)}`).join("\n")}`).join("\n\n");
 
-function lab(t: TestContext, answer: string) {
+function lab(t: TestContext, answer: string, other: { readonly ok?: boolean; readonly runs?: undefined } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "poda-answer-parts-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 	const port: PodaAgentPort = {
 		list: () => [{ slot: "consult-1", harness: "opencode", model: "m", effort: null, role: "Consulta", canWrite: false }],
-		send: () => ({ cancel: () => {}, done: Promise.resolve({ ok: true, text: answer, slot: "consult-1", harness: "opencode", model: "m", sessionId: null, durationMs: 10, tokens: null, notes: [], runId: "IDU-1" }) }),
+		send: () => ({ cancel: () => {}, done: Promise.resolve({ ok: other.ok ?? true, text: answer, slot: "consult-1", harness: "opencode", model: "m", sessionId: null, durationMs: 10, tokens: null, notes: [], runId: "IDU-1" }) }),
 	};
-	const options: DelegateToolOptions = { port, workingDir: dir, clean: false, parent: "poda-terminal:t:1", started: { count: 0 }, active: new Set(), runs: new Map(), busy: new Map(), answered: new Map(), closed: { value: false }, writing: { count: 0 }, waits: { waitMs: 2_000, stopMs: 200 } };
+	const options: DelegateToolOptions = { port, workingDir: dir, clean: false, parent: "poda-terminal:t:1", started: { count: 0 }, active: new Set(), runs: new Map(), busy: new Map(), answered: new Map(), closed: { value: false }, writing: { count: 0 }, waits: { waitMs: 2_000, stopMs: 200 }, ...("runs" in other ? { runs: undefined } : {}) };
 	return async (input: Record<string, unknown>) => {
 		const result = await callDelegateTool(input, options);
 		return { text: result.content[0]?.text ?? "", isError: result.isError === true };
@@ -63,6 +63,16 @@ test("885 parts: a long report is given whole in parts, and each says what is st
 	const none = await call({ action: "check", run: `${id}#${total + 1}` });
 	assert.ok(none.isError);
 	assert.match(none.text, /There is no part/);
+});
+
+test("885 parts: one that failed is given in parts too, and nobody is sent to ask for a part where no run can be named", async (t) => {
+	const long = report(20, 90);
+	const failed = await lab(t, long, { ok: false })({ need: "revisa el módulo", agent: "consult-1" });
+	assert.ok(failed.isError && failed.text.length <= 45_000);
+	assert.match(failed.text, /part 1 of \d[^]*#2" gives that part/);
+	const unnamed = await lab(t, long, { runs: undefined })({ need: "revisa el módulo", agent: "consult-1" });
+	assert.match(unnamed.text, /\[cut: \d+ characters more\]$/);
+	assert.doesNotMatch(unnamed.text, /`check`/);
 });
 
 test("885 parts: a short answer says nothing of parts", async (t) => {

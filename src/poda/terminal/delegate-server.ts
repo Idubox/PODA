@@ -653,13 +653,15 @@ const text = (value: string, isError = false): DelegateToolResult => ({ content:
 
 /** The answers that did not fit in one result, by run, and which of their parts the orchestrator has. */
 const longAnswers = new WeakMap<DelegatedRun, { readonly parts: readonly AnswerPart[]; readonly given: Set<number> }>();
+/** The runs that `check` can name. Of any other, the rest could not be asked for: its answer is cut, and that is what is said. */
+const nameable = new WeakSet<DelegatedRun>();
 /** For the lists of parts and the lines that PODA adds after an answer. */
 const PARTS_NOTE_ROOM = 4_000;
 
 /** The result of a run: `head`, what the agent wrote and `end`. What the agent wrote goes in parts when it does not fit; what PODA says of it, never. */
 function runText(run: DelegatedRun, head: string, wrote: string, end = "", isError = false): DelegateToolResult {
 	longAnswers.delete(run);
-	if (head.length + wrote.length + end.length + 2 <= MAX_REPLY_CHARS) return text(`${head}\n\n${wrote}${end}`, isError);
+	if (!nameable.has(run) || head.length + wrote.length + end.length + 2 <= MAX_REPLY_CHARS) return text(`${head}\n\n${wrote}${end}`, isError);
 	const parts = splitAnswer(wrote, Math.max(10_000, MAX_REPLY_CHARS - head.length - end.length - PARTS_NOTE_ROOM));
 	if (parts.length === 1) return text(`${head}\n\n${wrote}${end}`, isError);
 	const given = new Set([0]);
@@ -3604,6 +3606,7 @@ function startRun(params: Omit<Parameters<typeof runAgent>[0], "run">): Delegate
 	while (options.runs?.has(id));
 	const run: DelegatedRun = agentRun({ id, slot: agent.slot, who: `${agent.harness} · ${agent.model}`, writes: params.writes, result: Promise.resolve(text("")), clock: stepOf(options).clock });
 	options.runs?.set(id, run);
+	if (options.runs) nameable.add(run);
 	run.result = runAgent({ ...params, run })
 		.catch((err: unknown) => text(err instanceof Error ? err.message : String(err), true))
 		.then((result) => {
