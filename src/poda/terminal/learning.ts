@@ -608,11 +608,26 @@ const testMissing = (all: readonly string[], covered: ReadonlySet<string>): stri
 /** Files named in a test scope or evidence list, normalized for comparison. */
 export const normFile = (path: string): string => fileKey(path);
 
+/** The maps already gone through, while one calculation asks them for many files and nothing can change them; null outside it. */
+let indexes: WeakMap<object, Map<string, string>> | null = null;
+
 export function hashOf(map: Readonly<Record<string, string>> | undefined, file: string): string | undefined {
 	if (!map) return undefined;
 	const wanted = normFile(file);
-	for (const [path, hash] of Object.entries(map)) if (normFile(path) === wanted) return hash;
-	return undefined;
+	if (!indexes) {
+		for (const [path, hash] of Object.entries(map)) if (normFile(path) === wanted) return hash;
+		return undefined;
+	}
+	let index = indexes.get(map);
+	if (!index) {
+		index = new Map();
+		for (const [path, hash] of Object.entries(map)) {
+			const key = normFile(path);
+			if (!index.has(key)) index.set(key, hash);
+		}
+		indexes.set(map, index);
+	}
+	return index.get(wanted);
 }
 
 /** A text scope that was not understood: a passing test covers nothing and a failure is as broad as the whole project. */
@@ -721,6 +736,16 @@ export function revisionCoversFiles(
  * diffs never count.
  */
 export function runStages(history: readonly PodaDelegationRecord[], options: EvidenceStageOptions = {}): Map<string, RunStageInfo> {
+	const outer = indexes;
+	indexes ??= new WeakMap();
+	try {
+		return stagesOf(history, options);
+	} finally {
+		indexes = outer;
+	}
+}
+
+function stagesOf(history: readonly PodaDelegationRecord[], options: EvidenceStageOptions): Map<string, RunStageInfo> {
 	const runs = history.filter((record): record is PodaDelegationRecord & { readonly runId: string } => record.kind === "run" && typeof record.runId === "string" && record.runId.length > 0);
 	const defects = defectsByRun(history);
 	const corrected = new Set([...correctedRuns(history)].map((record) => record.runId));
@@ -729,20 +754,20 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 	/** `currentHashes` are of one project: they only speak of records of that project or of those that do not say which one. */
 	const appliesNow = (...records: readonly ({ readonly project?: string } | undefined)[]): boolean =>
 		!options.project || records.every((record) => !record?.project || record.project === options.project);
-	const lateChange = (file: string, atMs: number, own?: PodaDelegationRecord): PodaDelegationRecord | null => {
-		const want = normFile(file);
-		for (const record of history) {
-			if (record === own || !sameProject(record, own)) continue;
-			const when = Date.parse(record.at);
-			if (!(when > atMs)) continue;
-			// A direct record is also of a file that was only looked at.
-			const changed = record.kind === "run" || (record.kind === "direct" && (record.direct === "edit" || record.direct === "undo"));
-			if (!changed) continue;
-			const files = [...(record.changed ?? []), ...(record.file ? [record.file] : [])].map(normFile);
-			if (files.includes(want)) return record;
+	/** Who changed each file, and when. */
+	const changes = new Map<string, { readonly record: PodaDelegationRecord; readonly at: number }[]>();
+	for (const record of history) {
+		// A direct record is also of a file that was only looked at.
+		if (record.kind !== "run" && !(record.kind === "direct" && (record.direct === "edit" || record.direct === "undo"))) continue;
+		const at = Date.parse(record.at);
+		for (const file of new Set([...(record.changed ?? []), ...(record.file ? [record.file] : [])].map(normFile))) {
+			const known = changes.get(file);
+			if (known) known.push({ record, at });
+			else changes.set(file, [{ record, at }]);
 		}
-		return null;
-	};
+	}
+	const lateChange = (file: string, atMs: number, own?: PodaDelegationRecord): boolean =>
+		(changes.get(normFile(file)) ?? []).some(({ record, at }) => at > atMs && record !== own && sameProject(record, own));
 	const current = (file: string, atMs: number, hashes: Readonly<Record<string, string>> | undefined, own?: PodaDelegationRecord, source?: { readonly project?: string }): { readonly ok: boolean; readonly expired: boolean } => {
 		const stored = hashOf(hashes, file);
 		const nowMap = options.currentHashes && appliesNow(own, source) ? options.currentHashes : undefined;
@@ -757,7 +782,9 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 		return { ok: true, expired: false };
 	};
 	// The events are of a task of this project: what they say of a file is not said of the one of another.
-	const allTests = testChecksOf(history, options.events, options.project);
+	const allTests = testChecksOf(history, options.events, options.project).map((test) => ({ test, at: Date.parse(test.at) }));
+	/** The audits that can say that something is right. */
+	const audits = history.filter((audit) => audit.kind === "run" && audit.clean && outcomeOf(audit) === "finished" && audit.verdict !== "partial" && audit.verdict !== "inconclusive" && audit.verdict !== "blocked" && roleOf(ranSlotOf(audit) ?? "") === "audit");
 	const out = new Map<string, RunStageInfo>();
 	for (const run of runs) {
 		const runId = run.runId;
@@ -776,7 +803,7 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 		let testUsed = false;
 		const activeFailures: TestCheck[] = [];
 		// Orchestrator tests: direct ledger records and task `test` events with scope and revision.
-		const tests = allTests.filter((test) => sameProject(test, run) && Date.parse(test.at) >= runAt);
+		const tests = allTests.filter(({ test, at }) => at >= runAt && sameProject(test, run)).map(({ test }) => test);
 		/** A passing test is evidence only for the files it covers, with the content they had when it ran. */
 		const passEffective = (test: TestCheck): boolean => {
 			const scope = test.scope.filter(Boolean);
@@ -870,10 +897,8 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 		const auditStale = new Set<string>();
 		/** Files that an audit read with the content that the run left, by the fingerprints of both. */
 		const auditProvedFiles = new Set<string>();
-		for (const audit of history) {
-			if (audit.kind !== "run" || !audit.clean || outcomeOf(audit) !== "finished" || audit.verdict === "partial" || audit.verdict === "inconclusive" || audit.verdict === "blocked") continue;
-			if (defects.has(runId) || corrected.has(runId)) continue;
-			if (roleOf(ranSlotOf(audit) ?? "") !== "audit" || ranSlotOf(audit) === ranSlotOf(run)) continue;
+		for (const audit of defects.has(runId) || corrected.has(runId) ? [] : audits) {
+			if (ranSlotOf(audit) === ranSlotOf(run)) continue;
 			if (Date.parse(audit.at) < runAt || !sameProject(audit, run)) continue;
 			const linked = audit.evidence ? Boolean(audit.reviewed?.includes(runId) || audit.audited === runId) : judgedByAudit(audit).includes(runId);
 			if (!linked) continue;
