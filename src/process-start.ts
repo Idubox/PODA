@@ -51,6 +51,12 @@ export function linuxProcessStart(pid: number, read: (path: string) => string = 
 /** The PowerShell of the system, by its full path. */
 export const windowsPowerShell = (): string => (process.env.SystemRoot ? `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` : "powershell.exe");
 
+/**
+ * Goes after `ConvertTo-Json`. PowerShell writes in the code page of the console, that turns “ into a plain quote, and leaves some control
+ * characters as they are: one in the command line of any process of the machine would break the whole list. Only plain ASCII leaves it.
+ */
+export const ASCII_JSON = "ForEach-Object { [regex]::Replace($_,'[^\\x20-\\x7E]',{ param($m) '\\u{0:x4}' -f [int][char]$m.Value }) }";
+
 /** Asks the system when a process began. Null when it did not say, or when what it says could be of two processes. Never rejects. */
 export async function askStartTime(pid: number): Promise<ProcessStart | null> {
 	if (!Number.isInteger(pid) || pid <= 0) return null;

@@ -21,11 +21,23 @@ import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { P07_5_BROKER_SCRIPT, recoverPodaBrokerState } from "../src/poda/p07-5-operational-broker.js";
+import { ownPort } from "./poda-broker-port.js";
 
 const PRELOAD = `
 const fs = require("fs"), net = require("net"), tls = require("tls");
-const read = fs.readFileSync, connect = net.connect;
-fs.readFileSync = (path, ...rest) => (path === "/broker/activation.json" ? Buffer.from(process.env.FAKE_ACTIVATION) : read(path, ...rest));
+const read = fs.readFileSync, rename = fs.renameSync, connect = net.connect;
+// The deadline counts from here: on a busy computer, starting Node may take longer than a short deadline.
+const times = { deadlineEpochMs: Date.now() + Number(process.env.FAKE_DEADLINE_MS), tokenExpiresAtEpochMs: Date.now() + Number(process.env.FAKE_DEADLINE_MS) + 30000 };
+fs.readFileSync = (path, ...rest) => {
+  if (path === "/broker/activation.json") return Buffer.from(process.env.FAKE_ACTIVATION);
+  if (path === process.env.PODA_BROKER_CONFIG) return JSON.stringify({ ...JSON.parse(read(path, "utf8")), ...times });
+  return read(path, ...rest);
+};
+// Windows refuses to replace a file that is being read: here it always happens to a status with an open reservation.
+fs.renameSync = (from, to) => {
+  if (process.env.FAKE_BUSY_STATUS && /"reservedGross": [1-9]/.test(read(from, "utf8"))) throw Object.assign(new Error("busy"), { code: "EPERM" });
+  return rename(from, to);
+};
 net.connect = (port, host) => {
   if (host !== "egress-proxy") throw new Error("unexpected destination");
   return connect(Number(process.env.FAKE_PROVIDER_PORT), "127.0.0.1");
@@ -125,12 +137,14 @@ const content = event(`,"choices":[{"index":0,"delta":{"content":"hello"}}]`);
 /**
  * Negative controls: PODA_MODEL_MUTANT breaks the broker on purpose, and the model must notice.
  *   release_sent: a request that was sent and failed is released instead of charged (an undercharge, I7);
- *   double_budget: the final admission check allows twice the budget (the earlier output clamp still holds: no breach);
+ *   double_budget: admission allows twice the budget, both the output clamp and the final check, so requests fit past it (I6);
  *   forget_reservations: open reservations are not counted, so concurrent requests are admitted past the budget (I6).
  */
 const MUTANTS: Record<string, [string, string][]> = {
 	release_sent: [["const charged = handedOff;", "const charged = false;"]],
 	double_budget: [
+		["const remainingGrossForOutput = CONFIG.budget.maxGrossTokens - settled.gross - reserved.gross - inputCeiling;", "const remainingGrossForOutput = 2 * CONFIG.budget.maxGrossTokens - settled.gross - reserved.gross - inputCeiling;"],
+		["const remainingNewForOutput = CONFIG.budget.maxNewTokens - settled.newTokens - reserved.newTokens - inputCeiling;", "const remainingNewForOutput = 2 * CONFIG.budget.maxNewTokens - settled.newTokens - reserved.newTokens - inputCeiling;"],
 		["if (settled.gross + reserved.gross + reservation.gross > CONFIG.budget.maxGrossTokens) {", "if (settled.gross + reserved.gross + reservation.gross > 2 * CONFIG.budget.maxGrossTokens) {"],
 		["if (settled.newTokens + reserved.newTokens + reservation.newTokens > CONFIG.budget.maxNewTokens) {", "if (settled.newTokens + reserved.newTokens + reservation.newTokens > 2 * CONFIG.budget.maxNewTokens) {"],
 	],
@@ -155,13 +169,15 @@ interface Run {
 	readonly records: Rec[];
 	/** Every status the broker wrote while the case ran. */
 	readonly statuses: { settledGross: number; reservedGross: number; maxGrossTokens: number }[];
+	/** The broker was killed after the client had part of the answer and before its end. */
+	readonly killedInFlight: boolean;
 }
 
 async function runCase(c: Case, options: { killWhile?: (index: number) => boolean; afterStop?: (stateDir: string) => void } = {}): Promise<Run> {
 	const outcomes = c.waves.flat();
 	const dir = mkdtempSync(join(tmpdir(), "poda-model-"));
 	const hasStall = outcomes.some((o) => o.kind === "stall_until_deadline");
-	const deadline = Date.now() + (hasStall ? 6_000 : 60_000);
+	const deadlineMs = hasStall && !options.killWhile ? 6_000 : 60_000;
 	const provider = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
 		const chunks: Buffer[] = [];
 		req.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -198,19 +214,16 @@ async function runCase(c: Case, options: { killWhile?: (index: number) => boolea
 		socket.write("HTTP/1.1 200 OK\r\n\r\n");
 		provider.emit("connection", socket);
 	}));
-	const free = createServer();
-	await Promise.all([proxy, free].map((server) => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))));
-	const port = (free.address() as AddressInfo).port;
-	await new Promise((resolve) => free.close(resolve));
+	await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
 	const paths = { config: join(dir, "config.json"), state: join(dir, "state"), control: join(dir, "control") };
+	const own = ownPort(paths.config);
 	mkdirSync(paths.control);
 	writeFileSync(join(paths.control, "commands.jsonl"), "");
 	writeFileSync(join(dir, "preload.cjs"), PRELOAD);
 	writeFileSync(join(dir, "broker.cjs"), brokerScript());
 	writeFileSync(paths.config, JSON.stringify({
-		missionId: "m", sessionId: "s", executionId: "e", expectedModel: MODEL, modelMaxTokens: 256, port, script: [],
+		missionId: "m", sessionId: "s", executionId: "e", expectedModel: MODEL, modelMaxTokens: 256, script: [],
 		tokenSha256: createHash("sha256").update(TOKEN).digest("hex"),
-		tokenExpiresAtEpochMs: deadline + 30_000, deadlineEpochMs: deadline,
 		requestLimits: { maxBytes: 262_144, maxConcurrent: c.concurrency, maxRequests: 64 },
 		budget: { maxGrossTokens: c.maxGross, maxNewTokens: c.maxGross },
 		upstream: {
@@ -218,16 +231,18 @@ async function runCase(c: Case, options: { killWhile?: (index: number) => boolea
 			proxy: { host: "egress-proxy", port: 8080 }, activationSha256: createHash("sha256").update(ACTIVATION).digest("hex"),
 		},
 	}));
-	const child = spawn(process.execPath, ["--require", join(dir, "preload.cjs"), join(dir, "broker.cjs")], {
+	const child = spawn(process.execPath, ["--require", join(dir, "preload.cjs"), ...own.args, join(dir, "broker.cjs")], {
 		env: {
 			...process.env, PODA_BROKER_CONFIG: paths.config, PODA_BROKER_STATE: paths.state, PODA_BROKER_CONTROL: paths.control,
-			FAKE_PROVIDER_PORT: String((proxy.address() as AddressInfo).port), FAKE_ACTIVATION: ACTIVATION,
+			FAKE_PROVIDER_PORT: String((proxy.address() as AddressInfo).port), FAKE_ACTIVATION: ACTIVATION, FAKE_DEADLINE_MS: String(deadlineMs),
+			...(options.killWhile ? { FAKE_BUSY_STATUS: "1" } : {}),
 		},
 		stdio: ["pipe", "pipe", "inherit"],
 	});
 	const closed = new Promise((resolve) => child.once("close", resolve));
 	const statusPath = join(paths.state, "status.json");
-	const statuses: Run["statuses"] = [];
+	const statuses: Run["statuses"][number][] = [];
+	let killedInFlight = false;
 	const sample = () => {
 		try {
 			const s = JSON.parse(readFileSync(statusPath, "utf8")) as { budget: { settledGross: number; reservedGross: number; maxGrossTokens: number } };
@@ -247,6 +262,7 @@ async function runCase(c: Case, options: { killWhile?: (index: number) => boolea
 	try {
 		child.stdin.write("fake-credential\n");
 		await Promise.race([new Promise((resolve) => child.stdout.once("data", resolve)), closed.then(() => Promise.reject(new Error("the broker did not start")))]);
+		const port = own.port();
 		let index = 0;
 		for (const wave of c.waves) {
 			refuseConnects = wave[0].kind === "never_sent";
@@ -258,8 +274,10 @@ async function runCase(c: Case, options: { killWhile?: (index: number) => boolea
 						method: "POST", body: bodyFor(mine), signal: abort.signal, headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
 					});
 					if (options.killWhile?.(mine) && response.status === 200) {
-						await response.body!.getReader().read();
+						const first = await response.body!.getReader().read();
+						killedInFlight = !first.done && child.exitCode === null && child.signalCode === null;
 						child.kill("SIGKILL");
+						await closed;
 						return;
 					}
 					if (outcome.kind === "cancel_before_report" && response.status === 200) {
@@ -275,7 +293,7 @@ async function runCase(c: Case, options: { killWhile?: (index: number) => boolea
 			for (let attempt = 0; records().length < index && attempt < 600; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 20));
 		}
 		sample();
-		return { records: records(), statuses };
+		return { records: records(), statuses, killedInFlight };
 	} finally {
 		clearInterval(sampler);
 		if (child.exitCode === null && child.signalCode === null) child.kill();
@@ -344,6 +362,7 @@ test("reservations follow the reference model: released, confirmed or imputed, n
 	const failures: string[] = [];
 	const tally: Record<string, number> = {};
 	const settlements: Record<string, number> = {};
+	assert.ok(SEEDS.length > 0, "PODA_MODEL_RUNS has to be at least 1: with no seeds nothing is checked");
 	for (const seed of SEEDS) {
 		const c = generate(seed);
 		for (const o of c.waves.flat()) tally[o.kind] = (tally[o.kind] ?? 0) + 1;
@@ -371,7 +390,10 @@ test("a broker that dies with a request in flight: recovery charges that reserva
 			after = { journal: read("reservations.jsonl"), rows: read<Rec>("accounting.jsonl"), totals };
 		},
 	});
-	assert.ok(run.statuses.some((status) => status.reservedGross > 0), "the request was admitted and in flight");
+	// status.json is no witness here: a broker killed before it could replace a file being read leaves the old one, and
+	// this run always makes it so (FAKE_BUSY_STATUS). What the client had, and the durable journal below, are.
+	assert.ok(run.killedInFlight, "the request was admitted and in flight");
+	assert.ok(run.statuses.every((status) => status.reservedGross === 0), "the status never showed the reservation");
 	const { journal, rows, totals } = after!;
 	const reservations = journal.filter((e) => e.type === "reserved");
 	assert.equal(reservations.length, 1, "one durable reservation");

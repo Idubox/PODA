@@ -58,6 +58,21 @@ Cambiar de CLI abre otra conversación. Cambiar solo el modelo o el esfuerzo la 
 
 Para algo largo, pide que las decisiones queden en un documento del proyecto: la memoria guarda los últimos intercambios, no todo.
 
+## Consultar algo de fuera del proyecto
+
+Pídelo en tu mensaje y vale para esa tarea:
+
+- **Un repositorio público de GitHub:** «investiga https://github.com/…». Después puedes nombrarlo sin la dirección.
+- **Un archivo de tu equipo:** «lee C:\…\tarea.md», con la ruta completa. Solo ese archivo y solo para leer.
+
+Lo que aparece dentro de un texto pegado no da permiso. Si pegas el mensaje entero, PODA te pregunta antes de enviarlo.
+
+`/fuentes` enseña lo que puede leer la tarea; `/fuentes permitir …` y `/fuentes quitar …` lo cambian. Claves, bases de datos y carpetas privadas no se leen
+aunque lo pidas. Una tarea nueva empieza sin permisos.
+
+Tras retirar una fuente, PODA tampoco la pide ni la entrega a través de tus servidores MCP, se llamen como se llamen, aunque un agente ya esté trabajando.
+No puede impedir lo que una CLI haga con sus propias herramientas de red. Si una pregunta menciona un repositorio y no está claro que quieras leerlo, PODA pregunta.
+
 ## Mientras trabaja
 
 | Quiero | Comando |
@@ -66,9 +81,13 @@ Para algo largo, pide que las decisiones queden en un documento del proyecto: la
 | Ver qué archivos cambiaron | `/cambios` |
 | Saber cuánto queda en cada cuenta | `/limite`, `/cuota` |
 | Saber qué costó y cómo salió | `/resultados` |
+| Saber quién cambió un archivo y si se revisó | Pregúntaselo al orquestador |
+
+Para lo último, el orquestador pide a PODA `archivo@history`, o `archivo@history?nombre` para una función. Recibe los cambios que hizo cada agente, la tarea para la que se hicieron, quién los revisó, la última prueba que pasó por ellos y los commits de git. No arranca ningún agente. PODA anota los cambios por archivo y no por línea: de quién es cada línea solo lo dice git, y solo si tiene commit.
 
 ## Si algo falla
 
+- **Un informe muy largo:** el orquestador lo recibe por partes y cada una le dice cuáles no ha pedido todavía. Si concluye antes de tiempo, dile que lea las que faltan en ese mismo turno. El registro completo queda siempre en el archivo del agente.
 - **Un agente no arranca:** `/agentes` → **Probar agente** dice por qué. `idu-pi doctor` revisa la instalación.
 - **OpenCode contesta error a todo:** cierra PODA y ejecuta `opencode service stop`.
 - **Tras actualizar PODA:** reiníciala; una ventana abierta sigue con la versión anterior.

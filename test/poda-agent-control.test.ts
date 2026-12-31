@@ -12,7 +12,7 @@ import { callDelegateTool, PODA_DO_TOOL, podaDoTool, runDelegateServer, stopAllR
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { createStdioMcpClient } from "../src/poda/terminal/mcp-client.js";
 import podaIduDoExtension from "../src/poda/terminal/pi-idu-do.js";
-import { killChildTreeAsync, killRecordedProcess, mayExist, probeProcess, processStartTime, recordedProcessEnded, type PodaProcessState } from "../src/poda/terminal/process-kill.js";
+import { killChildTreeAsync, killRecordedProcess, mayExist, probeProcess, processStartTime, recordedProcessEnded, sharedServiceName, strikeOnUnix, strikeRecordedProcess, suspectsLeft, type PodaProcessState } from "../src/poda/terminal/process-kill.js";
 import { stopMemory, type StoppableRecord } from "../src/poda/terminal/run-stop.js";
 import { RunStartCancelledError } from "../src/process-manager.js";
 import { linuxProcessStart, parseStart, sameStart, startText, type ProcessStart } from "../src/process-start.js";
@@ -173,7 +173,10 @@ test("agent control: an agent started without waiting is listed, looked at, wait
 });
 
 test("agent control: a wait lasts until there is news, and what one wait of a step brought is not held back by the others", async () => {
-	assert.deepEqual([waitMsOf("claude"), waitMsOf("codex"), waitMsOf(undefined)], [300_000, 30_000, 30_000]);
+	assert.deepEqual(
+		[waitMsOf("claude"), waitMsOf("opencode"), waitMsOf("pi"), waitMsOf("commandcode"), waitMsOf("codex"), waitMsOf("antigravity"), waitMsOf("kimi"), waitMsOf("mcode"), waitMsOf("qwen"), waitMsOf("gentle-shell"), waitMsOf(undefined)],
+		[300_000, 300_000, 300_000, 300_000, 120_000, 120_000, 30_000, 30_000, 30_000, 30_000, 30_000],
+	);
 	const f = fleet();
 	const options = { ...f.options, waits: { waitMs: 60_000 } };
 	const call = (args: object) => callDelegateTool(args, options);
@@ -565,6 +568,16 @@ test("agent control: a child that ended gets no signal, nor does a stranger that
 	await stranger.closed;
 	assert.equal(await stop, true);
 
+	if (process.platform === "win32") {
+		// A stop that was not confirmed ended it, and Node has not said so yet: that it is gone confirms nothing of what it had started.
+		const one = sleeper(t);
+		const asSeen = { pid: one.pid, exitCode: null, signalCode: null };
+		assert.equal(await killChildTreeAsync(asSeen, before((await processStartTime(one.pid))!)), false);
+		one.child.kill("SIGKILL");
+		await one.closed;
+		assert.equal(await killChildTreeAsync(asSeen), false);
+	}
+
 	// The child ends before what it started: asked again meanwhile, the answer is the one of the stop at work, not that the child is gone.
 	const child = { pid: 2 ** 30, exitCode: null as number | null, signalCode: null };
 	const first = killChildTreeAsync(child);
@@ -580,18 +593,36 @@ test("agent control: a run counts as stopped only when its record and all its pr
 	let kills: number[] = [];
 	const world = (after: "running" | "failed" | "completed") => ({ read: () => record(kills.length ? after : "running"), kill: async (pid: number) => (kills.push(pid), true) });
 	const yes = async () => true;
-	assert.equal(await endRun({ ...world("failed"), ended: yes, ...quick }), "stopped");
+	const roomy = { confirmMs: 5_000, pauseMs: 5 };
+	assert.equal(await endRun({ ...world("failed"), ended: yes, ...roomy }), "stopped");
 	assert.deepEqual(kills, [11, 12]);
 	kills = [];
 	assert.equal(await endRun({ ...world("failed"), ended: async (pid) => pid === 11, ...quick }), "unconfirmed", "one of its processes may still be there");
 	kills = [];
 	assert.equal(await endRun({ ...world("running"), ended: yes, ...quick }), "unconfirmed", "the record still says it works");
 	kills = [];
-	assert.equal(await endRun({ ...world("completed"), ended: yes, ...quick }), "finished");
+	assert.equal(await endRun({ ...world("completed"), ended: yes, ...roomy }), "finished");
 	kills = [];
 	assert.equal(await endRun({ read: () => record("failed"), kill: async () => assert.fail("it had ended"), ended: yes, ...quick }), "finished");
 	assert.equal(await endRun({ read: () => record("failed"), ended: async () => false, memory: { pids: new Map(), working: true, reached: true }, ...quick }), "unconfirmed", "a second try does not take the record at its word");
 	assert.equal(await endRun({ read: () => null, ...quick }), "unconfirmed", "a record that cannot be read says nothing");
+});
+
+test("agent control: a stop that takes longer than its confirmation is looked at once more, and not tried again", async () => {
+	let kills = 0;
+	const slow = async (): Promise<boolean> => {
+		await new Promise((next) => setTimeout(next, 60));
+		kills += 1;
+		return true;
+	};
+	const quick = { kill: slow, confirmMs: 20, pauseMs: 5 };
+	assert.equal(await endRun({ read: () => ({ status: kills ? "failed" : "running", pid: 11 }), ended: async () => true, ...quick }), "stopped", "it did its work, only late");
+	kills = 0;
+	assert.equal(await endRun({ read: () => ({ status: "running", pid: 11 }), ended: async () => true, ...quick }), "unconfirmed", "the record still says it works");
+	assert.equal(kills, 1);
+	kills = 0;
+	assert.equal(await endRun({ read: () => ({ status: kills ? "failed" : "running", pid: 11 }), ended: async () => false, ...quick }), "unconfirmed", "its process is still there");
+	assert.equal(kills, 1);
 });
 
 test("agent control: with real processes, the stop of one run ends its process and leaves another run's alone", async (t) => {
@@ -604,6 +635,55 @@ test("agent control: with real processes, the stop of one run ends its process a
 	// Its end, had there been one, takes a moment to be known here.
 	await settle(200);
 	assert.equal(other.alive(), true);
+});
+
+test("agent control: a process ended by a stop whose look at its children ran out of time is ended all the same, and counts as reached", { skip: process.platform !== "win32" }, async (t) => {
+	const one = sleeper(t);
+	// No time at all to look at its tree, as on a machine that takes seconds to list its processes.
+	assert.equal(await strikeRecordedProcess(one.pid, await processStartTime(one.pid), 0), "struck");
+	await one.closed;
+	assert.equal(one.alive(), false);
+	// One that is another's is neither ended nor reached.
+	const other = sleeper(t);
+	assert.equal(await strikeRecordedProcess(other.pid, ((await processStartTime(other.pid)) as number) - 60_000, 0), "unconfirmed");
+	assert.equal(other.alive(), true);
+});
+
+test("agent control: a stop that runs out of time after its first look says what it saw, and is confirmed later", { skip: process.platform !== "win32", timeout: 90_000 }, async (t) => {
+	// Time to begin the first look, which always goes to its end, and no other: the list of processes alone takes longer.
+	const one = sleeper(t);
+	assert.equal(await killChildTreeAsync(one.child, null, 60), false);
+	await one.closed;
+	let over = false;
+	for (let n = 0; n < 150 && !over; n++) {
+		over = await killChildTreeAsync(one.child);
+		if (!over) await settle(200);
+	}
+	assert.equal(over, true, "it does not stay in doubt for ever");
+});
+
+test("agent control: a process that ended by itself while its stop was on the way finished, and was not stopped", async (t) => {
+	const one = sleeper(t);
+	const began = (await processStartTime(one.pid))!;
+	one.child.kill("SIGKILL");
+	await one.closed;
+	assert.equal(await strikeRecordedProcess(one.pid, began), "gone");
+	let reads = 0;
+	assert.equal(await endRun({ read: () => ({ status: reads++ === 0 ? "running" : "failed", pidStartedAt: startText(began), pid: one.pid }), pauseMs: 5 }), "finished");
+});
+
+test("agent control: on Unix, one that had ended before the signal is not one that was ended", () => {
+	const failing = (code: string) => () => { throw Object.assign(new Error(code), { code }); };
+	assert.equal(strikeOnUnix(42, failing("ESRCH")), "gone");
+	assert.equal(strikeOnUnix(42, failing("EPERM")), "unconfirmed");
+	const sent: number[] = [];
+	assert.equal(strikeOnUnix(42, (pid, signal) => { if (pid < 0) failing("ESRCH")(); if (signal === "SIGKILL") sent.push(pid); }), "ended");
+	assert.deepEqual(sent, [42]);
+});
+
+test("agent control: a shared service is known with its arguments in quotes too", () => {
+	for (const line of ['opencode.exe "serve" "--service"', 'opencode.exe serve --port 1 "--service"', 'node "C:\\npm\\opencode.js" "serve" --service', "opencode serve --service"]) assert.equal(sharedServiceName(line), "opencode-service", line);
+	for (const line of ['opencode run "serve --service"', "opencode serve --port 1", 'opencode "serve --service"']) assert.equal(sharedServiceName(line), null, line);
 });
 
 test("agent control: a bridge that closes lets PODA's server stop its agents instead of killing it at once", async (t) => {
@@ -675,7 +755,8 @@ test("agent control: the processes of a stop are all those it was seen with, and
 	const lost = () => reads({ status: "running", runnerPid: 12 }, { status: "running", pid: 11 }, { status: "failed" });
 	assert.equal(await endRun({ read: lost(), kill, ended: async (pid) => pid !== 12, ...quick }), "unconfirmed", "the record forgot it, the stop did not");
 	const asked = new Set<number>();
-	assert.equal(await endRun({ read: lost(), kill, ended: async (pid) => (asked.add(pid), true), ...quick }), "stopped");
+	// It ends as soon as the third reading says so. In 30 ms, a busy machine may not get to it.
+	assert.equal(await endRun({ read: lost(), kill, ended: async (pid) => (asked.add(pid), true), confirmMs: 5_000, pauseMs: 5 }), "stopped");
 	assert.deepEqual([...asked].sort(), [11, 12]);
 	assert.equal(await endRun({ read: reads({ status: "running" }, { status: "failed" }), kill, ended: async () => true, ...quick }), "unconfirmed", "no process was ever known");
 	// A stop that reached nothing did not stop the run that failed later, also when that is seen by the next try.
@@ -827,12 +908,60 @@ ${sleep};`);
 		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 	});
 	await settle(300);
-	assert.equal(await killChildTreeAsync(root), true);
+	let confirmed = await killChildTreeAsync(root);
 	await closed;
+	// Another test's process that was born in that moment leaves it in doubt while it lives. One of these would hold it for longer than this waits.
+	for (let n = 0; n < 100 && !confirmed; n++) {
+		await settle(200);
+		confirmed = await killChildTreeAsync(root);
+	}
+	assert.equal(confirmed, true);
 	await settle(300);
 	assert.ok(pids().length > 0);
 	assert.deepEqual(pids().filter((pid) => mayExist(pid)), [], `of ${pids().length} started`);
 	assert.equal(bystander.alive(), true);
+});
+
+test("agent control: what is born as the tree ends, of a parent that nobody saw, is left alone, and the stop is not confirmed until it is gone", { skip: process.platform !== "win32" && "Windows only", timeout: 120_000 }, async (t) => {
+	// It is not of the tree, and that is the point: nothing tells it from one that is. Each `cmd` starts a `ping` and ends;
+	// the `ping` lasts more than a stop does, which takes some seconds with this many processes in the list.
+	const launcher = spawn(process.execPath, ["-e", `const { spawn } = require("node:child_process"); setInterval(() => spawn("cmd", ["/d", "/c", "start", "/b", "ping", "-n", "21", "127.0.0.1"], { stdio: "ignore", windowsHide: true }), 120)`], { stdio: "ignore", windowsHide: true });
+	const closed = new Promise((done) => launcher.once("close", done));
+	t.after(async () => (launcher.kill(), await closed));
+	let doubted: ReturnType<typeof sleeper>["child"] | null = null;
+	for (let tries = 0; tries < 15 && !doubted; tries++) {
+		const one = sleeper(t);
+		await settle(100);
+		const confirmed = await killChildTreeAsync(one.child);
+		await one.closed;
+		if (!confirmed) doubted = one.child;
+	}
+	launcher.kill();
+	assert.ok(doubted, "one of the stops met such a process");
+	assert.equal(await killChildTreeAsync(doubted), false, "asked again it is still there: it was not ended");
+	let over = false;
+	for (let n = 0; n < 200 && !over; n++) {
+		await settle(200);
+		over = await killChildTreeAsync(doubted);
+	}
+	assert.equal(over, true, "gone by itself, and the doubt with it");
+});
+
+test("agent control: that a doubtful process ended does not clear what it had started, and a stranger with its number adds nothing", () => {
+	const at = (second: number): { created: string; startedAt: number } => ({ created: `202612311000${String(second).padStart(2, "0")}.000000`, startedAt: Date.UTC(2026, 11, 31, 10, 0, second) });
+	const row = (pid: number, ppid: number, second: number, commandLine = "node work.js") => ({ pid, ppid, created: at(second).created, commandLine });
+	const suspects = [{ pid: 2 ** 29 + 1, startedAt: at(10).startedAt }];
+	const [one, child, grandchild] = [suspects[0]!.pid, 2 ** 29 + 2, 2 ** 29 + 3];
+	const left = (...rows: ReturnType<typeof row>[]): number[] => suspectsLeft({ suspects }, rows).map((found) => found.pid).sort();
+	// A stop that ran out of time leaves the moment in which something could be born unseen: what has a parent there is explained, and the rest is not.
+	const window = { from: at(20).startedAt, to: at(22).startedAt };
+	assert.deepEqual(suspectsLeft({ suspects: [], window }, [row(40, 39, 21), row(41, 38, 25), row(42, 38, 18), row(43, 44, 21), row(44, 1, 10), row(45, 46, 21), row(46, 1, 23), row(47, 39, 21, "opencode serve --service")]).map((found) => found.pid), [40, 45]);
+	assert.deepEqual(left(row(one, 4, 10)), [one], "it is still there");
+	assert.deepEqual(left(row(child, one, 11), row(grandchild, child, 12)), [child, grandchild], "it ended, and what it started did not");
+	assert.deepEqual(left(row(one, 4, 20), row(child, one, 11), row(grandchild, one, 21)), [child], "its number is another's, and so is what was born later");
+	assert.deepEqual(left(row(child, one, 9)), [], "born before it: not its child");
+	assert.deepEqual(left(row(child, one, 11, "opencode serve --service")), [], "a shared service is nobody's");
+	assert.deepEqual(left(), []);
 });
 
 test("agent control: a run whose owner is gone without stopping it ends by itself, and one without an owner goes on", { timeout: 60_000 }, async (t) => {

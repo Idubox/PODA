@@ -376,6 +376,9 @@ const alive = (pid: number): boolean => {
 };
 
 test("armario property: read-only use of a server and skill, refusals, redaction, cut and closed at the end", async (t) => {
+	// Before the hooks that remove the folders: a broker left open by a failure keeps them in use, holds the whole run and hides what failed.
+	let close: () => unknown = () => {};
+	t.after(async () => void (await close()));
 	const box = repo(t);
 	const root = mkdtempSync(join(tmpdir(), "poda-armario-orch-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -402,6 +405,7 @@ test("armario property: read-only use of a server and skill, refusals, redaction
 	});
 	const records: PodaDelegationRecord[] = [];
 	const options = { port: portOf([], { offer: ["fake"], skills: ["release"] }), workingDir: box.dir, clean: true, armario: storeOf(), ledger: ledgerOf(records) };
+	close = () => stopAllRuns(options);
 
 	const echo = await callDelegateTool({ armario: { server: "fake", tool: "echo", arguments: { text: "hola" } } }, options);
 	assert.equal(echo.isError, undefined);
@@ -413,7 +417,9 @@ test("armario property: read-only use of a server and skill, refusals, redaction
 	assert.equal(resultText(secret).includes("supersecreto123456789"), false, "results are redacted");
 	const huge = "x".repeat(25_000);
 	const cut = await callDelegateTool({ armario: { server: "fake", tool: "echo", arguments: { text: huge } } }, options);
-	assert.ok(resultText(cut).length <= 20_000, "results are cut to 20,000 characters");
+	const [shown, notice] = resultText(cut).split("\n\n[cut: ");
+	assert.equal(shown!.length, 20_000, "results are cut to 20,000 characters");
+	assert.match(notice ?? "", /^5005 characters more, not shown/, "and what was left out is said");
 
 	const wipe = await callDelegateTool({ armario: { server: "fake", tool: "wipe" } }, options);
 	assert.equal(wipe.isError, true);

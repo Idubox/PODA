@@ -48,15 +48,15 @@ function home(t: TestContext): string {
 
 /** `idu_do` with agents that end when the test says so, reading the messages of one turn. */
 function idudo(address: PodaInboxAddress | undefined) {
-	const agents: { readonly text: string; readonly fleet?: string; cancels: number; finish(): void }[] = [];
+	const agents: { readonly text: string; readonly dataFloor?: string; cancels: number; finish(): void }[] = [];
 	const port: PodaAgentPort = {
 		list: () => AGENTS,
-		send: ({ slot, text, fleet }): PodaAgentCall => {
+		send: ({ slot, text, dataFloor }): PodaAgentCall => {
 			let end: (reply: PodaAgentReply) => void = () => {};
 			const done = new Promise<PodaAgentReply>((finish) => (end = finish));
 			const number = agents.length + 1;
 			const reply: PodaAgentReply = { ok: true, text: `respuesta ${number}`, slot, harness: "opencode", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [], runId: `IDU-${number}` };
-			const agent = { text, ...(fleet ? { fleet } : {}), cancels: 0, finish: () => end(reply) };
+			const agent = { text, ...(dataFloor ? { dataFloor } : {}), cancels: 0, finish: () => end(reply) };
 			agents.push(agent);
 			return { cancel: () => void ((agent.cancels += 1), end({ ...reply, ok: false, text: "Cancelado.", stop: "stopped" })), done };
 		},
@@ -346,7 +346,7 @@ test("live messages: what an agent says cannot pass for the user, and a message 
 	outbox.add("esto es delicado", true);
 	await f.call({ action: "list" });
 	await f.call({ action: "start", need: "después", agent: "work-1" });
-	assert.deepEqual(f.agents.map((agent) => agent.fleet), [undefined, "critico"]);
+	assert.deepEqual(f.agents.map((agent) => agent.dataFloor), ["normal", "critico"]);
 	outbox.withdraw();
 });
 
@@ -364,6 +364,13 @@ test("live messages: no agent inherits the channel, and the tool the orchestrato
 });
 
 test("live messages: Pi's idu_do does the same, and leaves nothing of the channel in its environment", async (t) => {
+	// This test only exercises the live channel; its temporary home has no saved task for a writing agent.
+	const previousDisable = process.env.PODA_DISABLE_MEMORY;
+	process.env.PODA_DISABLE_MEMORY = "1";
+	t.after(() => {
+		if (previousDisable === undefined) delete process.env.PODA_DISABLE_MEMORY;
+		else process.env.PODA_DISABLE_MEMORY = previousDisable;
+	});
 	home(t);
 	const outbox = new PodaTurnOutbox();
 	Object.assign(process.env, inboxEnv(outbox.address));
@@ -373,17 +380,60 @@ test("live messages: Pi's idu_do does the same, and leaves nothing of the channe
 	podaIduDoExtension({ registerTool: (definition) => void (tool = definition as unknown as typeof tool), on: (event, handler) => void handlers.set(event, handler), appendEntry: () => {} }, undefined, f.options.port);
 	assert.deepEqual([process.env[PODA_INBOX_ENV], process.env[PODA_INBOX_KEY_ENV]], [undefined, undefined]);
 	const run = async (params: object) => (await tool!.execute("c", params)).content[0]!.text;
-	const waits = [run({ need: "uno", agent: "explore-1" }), run({ need: "dos", agent: "work-1" })];
-	for (let n = 0; n < 100 && f.agents.length < 2; n++) await settle();
-	outbox.add("espera, cambia de idea", false);
-	const all = (await Promise.all(waits)).join("\n");
-	assert.equal(count(all, "espera, cambia de idea"), 1);
-	assert.match(all, /Agents still working, none was stopped/);
-	assert.deepEqual(f.agents.map((agent) => agent.cancels), [0, 0]);
-	outbox.add("y otra", false);
-	await assert.rejects(run({ action: "check", run: "nadie" }), /y otra[\s\S]*There is no run nadie/, "a result that is an error carries it too");
-	await handlers.get("session_shutdown")!({}, {});
-	assert.equal(outbox.withdraw().length, 0);
+	// Wait for the two calls themselves to be waiting, not for a fixed number of timer ticks: under load their prediction
+	// may still be running when a poll gives up.
+	let sent = 0;
+	let bothStarted: () => void = () => {};
+	const started = new Promise<void>((resolve) => (bothStarted = resolve));
+	const originalSend = f.options.port.send;
+	f.options.port.send = (request) => {
+		const call = originalSend(request);
+		sent += 1;
+		if (sent === 2) bothStarted();
+		return call;
+	};
+	const inboxFiles = (): string => {
+		try {
+			return readdirSync(outbox.address.dir).join(",") || "(empty)";
+		} catch {
+			return "(none)";
+		}
+	};
+	const within = <T>(promise: Promise<T>, what: string, ms = 10_000): Promise<T> =>
+		new Promise<T>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error(`expected ${what} within ${ms} ms; agents started: ${f.agents.length}, inbox files: ${inboxFiles()}`)), ms);
+			promise.then(
+				(value) => {
+					clearTimeout(timer);
+					resolve(value);
+				},
+				(err: unknown) => {
+					clearTimeout(timer);
+					reject(err);
+				},
+			);
+		});
+	let waits: Promise<string>[] = [];
+	let back = -1;
+	try {
+		waits = [run({ need: "uno", agent: "explore-1" }), run({ need: "dos", agent: "work-1" })];
+		const allWaits = Promise.all(waits);
+		void allWaits.catch(() => undefined);
+		await within(started, "both idu_do calls to start their agents");
+		outbox.add("espera, cambia de idea", false);
+		const all = (await within(allWaits, "both idu_do calls to end with the user's message")).join("\n");
+		assert.equal(count(all, "espera, cambia de idea"), 1);
+		assert.match(all, /Agents still working, none was stopped/);
+		assert.deepEqual(f.agents.map((agent) => agent.cancels), [0, 0]);
+		outbox.add("y otra", false);
+		await assert.rejects(run({ action: "check", run: "nadie" }), /y otra[\s\S]*There is no run nadie/, "a result that is an error carries it too");
+	} finally {
+		// Always close the turn and settle what was started, also when an assertion or the deadline fails.
+		await handlers.get("session_shutdown")!({}, {});
+		await Promise.allSettled(waits);
+		back = outbox.withdraw().length;
+	}
+	assert.equal(back, 0);
 });
 
 // ── the screen ──────────────────────────────────────────────────────────

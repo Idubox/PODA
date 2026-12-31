@@ -9,14 +9,18 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { unwrapCmdExecutable } from "../../cmdline.js";
-import { redactSecretsInText, scanFileContent } from "../../security-scan.js";
+import { redactSecretsDeep, redactSecretsInText, scanFileContent } from "../../security-scan.js";
 import { resolveWorkerMcpLaunch, type WorkerMcpLaunch } from "../../worker-capsule.js";
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
-import { killProcessTreeAsync } from "./process-kill.js";
+import { killChildTreeAsync } from "./process-kill.js";
+import { confineProjectPath, decideServer, isCodegraphLaunch, sourceGuard, suspensionMessage, type ServerDecision, type SourceGuard } from "./source-isolation.js";
 import { checkedMochilaServerLaunch, mochilaItemFor } from "./mochila.js";
+import { definitionOf, listTools, missingFor } from "./tool-list.js";
 
 export const ARMARIO_SERVER = "poda";
 export const ARMARIO_TOOL_NAME = "armario";
+/** How an answer begins when the server did not start, ended or did not answer, unlike an error that the server itself gave. */
+export const ARMARIO_FAILED = "The armario could not do it";
 /** What a read-only Pi worker must be allowed to call: Pi names MCP tools bare or after their server. */
 export const ARMARIO_PI_TOOLS = [ARMARIO_TOOL_NAME, `${ARMARIO_SERVER}_${ARMARIO_TOOL_NAME}`] as const;
 
@@ -66,6 +70,21 @@ function containedReal(root: string, path: string): string | null {
 	}
 }
 
+/** What was actually started for a child, kept apart from the configuration that may change meanwhile. */
+function cloneLaunch(launch: WorkerMcpLaunch): WorkerMcpLaunch {
+	return {
+		...launch,
+		args: [...(launch.args ?? [])],
+		...(launch.env ? { env: { ...launch.env } } : {}),
+	};
+}
+
+/** Only what affects starting the server: two launches with the same one reuse the same child. */
+function launchSignature(launch: WorkerMcpLaunch): string {
+	const env = Object.entries(launch.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
+	return JSON.stringify([launch.command ?? "", launch.args ?? [], launch.cwd ?? null, launch.url ?? null, env, launch.origin ?? null]);
+}
+
 /** The first `MAX_READ_BYTES` of a file. */
 function readHead(path: string, max = MAX_READ_BYTES): string {
 	const fd = openSync(path, "r");
@@ -96,6 +115,17 @@ export interface ArmarioBrokerSpec {
 	readonly suggested: readonly string[];
 	/** A read-only agent: tools that say they write are refused. */
 	readonly readOnly: boolean;
+	/** The task it works for, where PODA keeps it: what the user withdraws from it counts from the next call, although the agent was already at work. */
+	readonly task?: { readonly id: string; readonly root: string };
+}
+
+/** The guard of an agent that works for a task, loaded only then. */
+export async function armarioSourceGuard(spec: Pick<ArmarioBrokerSpec, "task" | "workingDir">): Promise<SourceGuard | undefined> {
+	if (!spec.task) return undefined;
+	const { id, root } = spec.task;
+	const { filePodaTaskStore } = await import("./task-recovery.js");
+	const store = filePodaTaskStore(spec.workingDir, { root });
+	return sourceGuard(() => store.getTask(id), spec.workingDir, true);
 }
 
 /** One request the agent made, as the log keeps it. */
@@ -198,6 +228,7 @@ export function armarioBrokerArgs(scriptPath: string, spec: ArmarioBrokerSpec): 
 		"--servers", spec.servers.join(","),
 		"--suggest", spec.suggested.join(","),
 		...(spec.readOnly ? ["--read-only"] : []),
+		...(spec.task ? ["--task", spec.task.id, "--task-root", spec.task.root] : []),
 	];
 }
 
@@ -215,6 +246,7 @@ export function parseArmarioBrokerArgs(argv: readonly string[]): ArmarioBrokerSp
 		servers: list("--servers"),
 		suggested: list("--suggest"),
 		readOnly: argv.includes("--read-only"),
+		...(value("--task") ? { task: { id: value("--task"), root: value("--task-root") } } : {}),
 	};
 }
 
@@ -227,6 +259,8 @@ export interface ToolInfo {
 
 /** One MCP server, started on the first request and kept until the agent ends. */
 export class McpChild {
+	/** The launch this exact child was started with: judging its answers must not depend on what is configured now. */
+	public readonly launch: WorkerMcpLaunch;
 	private readonly proc: ChildProcess;
 	private nextId = 1;
 	private readonly waiting = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
@@ -237,9 +271,11 @@ export class McpChild {
 	public readonly ready: Promise<void>;
 
 	public constructor(launch: WorkerMcpLaunch, env: NodeJS.ProcessEnv, cwd: string) {
+		this.launch = cloneLaunch(launch);
 		const command = unwrapCmdExecutable(launch.command, launch.args);
 		this.proc = spawn(command.command, command.args, {
-			cwd: launch.cwd ?? cwd,
+			// From the project, as when it is decided whether it may be used, and not from wherever PODA's server runs.
+			cwd: launch.cwd ? resolve(cwd, launch.cwd) : cwd,
 			env,
 			stdio: ["pipe", "pipe", "ignore"],
 			windowsHide: true,
@@ -248,11 +284,13 @@ export class McpChild {
 		});
 		this.proc.stdout?.setEncoding("utf8");
 		this.proc.stdout?.on("data", (chunk: string) => this.read(chunk));
+		this.proc.stdout?.on("error", (err) => this.fail(`its output failed: ${err.message}`));
 		this.proc.stdin?.on("error", (err) => this.fail(`its input failed: ${err.message}`));
 		this.gone = new Promise((resolve) => {
 			this.proc.on("error", (err) => {
 				this.fail(err.message);
-				resolve();
+				// Once it has started, this only says that an order to end it failed.
+				if (this.proc.pid === undefined) resolve();
 			});
 			this.proc.on("exit", (code) => {
 				this.fail(`it ended (code ${code ?? "?"})`);
@@ -342,9 +380,7 @@ export class McpChild {
 		} catch {
 			// Already gone.
 		}
-		if (this.proc.exitCode === null && this.proc.signalCode === null) {
-			await killProcessTreeAsync(this.proc.pid);
-		}
+		await killChildTreeAsync(this.proc);
 		let timer: NodeJS.Timeout | undefined;
 		await Promise.race([this.gone, new Promise<void>((done) => (timer = setTimeout(done, STOP_GRACE_MS)))]);
 		if (timer) clearTimeout(timer);
@@ -464,6 +500,21 @@ export function cleanServerEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS
 }
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
+
+/** Everything readable in an answer of a server, for whoever takes only text: a file often comes in a part after the first one. */
+export function textOfResult(result: { readonly content?: unknown } | null | undefined): string {
+	if (!Array.isArray(result?.content)) return "";
+	return (result.content as unknown[])
+		.map((part) => {
+			if (typeof part !== "object" || part === null) return "";
+			const { type, text, resource, uri } = part as { type?: unknown; text?: unknown; resource?: { text?: unknown; uri?: unknown }; uri?: unknown };
+			if (typeof text === "string") return text;
+			if (typeof resource?.text === "string") return resource.text;
+			return `[${String(type ?? "part")} not shown${typeof (uri ?? resource?.uri) === "string" ? `: ${String(uri ?? resource?.uri)}` : ""}]`;
+		})
+		.filter(Boolean)
+		.join("\n\n");
+}
 const textResult = (text: string, isError = false): ToolResult => ({ content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) });
 
 function cut(text: string): string {
@@ -484,6 +535,7 @@ export class ArmarioBroker {
 		private readonly spec: ArmarioBrokerSpec,
 		// Memoria is PODA's own: started from PODA, never from the user's configuration.
 		private readonly launchOf: (server: string) => WorkerMcpLaunch | null = (server) => (server.toLowerCase() === MEMORIA_SERVER ? memoriaLaunch(spec.workingDir) : resolveWorkerMcpLaunch(spec.harness, server, { homeDir: spec.homeDir })),
+		private readonly guard?: SourceGuard,
 	) {}
 
 	private skills(): ArmarioSkill[] {
@@ -533,29 +585,70 @@ export class ArmarioBroker {
 		return { ...cleanServerEnv(process.env), ...(launch.env ?? {}) };
 	}
 
-	private async child(name: string): Promise<McpChild> {
+	/** The exact launch that would be started: the mochila first, then the user's configuration or PODA's memoria. */
+	private resolveLaunch(name: string): { readonly launch: WorkerMcpLaunch | null; readonly env?: NodeJS.ProcessEnv; readonly error?: string } {
+		const item = mochilaItemFor(name, this.iduHome());
+		if (item && item.kind === "server") {
+			// The same validation runs again every time it is about to be started.
+			const checked = checkedMochilaServerLaunch(name, this.iduHome());
+			if (!checked) return { launch: null, error: `${name} is no longer in PODA's mochila` };
+			if (!checked.ok) return { launch: null, error: `${name} cannot be started: ${checked.reason}` };
+			const launch: WorkerMcpLaunch = { ...checked.launch, origin: "mochila" };
+			return { launch, env: this.mochilaChildEnv(launch) };
+		}
+		const launch = this.launchOf(name);
+		if (!launch) return { launch: null, error: `${name} cannot be started from here` };
+		const withOrigin: WorkerMcpLaunch = { ...launch, origin: launch.origin ?? (name.toLowerCase() === MEMORIA_SERVER ? "poda" : "user") };
+		return { launch: withOrigin, env: this.childEnv(withOrigin) };
+	}
+
+	private decision(name: string, launch: WorkerMcpLaunch | null): ServerDecision {
+		return this.guard?.(name, launch) ?? { use: "keep", proof: "sin retiradas en esta tarea" };
+	}
+
+	private async stopChild(name: string, child: McpChild | undefined = this.children.get(name)): Promise<void> {
+		if (!child) return;
+		// Close only this instance; another child already stored under the name must stay alive.
+		if (this.children.get(name) === child) this.children.delete(name);
+		await child.stop();
+	}
+
+	/** A process already started that is now suspended is stopped: also one started with a launch that is suspended now. */
+	private async stopSuspended(): Promise<void> {
+		for (const [name, child] of [...this.children]) {
+			const { launch } = this.resolveLaunch(name);
+			const current = this.decision(name, launch);
+			const wasStarted = this.decision(name, child.launch);
+			if (current.use === "suspend" || wasStarted.use === "suspend") await this.stopChild(name, child);
+		}
+	}
+
+	private async child(name: string, resolved?: ReturnType<ArmarioBroker["resolveLaunch"]>): Promise<McpChild> {
+		const launchInfo = resolved ?? this.resolveLaunch(name);
 		let child = this.children.get(name);
+		while (child && (!launchInfo.launch || launchSignature(child.launch) !== launchSignature(launchInfo.launch))) {
+			await this.stopChild(name, child);
+			// Another call may have started the new one meanwhile: a second one would leave it without anybody to close it.
+			child = this.children.get(name);
+		}
 		if (!child) {
-			const item = mochilaItemFor(name, this.iduHome());
-			let launch: WorkerMcpLaunch | null;
-			let env: NodeJS.ProcessEnv;
-			if (item && item.kind === "server") {
-				// The same validation runs again every time it is about to be started.
-				const checked = checkedMochilaServerLaunch(name, this.iduHome());
-				if (!checked) throw new Error(`${name} is no longer in PODA's mochila`);
-				if (!checked.ok) throw new Error(`${name} cannot be started: ${checked.reason}`);
-				launch = checked.launch;
-				env = this.mochilaChildEnv(launch);
-			} else {
-				launch = this.launchOf(name);
-				if (!launch) throw new Error(`${name} cannot be started from here`);
-				env = this.childEnv(launch);
-			}
-			child = new McpChild(launch, env, this.spec.workingDir);
+			if (!launchInfo.launch) throw new Error(launchInfo.error ?? `${name} cannot be started from here`);
+			if (launchInfo.launch.url !== undefined) throw new Error(`${name} se alcanza por URL y el armario solo arranca servidores locales`);
+			const decision = this.decision(name, launchInfo.launch);
+			if (decision.use === "suspend") throw new Error(suspensionMessage(name, decision));
+			child = new McpChild(launchInfo.launch, launchInfo.env ?? this.childEnv(launchInfo.launch), this.spec.workingDir);
 			this.children.set(name, child);
-			child.ready.catch(() => this.children.delete(name));
+			const started = child;
+			child.ready.catch(() => {
+				if (this.children.get(name) === started) this.children.delete(name);
+			});
 		}
 		await child.ready;
+		const afterStart = this.decision(name, child.launch);
+		if (afterStart.use === "suspend") {
+			await this.stopChild(name, child);
+			throw new Error(suspensionMessage(name, afterStart));
+		}
 		if (!child.tools) {
 			const tools: ToolInfo[] = [];
 			let cursor: string | undefined;
@@ -573,7 +666,9 @@ export class ArmarioBroker {
 	private catalog(): string {
 		const lines = ["PODA's armario: what you can ask for, besides what you already have."];
 		const suggested = new Set(this.spec.suggested.map((name) => name.toLowerCase()));
-		const servers = [...this.spec.servers].sort((a, b) => Number(suggested.has(b.toLowerCase())) - Number(suggested.has(a.toLowerCase())) || a.localeCompare(b));
+		const servers = [...this.spec.servers]
+			.filter((name) => this.decision(name, this.resolveLaunch(name).launch).use === "keep")
+			.sort((a, b) => Number(suggested.has(b.toLowerCase())) - Number(suggested.has(a.toLowerCase())) || a.localeCompare(b));
 		lines.push(
 			servers.length
 				? `MCP servers: ${servers.map((name) => `${name}${suggested.has(name.toLowerCase()) ? " (suggested)" : ""}`).join(", ")}. Call with \`server\` to see its tools, then with \`server\`, \`tool\` and \`arguments\` to use one.`
@@ -590,13 +685,46 @@ export class ArmarioBroker {
 		return lines.join("\n");
 	}
 
+	/**
+	 * Answers one request. What a server, a skill or an error says goes to a model and to its provider: secrets with a known
+	 * shape are hidden in every part of it, and the rest of the answer keeps its shape.
+	 */
 	public async call(args: unknown): Promise<ToolResult> {
+		return redactSecretsDeep(await this.answer(args));
+	}
+
+	/** Whether a server already started has a tool of that name: only such a name is kept in a record. */
+	public hasTool(server: string, tool: string): boolean {
+		return this.children.get(this.server(server) ?? "")?.tools?.some((entry) => entry.name === tool) === true;
+	}
+
+	/** The tools of a server that this armario may call, started if it was not. Rejects when it does not start. */
+	public async usableTools(server: string): Promise<readonly ToolInfo[]> {
+		const name = this.server(server);
+		if (!name) return [];
+		const resolved = this.resolveLaunch(name);
+		const before = this.decision(name, resolved.launch);
+		if (before.use === "suspend") {
+			await this.stopChild(name);
+			return [];
+		}
+		const child = await this.child(name, resolved);
+		const after = this.decision(name, child.launch);
+		if (after.use === "suspend") {
+			await this.stopChild(name, child);
+			return [];
+		}
+		return (child.tools ?? []).filter((tool) => !this.spec.readOnly || this.readable(name, tool));
+	}
+
+	private async answer(args: unknown): Promise<ToolResult> {
 		const input = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
 		try {
+			await this.stopSuspended();
 			if (typeof input.skill === "string" && input.skill.trim()) {
 				const wanted = input.skill.trim().toLowerCase();
 				const skill = this.skills().find((entry) => entry.name.toLowerCase() === wanted);
-				if (!skill) return textResult(`There is no skill "${input.skill}".\n\n${this.catalog()}`, true);
+				if (!skill) return textResult(`There is no skill "${input.skill}". Call it without arguments to see what there is.`, true);
 				const body = readHead(skill.path);
 				this.log({ kind: "skill", name: skill.name });
 				return textResult(cut(`${body}\n\n[Its folder, for the files it names: ${dirname(skill.path)}]`));
@@ -610,29 +738,76 @@ export class ArmarioBroker {
 			}
 			if (typeof input.server === "string" && input.server.trim()) {
 				const name = this.server(input.server.trim());
-				if (!name) return textResult(`The armario has no server "${input.server}".\n\n${this.catalog()}`, true);
+				if (!name) return textResult(`The armario has no server "${input.server}". Call it without arguments to see what there is.`, true);
+				const resolved = this.resolveLaunch(name);
+				const before = this.decision(name, resolved.launch);
+				if (before.use === "suspend") {
+					await this.stopChild(name);
+					return textResult(suspensionMessage(name, before), true);
+				}
+				if (!resolved.launch) return textResult(`${ARMARIO_FAILED}: ${resolved.error ?? `${name} cannot be started from here`}`, true);
+				if (resolved.launch.url !== undefined) return textResult(`${name} se alcanza por URL y el armario solo arranca servidores locales.`, true);
 				const toolName = typeof input.tool === "string" ? input.tool.trim() : "";
-				const child = await this.child(name);
+				let scopedArguments = input.arguments;
+				const configuredLaunch = resolved.launch;
+				if (toolName && (name.toLowerCase() === "codegraph" || isCodegraphLaunch(configuredLaunch, this.spec.workingDir))) {
+					const confined = confineProjectPath(input.arguments, this.spec.workingDir);
+					if (!confined) return textResult("projectPath lleva a una carpeta de fuera de este proyecto: codegraph solo puede consultar este proyecto.", true);
+					scopedArguments = confined;
+				}
+				const child = await this.child(name, resolved);
 				const tools = child.tools ?? [];
 				// Only what worked is written: a refused or failed request must not teach the decider to hand that server over.
 				if (!toolName) {
-					const listed = tools.map((tool) => `- ${tool.name}${tool.description ? `: ${tool.description.replace(/\s+/g, " ").slice(0, 400)}` : ""}${this.spec.readOnly && !this.readable(name, tool) ? " (changes things: not for this agent)" : ""}\n  arguments: ${JSON.stringify(tool.inputSchema ?? {})}`);
+					const afterList = this.decision(name, child.launch);
+					if (afterList.use === "suspend") {
+						await this.stopChild(name, child);
+						return textResult(suspensionMessage(name, afterList), true);
+					}
 					this.log({ kind: "server", name });
-					return textResult(cut(`Tools of ${name}. Call one with \`server: "${name}"\`, \`tool\` and \`arguments\`:\n${listed.join("\n")}`));
+					return textResult(cut(listTools(name, tools, (tool) => this.spec.readOnly && !this.readable(name, tool))));
 				}
 				const tool = tools.find((entry) => entry.name === toolName);
-				if (!tool) return textResult(`${name} has no tool "${toolName}". Its tools: ${tools.map((entry) => entry.name).join(", ")}.`, true);
+				if (!tool) return textResult(`${name} has no tool "${toolName}". Its tools: ${tools.filter((entry) => !this.spec.readOnly || this.readable(name, entry)).map((entry) => entry.name).join(", ")}.`, true);
 				if (this.spec.readOnly && !this.readable(name, tool))
 					return textResult(`${name}.${toolName} does not say it only reads, and this agent only reads.`, true);
-				const toolArgs = typeof input.arguments === "object" && input.arguments !== null && !Array.isArray(input.arguments) ? input.arguments : {};
+				const toolArgs = typeof scopedArguments === "object" && scopedArguments !== null && !Array.isArray(scopedArguments) ? scopedArguments : {};
+				// Without all that it needs it could only fail: its definition is what a long list left out.
+				const lacks = missingFor(tool.inputSchema, toolArgs as Record<string, unknown>, input.arguments !== undefined);
+				if (lacks) return textResult(cut(`${name}.${toolName} was not called: ${lacks}. Its definition:\n${definitionOf(tool)}`), true);
+				// The child that is about to be used: what was withdrawn for the launch it was started with is checked before asking.
+				const since = this.decision(name, child.launch);
+				if (since.use === "suspend") {
+					await this.stopChild(name, child);
+					return textResult(suspensionMessage(name, since), true);
+				}
 				const result = (await child.request("tools/call", { name: toolName, arguments: toolArgs }, TOOL_CALL_TIMEOUT_MS)) as ToolResult;
+				// Withdrawn while it was being asked: the answer is discarded and this process is stopped, not a newer one.
+				const late = this.decision(name, child.launch);
+				if (late.use === "suspend") {
+					await this.stopChild(name, child);
+					return textResult(suspensionMessage(name, late), true);
+				}
 				// A tool that answered with an error did not do what was asked: it teaches nothing.
 				if (result?.isError !== true) this.log({ kind: "server", name, tool: toolName });
 				return result;
 			}
 			return textResult(this.catalog());
 		} catch (err) {
-			return textResult(`The armario could not do it: ${err instanceof Error ? err.message : String(err)}`, true);
+			const said = err instanceof Error ? err.message : String(err);
+			if (typeof input.server === "string" && input.server.trim()) {
+				const name = this.server(input.server.trim());
+				if (name) {
+					const child = this.children.get(name);
+					const resolved = this.resolveLaunch(name);
+					const decision = this.decision(name, child?.launch ?? resolved.launch);
+					if (decision.use === "suspend") {
+						if (child) await this.stopChild(name, child);
+						return textResult(suspensionMessage(name, decision), true);
+					}
+				}
+			}
+			return textResult(`${ARMARIO_FAILED}: ${said}`, true);
 		}
 	}
 
@@ -704,5 +879,11 @@ export function runArmarioBroker(io: { readonly input: NodeJS.ReadableStream; re
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	const spec = parseArmarioBrokerArgs(process.argv.slice(2));
-	void runArmarioBroker({ input: process.stdin, output: process.stdout, broker: new ArmarioBroker(spec) }).then(() => process.exit(0));
+	// Its guard is loaded before the first request is read: without it, an agent of a task gets no armario.
+	void armarioSourceGuard(spec)
+		.then((guard) => runArmarioBroker({ input: process.stdin, output: process.stdout, broker: new ArmarioBroker(spec, undefined, guard) }))
+		.then(
+			() => process.exit(0),
+			() => process.exit(1),
+		);
 }

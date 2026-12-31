@@ -359,7 +359,12 @@ test("learning: the armario shadow predictor is compared by family and only read
 	// /aprendizaje shows the comparison in a few lines, with the ready mark only where it applies.
 	const summary = learningSummary([run("work-1")], NOW, unused(30));
 	assert.match(summary, /Predictor en sombra/);
-	assert.match(summary, /· codegraph: 30 casos · activa 0 aciertos, 30 sin uso, 0 omisiones · sombra 0 aciertos, 0 sin uso, 0 omisiones · lista para activar/);
+	assert.match(summary, /· codegraph: 30 casos · activa 0 aciertos, 30 sin uso, 0 omisiones \(precisión 0 %, cobertura sin datos\) · sombra 0 aciertos, 0 sin uso, 0 omisiones \(precisión sin datos, cobertura sin datos\) · lista para activar/);
+	assert.doesNotMatch(summary, /Orquestador/, "nothing of it until it asks for something");
+	// Precision and coverage together, what was recovered, and what a more selective choice saves for each thing more it leaves out.
+	const used = (n: number, predicted: boolean, shadow: boolean) => Array.from({ length: n }, () => base({ predicted: predicted ? ["codegraph"] : [], delivered: predicted ? ["codegraph"] : [], used: ["codegraph"], asked: predicted ? [] : ["codegraph"], shadow: { delivered: shadow ? ["codegraph"] : [], skills: [] } }));
+	const mixed = [...unused(17), ...used(14, true, true), ...used(3, true, false), ...used(1, false, false)];
+	assert.match(learningSummary([run("work-1")], NOW, mixed), /activa 17 aciertos, 17 sin uso, 1 omisiones \(precisión 50 %, cobertura 94 %\), 1 de ellas recuperadas bajo demanda · sombra 14 aciertos, 0 sin uso, 4 omisiones \(precisión 100 %, cobertura 78 %\) · la sombra ahorra 5,7 sin uso por cada omisión de más/);
 	assert.doesNotMatch(summary, /· memoria:.*lista para activar/);
 });
 
@@ -513,7 +518,7 @@ test("learning: the 5/8/7 audits attribute by cited files and keep the other 15 
 
 test("learning: unattributed problems of a role hide who went best lately and add a short note without blame", async () => {
 	const good = (slot: string, n: number, fields: Partial<PodaDelegationRecord> = {}) => Array.from({ length: n }, () => run(slot, fields));
-	const base = [...good("work-1", 5), ...Array.from({ length: 5 }, (_, index) => run("work-2", { outcome: index < 2 ? "incomplete" : "finished" }))];
+	const base = [...good("work-1", 5), ...Array.from({ length: 5 }, (_, index) => run("work-2", { outcome: index < 2 ? "failed" : "finished" }))];
 	const before = agentStandings(base, NOW);
 	assert.match(bestByRole(["work-1", "work-2"], before).join("\n"), /work: work-1 has gone best lately/);
 	const audit = run("audit-1", { at: ago(5), unattributed: 2, unattributedSlots: ["work-1", "work-2"], labels: ["defects"] });

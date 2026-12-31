@@ -3,6 +3,8 @@
  * One reader for every CLI that idu-pi runs, so that the screen shows a live agent the same way whichever CLI it is.
  */
 
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { redactSecretsInText } from "../../security-scan.js";
 
 const MAX_LINE = 200;
@@ -82,16 +84,59 @@ export function thoughtLine(text: string): string {
 	return oneLine(`· piensa: ${text}`);
 }
 
+export type PodaActionKind = "read" | "edit" | "command" | "other";
+
+export interface PodaActivityEntry {
+	readonly line: string;
+	/** Hash of the whole tool input, never its content. Absent for thoughts. */
+	readonly signature?: string;
+	/** What kind of action the tool call is, when the line is a tool call. */
+	readonly kind?: PodaActionKind;
+	readonly tool?: string;
+}
+
+/** A stable, content-hiding fingerprint of one tool call: the whole input is hashed, never kept or shown. */
+function inputSignature(name: string, input: unknown): string {
+	let serialized: string;
+	try {
+		serialized = JSON.stringify(input ?? null);
+	} catch {
+		serialized = String(input);
+	}
+	return createHash("sha256").update(`${name}\u0000${serialized}`).digest("hex").slice(0, 16);
+}
+
+export function actionKindOf(tool: string, input: unknown): PodaActionKind {
+	const name = tool.replace(/^mcp__.+?__/, "").toLowerCase();
+	const parsed = parsedValue(input);
+	const action = isRecord(parsed) && typeof parsed.action === "string" ? parsed.action.trim().toLowerCase() : "";
+	if (name === "idu_do" || name.endsWith("__idu_do") || name === "idu_do") {
+		if (action === "edit" || action === "undo") return "edit";
+		if (action === "test") return "command";
+		if (action === "look" || action === "armario" || action === "list" || action === "check") return "read";
+		return "other";
+	}
+	if (action === "edit" || action === "write") return "edit";
+	if (/^(?:edit|write|multiedit|apply_patch|patch|notebook_?edit|create_?file|str_replace|replace)$/.test(name) || /edit|write_file|apply_patch/.test(name)) return "edit";
+	if (/^(?:shell|bash|exec|run_command|command_execution|terminal|powershell|cmd|run_shell_command|exec_command)$/.test(name) || /(?:^|[_:])(?:shell|bash|exec|terminal|command)/.test(name)) return "command";
+	if (/^(?:read|look|view|cat|head|tail|grep|glob|search|ls|list|find|open|read_file|list_files|file_read|web_search|webfetch|fetch)$/.test(name) || /read|grep|glob|search|find|list|look/.test(name)) return "read";
+	return "other";
+}
+
+function toolEntry(name: string, input: unknown): PodaActivityEntry {
+	return { line: toolLine(name, input), signature: inputSignature(name, input), kind: actionKindOf(name, input), tool: name };
+}
+
 /** The blocks of a whole assistant message: thinking first, then the calls, in order. */
-function fromBlocks(blocks: unknown[]): string[] {
-	const lines: string[] = [];
+function fromBlocks(blocks: unknown[]): PodaActivityEntry[] {
+	const entries: PodaActivityEntry[] = [];
 	for (const block of blocks) {
 		if (!isRecord(block)) continue;
 		const thought = block.type === "thinking" ? block.thinking : block.type === "reasoning" ? block.text : undefined;
-		if (typeof thought === "string" && thought.trim()) lines.push(thoughtLine(thought));
-		else if ((block.type === "tool_use" || block.type === "toolCall") && typeof block.name === "string") lines.push(toolLine(block.name, block.input ?? block.arguments));
+		if (typeof thought === "string" && thought.trim()) entries.push({ line: thoughtLine(thought) });
+		else if ((block.type === "tool_use" || block.type === "toolCall") && typeof block.name === "string") entries.push(toolEntry(block.name, block.input ?? block.arguments));
 	}
-	return lines;
+	return entries;
 }
 
 const KNOWN_STREAM_EVENTS = new Set([
@@ -153,42 +198,57 @@ export function logToolUsage(log: string): { readonly reported: boolean; readonl
  * them, so nothing is shown twice. Never throws.
  */
 export function activityOfLine(line: string): string[] {
+	return activityEntriesOfLine(line).map((entry) => entry.line);
+}
+
+/** The activity of one line with each call's input fingerprint and kind. Never throws. */
+export function activityEntriesOfLine(line: string, seenToolCalls?: Set<string>): PodaActivityEntry[] {
 	try {
-		return readActivity(JSON.parse(line));
+		return readActivityEntries(JSON.parse(line), seenToolCalls);
 	} catch {
 		return [];
 	}
 }
 
 function readActivity(event: unknown): string[] {
+	return readActivityEntries(event).map((entry) => entry.line);
+}
+
+function readActivityEntries(event: unknown, seenToolCalls?: Set<string>): PodaActivityEntry[] {
 	if (!isRecord(event)) return [];
 	// Command Code: {"type":"event","event":{"type":"message_end","content":[...]}}
 	if (event.type === "event" && isRecord(event.event) && event.event.type === "message_end" && Array.isArray(event.event.content)) return fromBlocks(event.event.content);
 	// Claude Code: {"type":"assistant","message":{"content":[...]}}
 	if (event.type === "assistant" && isRecord(event.message) && Array.isArray(event.message.content)) return fromBlocks(event.message.content);
 	// Pi: the tool when it starts; its thinking when the message ends.
-	if (event.type === "tool_execution_start" && typeof event.toolName === "string") return [toolLine(event.toolName, event.args)];
+	if (event.type === "tool_execution_start" && typeof event.toolName === "string") return [toolEntry(event.toolName, event.args)];
 	if (event.type === "message_end" && isRecord(event.message) && event.message.role === "assistant" && Array.isArray(event.message.content))
 		return fromBlocks(event.message.content.filter((block) => isRecord(block) && block.type === "thinking"));
 	// OpenCode: {"type":"tool_use","part":{"tool":"bash","state":{"input":{...}}}} and {"part":{"type":"reasoning","text":...}}
 	if (isRecord(event.part)) {
 		const part = event.part;
-		if (typeof part.tool === "string") return [toolLine(part.tool, isRecord(part.state) ? part.state.input : undefined)];
-		if (part.type === "reasoning" && typeof part.text === "string" && part.text.trim()) return [thoughtLine(part.text)];
+		if (typeof part.tool === "string") return [toolEntry(part.tool, isRecord(part.state) ? part.state.input : undefined)];
+		if (part.type === "reasoning" && typeof part.text === "string" && part.text.trim()) return [{ line: thoughtLine(part.text) }];
 		return [];
 	}
 	// Codex & mcode: {"type":"item.started","item":{"type":"command_execution",...}} and {"type":"item.completed","item":{"type":"tool_call",...}}.
 	if (isRecord(event.item)) {
 		const item = event.item;
-		if (event.type === "item.started" && item.type === "command_execution") return [toolLine("shell", item.command)];
-		if (event.type === "item.started" && item.type === "mcp_tool_call") return [toolLine(`${plain(item.server, "mcp")}.${plain(item.tool, "?")}`, item.arguments)];
+		if (event.type === "item.started" && item.type === "command_execution") return [toolEntry("shell", item.command)];
+		if (event.type === "item.started" && item.type === "mcp_tool_call") return [toolEntry(`${plain(item.server, "mcp")}.${plain(item.tool, "?")}`, item.arguments)];
 		if ((event.type === "item.started" || event.type === "item.completed") && item.type === "tool_call" && isRecord(item.toolCall)) {
+			// A call seen both started and completed counts once: by its id when it has one, else only its completed phase.
+			const id = typeof item.id === "string" || typeof item.id === "number" ? String(item.id) : null;
+			if (id !== null && seenToolCalls) {
+				if (seenToolCalls.has(id)) return [];
+				seenToolCalls.add(id);
+			} else if (event.type !== "item.completed") return [];
 			const call = item.toolCall;
 			const fn = isRecord(call.function) ? call.function : null;
 			const name = typeof call.name === "string" ? call.name : typeof fn?.name === "string" ? fn.name : "tool";
-			return [toolLine(name, call.arguments ?? call.input ?? fn?.arguments)];
+			return [toolEntry(name, call.arguments ?? call.input ?? fn?.arguments)];
 		}
-		if (event.type === "item.completed" && item.type === "reasoning" && typeof item.text === "string" && item.text.trim()) return [thoughtLine(item.text)];
+		if (event.type === "item.completed" && item.type === "reasoning" && typeof item.text === "string" && item.text.trim()) return [{ line: thoughtLine(item.text) }];
 	}
 	// Kimi stream-json: {"role":"assistant","content":[...]} or {"role":"assistant","tool_calls":[...]}
 	if (event.role === "assistant") {
@@ -198,7 +258,7 @@ function readActivity(event: unknown): string[] {
 				if (!isRecord(tc)) return [];
 				const fn = isRecord(tc.function) ? tc.function : null;
 				const name = typeof fn?.name === "string" ? fn.name : typeof tc.name === "string" ? tc.name : null;
-				return name ? [toolLine(name, fn?.arguments ?? tc.arguments)] : [];
+				return name ? [toolEntry(name, fn?.arguments ?? tc.arguments)] : [];
 			});
 		}
 	}
@@ -281,15 +341,108 @@ export function commandsOfLog(log: string): string[] {
 	return commands;
 }
 
+export interface PodaActivityCounts {
+	readonly reads: number;
+	readonly edits: number;
+	readonly commands: number;
+	readonly others: number;
+}
+
+export interface PodaActivitySnapshot {
+	readonly activity: readonly string[];
+	readonly signatures: readonly string[];
+	readonly counts: PodaActivityCounts;
+}
+
+/**
+ * Reads one CLI log incrementally: only what was appended since the last reading is parsed, and the offset and counters
+ * stay with the run. A log that shrinks is read again from the start. Never throws.
+ */
+export function activityTracker(path: string): { read(max?: number): PodaActivitySnapshot } {
+	let offset = 0;
+	let partial = "";
+	let recent: PodaActivityEntry[] = [];
+	let seenToolCalls = new Set<string>();
+	let reads = 0;
+	let edits = 0;
+	let commands = 0;
+	let others = 0;
+	const parse = (line: string): void => {
+		if (!line.startsWith("{")) return;
+		for (const entry of activityEntriesOfLine(line, seenToolCalls)) {
+			if (entry.kind === "read") reads += 1;
+			else if (entry.kind === "edit") edits += 1;
+			else if (entry.kind === "command") commands += 1;
+			else if (entry.kind === "other") others += 1;
+			recent.push(entry);
+			if (recent.length > 400) recent = recent.slice(-200);
+		}
+	};
+	const update = (): void => {
+		try {
+			if (!existsSync(path)) return;
+			const size = statSync(path).size;
+			if (size < offset) {
+				offset = 0;
+				partial = "";
+				recent = [];
+				seenToolCalls = new Set<string>();
+				reads = edits = commands = others = 0;
+			}
+			if (size === offset) return;
+			const fd = openSync(path, "r");
+			try {
+				const buffer = Buffer.alloc(size - offset);
+				const got = readSync(fd, buffer, 0, buffer.length, offset);
+				if (got <= 0) return;
+				offset += got;
+				const text = partial + buffer.subarray(0, got).toString("utf8");
+				const lines = text.split(/\r?\n/);
+				partial = lines.pop() ?? "";
+				for (const line of lines) parse(line);
+			} finally {
+				closeSync(fd);
+			}
+		} catch {
+			// An unreadable log says nothing.
+		}
+	};
+	return {
+		read: (max = 60) => {
+			update();
+			const tail = recent.slice(-max);
+			return {
+				activity: tail.map((entry) => entry.line),
+				signatures: tail.map((entry) => entry.signature ?? ""),
+				counts: { reads, edits, commands, others },
+			};
+		},
+	};
+}
+
 /** The last things an agent did, read from its log. */
 export function runActivity(log: string, max = 40): string[] {
-	const lines: string[] = [];
+	const entries: PodaActivityEntry[] = [];
+	const seenToolCalls = new Set<string>();
 	for (const line of log.split("\n")) {
 		if (!line.startsWith("{")) continue;
-		for (const entry of activityOfLine(line)) lines.push(entry);
-		if (lines.length > max * 4) lines.splice(0, lines.length - max);
+		for (const entry of activityEntriesOfLine(line, seenToolCalls)) entries.push(entry);
+		if (entries.length > max * 4) entries.splice(0, entries.length - max);
 	}
-	return lines.slice(-max);
+	return entries.slice(-max).map((entry) => entry.line);
+}
+
+/** Last activity lines and their input signatures, aligned. */
+export function runActivityDetail(log: string, max = 40): { readonly activity: string[]; readonly signatures: string[] } {
+	const entries: PodaActivityEntry[] = [];
+	const seenToolCalls = new Set<string>();
+	for (const line of log.split("\n")) {
+		if (!line.startsWith("{")) continue;
+		for (const entry of activityEntriesOfLine(line, seenToolCalls)) entries.push(entry);
+		if (entries.length > max * 4) entries.splice(0, entries.length - max);
+	}
+	const tail = entries.slice(-max);
+	return { activity: tail.map((entry) => entry.line), signatures: tail.map((entry) => entry.signature ?? "") };
 }
 
 /** A visible text block worth showing as progress: not empty, not JSON, not a code fence. */

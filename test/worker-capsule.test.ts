@@ -589,6 +589,9 @@ test("OpenCode write capsule denies direct shell process-kill commands after the
 		const matches = (command: string) => resources.some(([, resource]: string[]) => new RegExp(`^${resource!.replace(/\*/g, ".*")}$`).test(command));
 		for (const command of ["grep -rn taskkill src", "git commit -m \"no taskkill\"", "kill $!", "kill %1"]) assert.equal(matches(command), false, command);
 		assert.equal(matches("taskkill //PID 49328 //T //F"), true);
+		// #882: through another shell it is the same order.
+		for (const command of ['powershell.exe -noprofile -command "stop-process -id 32260 -force"', 'pwsh -c "taskkill /pid 1"', "cmd /c taskkill /pid 1 /f", 'bash -lc "taskkill //pid 1"', 'bash.exe -lc "taskkill //pid 1 //f"', 'sh -c "taskkill //pid 1"']) assert.equal(matches(command), true, command);
+		for (const command of ['powershell -command "get-process node"', "bash build.sh", "cmd /c dir"]) assert.equal(matches(command), false, command);
 		const fresh = prepareWorkerCapsule({ harness: "opencode", runId: "run-oc-kill-rules-2", homeDir: join(sb.homeDir, "nobody"), iduHome: sb.iduHome });
 		const freshCfg = JSON.parse(readFileSync(fresh.mcpConfigPath!, "utf8"));
 		assert.ok(Array.isArray(freshCfg.permissions) && freshCfg.permissions.length > 0);

@@ -53,7 +53,8 @@ test("advice: it is held only against the work that was audited", () => {
 });
 
 test("advice: an auditor that did not start is not one that reviews badly, and the files it pointed at are followed", () => {
-	const seen = defectsSeen("- **High — `src/a.ts:3`**: race\n- Medium: `src/b.ts` leaks\n- Crítico: se borra `src/c.ts`");
+	const { keys, ...seen } = defectsSeen("- **High — `src/a.ts:3`**: race\n- Medium: `src/b.ts` leaks\n- Crítico: se borra `src/c.ts`");
+	assert.equal(new Set(keys).size, 3, "each problem has a name of its own, to know it again in another round");
 	assert.deepEqual(seen, { severity: { critical: 1, high: 1, medium: 1 }, cited: ["src/a.ts", "src/b.ts", "src/c.ts"] });
 	const records = [
 		run("audit-1", { at: at(50), unattributed: 3, durationMs: 120_000, ...seen }),

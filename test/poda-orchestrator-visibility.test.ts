@@ -227,7 +227,7 @@ test("idu_do: `look` shows a folder or a file of the project at once, starts no 
 	assert.match(await say({ look: "logo.png" }), /binary, not shown/);
 	for (const outside of ["..", "../otro", process.platform === "win32" ? "C:\\Windows\\win.ini" : "/etc/hosts"]) {
 		const result = await callDelegateTool({ look: outside }, options);
-		assert.deepEqual([result.isError, /not inside the project/.test(result.content[0]!.text)], [true, true], outside);
+		assert.deepEqual([result.isError, /no disponible \(el usuario no lo ha pedido en esta tarea\)/.test(result.content[0]!.text)], [true, true], outside);
 	}
 	assert.equal((await callDelegateTool({ look: "no-esta.txt" }, options)).isError, true);
 	assert.equal((await callDelegateTool({ look: ".", agent: "work-1" }, options)).isError, true, "look is PODA's own: an agent is not sent for it");
@@ -469,4 +469,28 @@ test("partial token reports keep unknown fields null and sum only measured value
 	readPiStreamLine(piSum, JSON.stringify({ type: "message_end", message: { role: "assistant", usage: { input: 10 }, content: [] } }));
 	readPiStreamLine(piSum, JSON.stringify({ type: "message_end", message: { role: "assistant", usage: { cacheRead: 5 }, content: [] } }));
 	assert.deepEqual(piSum.tokens, { input: 15, output: null });
+});
+
+test("audit-2: Pi length cuts are incomplete with their partial text, and turn_end closures decide", () => {
+	const cut = newClaudeStreamState();
+	const events = [
+		{ type: "entry_appended", entry: { customType: "poda-inventory", data: { clean: true, tools: ["idu_do"] } } },
+		{ type: "message_end", message: { role: "assistant", stopReason: "length", content: [{ type: "text", text: "partial answer" }] } },
+		{ type: "agent_settled" },
+	];
+	for (const event of events) readPiStreamLine(cut, JSON.stringify(event));
+	assert.equal(cut.text, "partial answer");
+	assert.equal(cut.isError, true, "a length cut is not a satisfactory ending");
+	assert.match(cut.errors.join(" "), /length|cut|incomplete/i);
+
+	const closed = newClaudeStreamState();
+	const closureEvents = [
+		{ type: "entry_appended", entry: { customType: "poda-inventory", data: { clean: true, tools: ["idu_do"] } } },
+		{ type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "No problems found." }] } },
+		{ type: "turn_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "High: a.ts fails" }] } },
+		{ type: "agent_settled" },
+	];
+	for (const event of closureEvents) readPiStreamLine(closed, JSON.stringify(event));
+	assert.equal(closed.text, "High: a.ts fails");
+	assert.equal(closed.isError, false);
 });

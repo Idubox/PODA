@@ -366,7 +366,14 @@ const QUERY_SECRET_RE =
 const ENV_SECRET_ASSIGN_RE =
 	/\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|REFRESH_TOKEN|SIGNING_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET|JWT_SECRET|PASSWORD|PASSWD|_SECRET|_TOKEN))\s*(=)\s*(['"]?)([^\s'"`,;]{10,})\3/g;
 const JSON_SECRET_FIELD_RE =
-	/("(?:[a-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|refresh[_-]?token|signing[_-]?key|encryption[_-]?key|webhook[_-]?secret|jwt[_-]?secret|bearer[_-]?token)|password|passwd|secret|token)")(\s*:\s*")([^"\\\r\n]{10,})(")/gi;
+	/("(?:[a-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|refresh[_-]?token|signing[_-]?key|encryption[_-]?key|webhook[_-]?secret|jwt[_-]?secret|bearer[_-]?token)|password|passwd|secret|token)\\{0,8}")(\s*:\s*\\{0,8}")([^"\\\r\n]{10,})(\\{0,8}")/gi;
+/** The same names as a key of a structure, whose value is known to be all of it. */
+const SECRET_KEY_RE =
+	/^(?:[a-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|refresh[_-]?token|signing[_-]?key|encryption[_-]?key|webhook[_-]?secret|jwt[_-]?secret|bearer[_-]?token)|secret|token)$/i;
+const PASSWORD_KEY_RE = /^(?:[a-z0-9]+[_-])*(?:password|passwd|passphrase)$/i;
+/** A key block whose end was cut away: the header and the lines of base64 that follow it. */
+const PEM_OPEN_RE = /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----(?:(?:\s|\\[rn])+[A-Za-z0-9+/=]{16,})*/g;
+const URL_CREDENTIALS_RE = /\b(https?:\/\/[^/\s:@'"`]+:)([^/\s@'"`]{6,})@/gi;
 
 function isPathLikeValue(val: string): boolean {
 	return (
@@ -377,25 +384,61 @@ function isPathLikeValue(val: string): boolean {
 	);
 }
 
+/** What a secret becomes in a text that a model or a file gets: nothing of it is left, only where it was. */
+function hiddenSecret(raw: string): string {
+	const shown = redactSecretValue(raw);
+	return shown.includes("[REDACTED") ? shown : "[REDACTED]";
+}
+
+/** An ordinary word where a credential is expected, as in a sentence about basic settings: it is none. */
+const PLAIN_WORD_RE = /^[A-Za-z]?[a-z]+(?:[-/.][a-z]+)*\.?$/;
+
+/** `redactSecretsInText` for every text of a structure, such as the answer of an MCP server: its shape, numbers and binary parts stay. */
+export function redactSecretsDeep<T>(value: T): T {
+	if (typeof value === "string") return redactSecretsInText(value) as T;
+	if (Array.isArray(value)) return value.map((item) => redactSecretsDeep(item)) as T;
+	if (typeof value !== "object" || value === null) return value;
+	const record = value as Record<string, unknown>;
+	const binary = typeof record.mimeType === "string";
+	return Object.fromEntries(
+		Object.entries(record).map(([key, item]) => {
+			if (typeof item !== "string") return [key, redactSecretsDeep(item)];
+			// An image or a file in base64 is not text: a chance match inside would break it.
+			if (key === "blob" || (key === "data" && binary)) return [key, item];
+			const shortest = PASSWORD_KEY_RE.test(key) ? 6 : SECRET_KEY_RE.test(key) ? 10 : Number.POSITIVE_INFINITY;
+			const secret = item.length >= shortest && !isPlaceholderSecret(item) && !isPathLikeValue(item);
+			return [key, secret ? "[REDACTED]" : redactSecretsInText(item)];
+		}),
+	) as T;
+}
+
 /**
  * Redacts credentials, API keys, private key blocks, Bearer/Basic/JWT tokens,
  * URL query secrets, and sensitive key/password assignments from arbitrary text
  * (such as worker logs, session JSON, summaries, and errors) while leaving
  * normal text, JSON structure, paths, and documented placeholders intact.
+ *
+ * It knows shapes, not secrets: one told in plain words is not seen. Applied to its own result it changes nothing.
  */
 export function redactSecretsInText(text: string): string {
 	if (!text) return text;
 	let out = text.replace(PEM_BLOCK_RE, "[REDACTED_PRIVATE_KEY]");
 
+	out = out.replace(PEM_OPEN_RE, "[REDACTED_PRIVATE_KEY]");
+
 	for (const rule of BUILTIN_SECRET_RULES) {
 		const re = new RegExp(rule.pattern.source, rule.pattern.flags);
 		out = out.replace(re, (match) =>
-			isPlaceholderSecret(match, rule.isDbUrl) ? match : redactSecretValue(match),
+			isPlaceholderSecret(match, rule.isDbUrl) ? match : hiddenSecret(match),
 		);
 	}
 
+	out = out.replace(URL_CREDENTIALS_RE, (full, prefix: string, password: string) =>
+		isPlaceholderSecret(password) ? full : `${prefix}[REDACTED]@`,
+	);
+
 	out = out.replace(AUTH_HEADER_RE, (_full, prefix: string, token: string) =>
-		isPlaceholderSecret(token) ? `${prefix}${token}` : `${prefix}[REDACTED]`,
+		isPlaceholderSecret(token) || PLAIN_WORD_RE.test(token) ? `${prefix}${token}` : `${prefix}[REDACTED]`,
 	);
 
 	out = out.replace(JWT_TOKEN_RE, (token) =>
@@ -404,7 +447,7 @@ export function redactSecretsInText(text: string): string {
 
 	out = out.replace(QUERY_SECRET_RE, (full, prefix: string, val: string) => {
 		if (isPlaceholderSecret(val) || val.includes("[REDACTED")) return full;
-		return `${prefix}${redactSecretValue(val)}`;
+		return `${prefix}${hiddenSecret(val)}`;
 	});
 
 	out = out.replace(
@@ -413,7 +456,7 @@ export function redactSecretsInText(text: string): string {
 			if (isPlaceholderSecret(val) || isPathLikeValue(val) || val.includes("[REDACTED")) {
 				return full;
 			}
-			return `${key}${sep}${quote}${redactSecretValue(val)}${quote}`;
+			return `${key}${sep}${quote}${hiddenSecret(val)}${quote}`;
 		},
 	);
 
@@ -423,7 +466,7 @@ export function redactSecretsInText(text: string): string {
 			if (isPlaceholderSecret(val) || isPathLikeValue(val) || val.includes("[REDACTED")) {
 				return full;
 			}
-			return `${key}${sep}${redactSecretValue(val)}${endQuote}`;
+			return `${key}${sep}${hiddenSecret(val)}${endQuote}`;
 		},
 	);
 

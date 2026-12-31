@@ -4,6 +4,7 @@ import { getIduHome } from "../config.js";
 import { recordDecision } from "../decision-ledger.js";
 import type { RunRecord } from "../types.js";
 import { withHomeLock } from "../home-lock.js";
+import { runSucceeded } from "../session-policy.js";
 
 export interface CooldownPromotionEntry {
 	appliedAt: string;
@@ -53,6 +54,8 @@ export interface RollbackExecutionResult {
 
 const EXCLUDED_NOISE_ERROR_CLASSES = new Set([
 	"QUOTA_EXHAUSTED",
+	"RATE_LIMITED",
+	"CONTEXT_LENGTH_EXCEEDED",
 	"AUTH_EXPIRED",
 	"MODEL_NOT_IN_PLAN",
 	"PROVIDER_UNAVAILABLE",
@@ -170,12 +173,14 @@ export function evaluatePromotionRegressions(opts?: {
 			if (!inPre && !inPost) continue;
 
 			const bucket = inPre ? pre : post;
-			if (rec.status !== "completed" && isExcludedAliasingOrHostNoise(rec)) {
+			const succeeded = runSucceeded(rec);
+			// One that was cut short is neither a success nor a failure of what was applied.
+			if (!succeeded && (rec.status === "completed" || isExcludedAliasingOrHostNoise(rec))) {
 				bucket.excludedNoise += 1;
 				continue;
 			}
 			bucket.total += 1;
-			if (rec.status !== "completed") {
+			if (!succeeded) {
 				bucket.failures += 1;
 			}
 		}

@@ -3,6 +3,7 @@
  * view over the record: it asks nobody, starts nothing and is only drawn when the user opens it. Turns of another orchestrator, model,
  * version, code or way of delivering messages are never added up together.
  */
+import { once } from "./costs.js";
 import { outcomeOf, type PodaDelegationRecord, type PodaTurnRecord } from "./delegations.js";
 import { median } from "./learning.js";
 import { shortDuration } from "./results.js";
@@ -43,6 +44,8 @@ export interface TurnGroup {
 	/** Time that the orchestrator waited for each agent and no other, the longest first. */
 	readonly blockedBy: readonly { readonly slot: string; readonly ms: number }[];
 	readonly messages: { readonly delivered: number; readonly unconfirmed: number; readonly returned: number };
+	/** Turns that recorded what became of mid-turn messages; the rest are unknown, not zero. */
+	readonly messagesKnown: number;
 }
 
 const figure = (values: readonly (number | null | undefined)[]): TurnFigure => {
@@ -57,7 +60,8 @@ export function turnGroups(history: readonly PodaDelegationRecord[]): { readonly
 	const byKey = new Map<string, { readonly record: PodaDelegationRecord; readonly turn: PodaTurnRecord }[]>();
 	const runsOf = new Map<string, Map<string, PodaDelegationRecord>>();
 	let unknown = 0;
-	history.forEach((record, index) => {
+	// A rewritten record replaces the one before, never adds.
+	once(history).forEach((record, index) => {
 		if (record.kind === "run" && record.parent) {
 			const runs = runsOf.get(record.parent) ?? new Map<string, PodaDelegationRecord>();
 			runs.set(record.runId ?? `#${index}`, record);
@@ -67,7 +71,7 @@ export function turnGroups(history: readonly PodaDelegationRecord[]): { readonly
 		const { turn } = record;
 		if (!turn.build) return void (unknown += 1);
 		// What the user cut short says nothing of how long the work takes.
-		if (turn.cancelled) return;
+		if (turn.cancelled || turn.unfinished === "working") return;
 		const { version, screen, tool, live, manos, clean } = turn.build;
 		const key = JSON.stringify([turn.cli, turn.model, turn.effort, version, screen, tool, live, manos, clean, turn.usage?.account?.version ?? null]);
 		byKey.set(key, [...(byKey.get(key) ?? []), { record, turn }]);
@@ -103,6 +107,7 @@ export function turnGroups(history: readonly PodaDelegationRecord[]): { readonly
 			closed: runs.filter((run) => run.notes?.some((note) => note.includes("closed after it had finished"))).length,
 			blockedBy: [...blocked].map(([slot, ms]) => ({ slot, ms })).sort((a, b) => b.ms - a.ms),
 			messages: { delivered: count("delivered"), unconfirmed: count("unconfirmed"), returned: count("returned") },
+			messagesKnown: turns.filter((one) => one.turn.messages !== undefined).length,
 		};
 	});
 	return { groups: groups.sort((a, b) => b.last.localeCompare(a.last)), unknown };
@@ -152,7 +157,11 @@ export function turnComparison(history: readonly PodaDelegationRecord[]): string
 			`  Delegaciones ${group.runs}: ${group.byRole} por rol, ${group.notStarted} sin empezar, ${group.closed} cerradas al quedarse abiertas${group.blockedBy.length > 0 ? ` · más esperados: ${group.blockedBy.slice(0, 3).map(({ slot, ms }) => `${slot} ${shortDuration(ms)}`).join(", ")}` : ""}`,
 		);
 		const { delivered, unconfirmed, returned } = group.messages;
-		if (delivered + unconfirmed + returned > 0) lines.push(`  Mensajes a mitad de turno: ${delivered} entregados, ${unconfirmed} sin confirmar, ${returned} para el turno siguiente`);
+		if (group.messagesKnown === 0) lines.push("  Mensajes a mitad de turno: sin dato");
+		else if (delivered + unconfirmed + returned > 0 || group.messagesKnown < turns) {
+			const missing = group.messagesKnown < turns ? ` (en ${group.messagesKnown} de ${turns} turnos)` : "";
+			lines.push(`  Mensajes a mitad de turno: ${delivered} entregados, ${unconfirmed} sin confirmar, ${returned} para el turno siguiente${missing}`);
+		}
 	}
 	if (groups.length > SHOWN_GROUPS) lines.push("", `Y ${groups.length - SHOWN_GROUPS} grupos más antiguos.`);
 	const now = groups[0]!;

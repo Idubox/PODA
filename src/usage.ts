@@ -27,6 +27,7 @@ const ALIASES: Record<keyof TokenUsage, string[]> = {
 		"reasoningTokens",
 		"thinking_tokens",
 		"thinkingTokens",
+		"thoughtTokens",
 		"reasoning_output_tokens",
 		"reasoning",
 	],
@@ -38,8 +39,9 @@ const ALIASES: Record<keyof TokenUsage, string[]> = {
 		"cache_read_input_tokens",
 		"cacheRead",
 		"cached",
+		"cachedReadTokens",
 	],
-	cacheWriteTokens: ["cache_write_tokens", "cacheWriteTokens", "cache_creation_input_tokens", "cacheWrite"],
+	cacheWriteTokens: ["cache_write_tokens", "cacheWriteTokens", "cache_creation_input_tokens", "cacheWrite", "cachedWriteTokens"],
 	totalTokens: ["total_tokens", "totalTokens", "totalTokensUsed", "total"],
 };
 
@@ -446,8 +448,8 @@ export function extractUsage(stdout: string, harness = ""): UsageReport {
 	};
 }
 
-/** CLIs that report the whole conversation in each run instead of that run (Codex: seen by `idu-pi updates --check`). */
-export const COUNTS_WHOLE_SESSION: ReadonlySet<string> = new Set(["codex"]);
+/** CLIs that report the whole conversation in each run instead of that run (Codex and Qwen: seen by `idu-pi updates --check`). */
+export const COUNTS_WHOLE_SESSION: ReadonlySet<string> = new Set(["codex", "qwen"]);
 
 /**
  * What one run spent, when its CLI reports the total of the conversation and `earlier` holds what each run before it spent. Without

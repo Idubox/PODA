@@ -14,7 +14,7 @@ import {
 	type InventoryDeps,
 } from "../src/inventory.js";
 import type { ToolStatus } from "../src/doctor.js";
-import type { CapabilityReport } from "../src/cli-capabilities.js";
+import { contractHash, type CapabilityReport } from "../src/cli-capabilities.js";
 
 const HOME = "/home/u";
 const NPM_ROOT = "/home/u/npm/node_modules";
@@ -40,6 +40,53 @@ test("parseWingetUpgrade reads localized winget tables by column position", () =
 		],
 	);
 	assert.equal(rows[0].name, "Antigravity IDE (User)");
+});
+
+test("parseWingetUpgrade recalculates columns for each table and discards separators", () => {
+	const text = [
+		"Nombre                       Id                      Versión     Disponible  Origen",
+		"--------------------------------------------------------------------------------------",
+		"Git                          Git.Git                 2.45.1      2.56.1.2    winget",
+		"",
+		"App        Package            Installed   Latest      Source",
+		"--------------------------------------------------------------",
+		"Node       OpenJS.NodeJS      26.1.0      26.2.0      winget",
+		"--------------------------------------------------------------",
+		"",
+	].join("\n");
+	const rows = parseWingetUpgrade(text);
+	assert.deepEqual(rows.map((row) => [row.id, row.installed, row.available]), [["Git.Git", "2.45.1", "2.56.1.2"], ["OpenJS.NodeJS", "26.1.0", "26.2.0"]]);
+	assert.ok(rows.every((row) => !/^-+$/.test(row.id) && !/^-+$/.test(row.available)));
+});
+
+test("collectInventory does not say an app is up to date when winget upgrade failed or is offline, and keeps '< 2.45.0' as approximate", async () => {
+	const base = fakeDeps();
+	const offline = await collectInventory(
+		{
+			...base,
+			run: (command, args) => (command === "winget" && args[0] === "upgrade" ? { status: 1, stdout: "", stderr: "Sin conexión a Internet" } : base.run(command, args)),
+		},
+		{ offline: true },
+	);
+	const git = offline.find((item) => item.id === "winget:Git.Git")!;
+	assert.notEqual(git.updateAvailable, false, "offline winget cannot say it is current");
+	assert.equal(git.notes.some((note) => /está al día/.test(note)), false);
+	const approximate = await collectInventory(
+		{
+			...base,
+			run: (command, args) => {
+				if (command === "winget" && args[0] === "upgrade") {
+					const done = base.run(command, args);
+					return { ...done, stdout: done.stdout.replace("2.45.1      ", "< 2.45.0    ") };
+				}
+				return base.run(command, args);
+			},
+		},
+		{ offline: true },
+	);
+	const approxGit = approximate.find((item) => item.id === "winget:Git.Git")!;
+	assert.equal(approxGit.installed, "< 2.45.0");
+	assert.equal(approxGit.updateAvailable, null);
 });
 
 test("parseNpmSpec splits scoped and unscoped specs", () => {
@@ -195,7 +242,7 @@ test("collectInventory finds updates across the family, npm globals, MCP pins an
 
 	const shown = formatInventory(items);
 	assert.match(shown, /gentle-ai/);
-	assert.match(shown, /playwright.*broken/);
+	assert.match(shown, /playwright.*roto/);
 	assert.doesNotMatch(shown, /ccstatusline/, "current items stay hidden by default");
 	assert.match(formatInventory(items, { all: true }), /ccstatusline/);
 });
@@ -205,22 +252,34 @@ test("inventory tells a CLI that does not work from one never checked, reading o
 		harness: "gentle-shell",
 		version: "5.1.0",
 		sha: "s",
-		contract: "c",
-		at: "",
+		contract: contractHash("gentle-shell"),
+		at: "2026-12-23T00:00:00Z",
 		tookMs: 1,
 		checks: [{ id: "start", state: "failed", detail: "it did not finish a task with PODA's flags (code 0)" }],
 	};
-	const items = await collectInventory(fakeDeps({ capabilityReports: { "gentle-shell": report } }), { offline: true });
+	const items = await collectInventory(
+		fakeDeps({
+			capabilityReports: { "gentle-shell": report },
+			which: (c) => (c === "gentle-shell" ? "/usr/bin/gentle-shell" : fakeDeps().which(c)),
+			fingerprint: () => ({ cliBinarySha256: "s", cliVersion: "5.1.0" }),
+		}),
+		{ offline: true },
+	);
 	const broken = items.find((i) => i.id === "npm:gentle-pi")!;
-	assert.deepEqual(broken.capability, { state: "not-operational", reason: "it did not finish a task with PODA's flags (code 0)" });
+	assert.deepEqual(broken.capability, {
+		state: "not-operational",
+		reason: "fallo: it did not finish a task with PODA's flags (code 0)",
+		version: "5.1.0",
+		at: "2026-12-23T00:00:00Z",
+	});
 	const list = formatInventory(items);
-	assert.match(list, /gentle-pi: not operational: it did not finish a task with PODA's flags/);
-	assert.match(list, /not operational/);
+	assert.match(list, /gentle-pi: fallo: it did not finish a task with PODA's flags/);
+	assert.match(list, /fallo:/);
 
 	const unchecked = await collectInventory(fakeDeps(), { offline: true });
 	const never = unchecked.find((i) => i.id === "npm:gentle-pi")!;
-	assert.deepEqual(never.capability, { state: "not-checked", reason: "not checked" });
-	assert.match(formatInventory(unchecked), /not checked/);
+	assert.deepEqual(never.capability, { state: "not-checked", reason: "no comprobado" });
+	assert.match(formatInventory(unchecked), /no comprobado/);
 	assert.equal(JSON.parse(JSON.stringify(never)).capability.state, "not-checked");
 });
 

@@ -13,15 +13,35 @@ import type { PodaCliSession, PodaSessionMessage } from "./info.js";
 import type { PodaOrchestratorConfig } from "./orchestrator.js";
 import type { PodaRememberedSession } from "./recall.js";
 
+export interface LinkedCliSession {
+	readonly cli: string;
+	readonly id: string;
+}
+
 export interface PodaProjectMemory {
 	/** The orchestrator of the last opening, or null. */
 	orchestrator(): PodaOrchestratorConfig | null;
 	saveOrchestrator(config: PodaOrchestratorConfig): void;
 	/** The sessions PODA opened with this CLI in the project. Newest first. */
 	sessions(cli: string): readonly PodaCliSession[];
+	/** All logical user conversations across CLIs, deduplicated by `conversationId` when present. */
+	allConversations?(): readonly (PodaCliSession & { readonly cli: string; readonly conversationId?: string; readonly linkedSessions?: readonly LinkedCliSession[] })[];
 	tail(cli: string, id: string): readonly PodaSessionMessage[];
 	/** One exchange of a session: the user's message and the answer, and how large its context, cache and cost were then. */
-	record(cli: string, id: string, user: string, answer: string, context?: number | null, extra?: { readonly cacheTokens?: number | null; readonly costUsd?: number | null; readonly contextLimit?: number | null; readonly modelId?: string | null }): void;
+	record(
+		cli: string,
+		id: string,
+		user: string,
+		answer: string,
+		context?: number | null,
+		extra?: {
+			readonly cacheTokens?: number | null;
+			readonly costUsd?: number | null;
+			readonly contextLimit?: number | null;
+			readonly modelId?: string | null;
+			readonly conversationId?: string | null;
+		},
+	): void;
 	/** The size of the session's context at its last answer, or null when it was not measured. */
 	context?(cli: string, id: string): number | null;
 	/** The saved telemetry of the session (context, cache-read tokens, cumulative costUsd and confirmed model window). */
@@ -33,6 +53,8 @@ export interface PodaProjectMemory {
 interface StoredSession {
 	readonly cli: string;
 	readonly id: string;
+	readonly conversationId?: string;
+	readonly linkedSessions?: readonly LinkedCliSession[];
 	readonly title: string;
 	readonly modifiedAt: string;
 	readonly messages: readonly PodaSessionMessage[];
@@ -152,7 +174,15 @@ function validSession(value: unknown): StoredSession | null {
 	const modelId = typeof session.modelId === "string" && session.modelId.trim() && session.modelId.length <= 200 ? { modelId: session.modelId.trim() } : {};
 	const cacheTokens = typeof session.cacheTokens === "number" && Number.isSafeInteger(session.cacheTokens) && session.cacheTokens >= 0 ? { cacheTokens: session.cacheTokens } : {};
 	const costUsd = typeof session.costUsd === "number" && Number.isFinite(session.costUsd) && session.costUsd >= 0 ? { costUsd: session.costUsd } : {};
-	return { cli: session.cli, id: session.id, title: session.title, modifiedAt: session.modifiedAt, messages: session.messages.filter(validMessage), ...context, ...contextLimit, ...modelId, ...cacheTokens, ...costUsd };
+	const conversationId = isText(session.conversationId, 120) ? { conversationId: session.conversationId } : {};
+	const linkedSessions = Array.isArray(session.linkedSessions)
+		? {
+				linkedSessions: session.linkedSessions
+					.filter((item): item is LinkedCliSession => Boolean(item && isText(item.cli, 60) && isText(item.id)))
+					.map((item) => ({ cli: item.cli, id: item.id })),
+			}
+		: {};
+	return { cli: session.cli, id: session.id, ...conversationId, ...linkedSessions, title: session.title, modifiedAt: session.modifiedAt, messages: session.messages.filter(validMessage), ...context, ...contextLimit, ...modelId, ...cacheTokens, ...costUsd };
 }
 
 const sleep = (ms: number): void => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -249,6 +279,27 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 				.filter((session) => session.cli === cli)
 				.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt))
 				.map((session) => ({ id: session.id, modifiedAt: session.modifiedAt, title: session.title, bytes: 0, origin: "sdk" as const })),
+		allConversations: () => {
+			const seen = new Set<string>();
+			return sessions()
+				.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt))
+				.filter((session) => {
+					const key = session.conversationId ?? `${session.cli}:${session.id}`;
+					if (seen.has(key)) return false;
+					seen.add(key);
+					return true;
+				})
+				.map((session) => ({
+					cli: session.cli,
+					id: session.id,
+					...(session.conversationId ? { conversationId: session.conversationId } : {}),
+					...(session.linkedSessions?.length ? { linkedSessions: session.linkedSessions } : {}),
+					modifiedAt: session.modifiedAt,
+					title: session.title,
+					bytes: 0,
+					origin: "sdk" as const,
+				}));
+		},
 		recent: () =>
 			sessions()
 				.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt))
@@ -269,7 +320,19 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 			if (!isText(cli, 60) || !isText(id)) return;
 			update((project) => {
 				const list = sessions(project);
-				const before = list.find((session) => session.cli === cli && session.id === id);
+				const exact = list.find((session) => session.cli === cli && session.id === id);
+				const convId = isText(extra?.conversationId, 120) ? extra!.conversationId! : exact?.conversationId;
+				// If the same logical conversation switched providers/CLIs, keep one row and preserve prior session refs internally.
+				const sameLogical = convId ? list.filter((session) => session.conversationId === convId && !(session.cli === cli && session.id === id)) : [];
+				const before = exact ?? sameLogical[0];
+				const mergedLinks: LinkedCliSession[] = [];
+				const linkSeen = new Set<string>([`${cli}:${id}`]);
+				for (const item of [...(exact?.linkedSessions ?? []), ...sameLogical.flatMap((s) => [{ cli: s.cli, id: s.id }, ...(s.linkedSessions ?? [])])]) {
+					const k = `${item.cli}:${item.id}`;
+					if (linkSeen.has(k)) continue;
+					linkSeen.add(k);
+					mergedLinks.push({ cli: item.cli, id: item.id });
+				}
 				const messages: PodaSessionMessage[] = [...(before?.messages ?? []), { role: "user", text: clean(user) }, { role: "assistant", text: clean(answer) }];
 				const cacheTokens = extra?.cacheTokens;
 				const costUsd = extra?.costUsd;
@@ -288,6 +351,8 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 				const session: StoredSession = {
 					cli,
 					id,
+					...(convId ? { conversationId: convId } : {}),
+					...(mergedLinks.length > 0 ? { linkedSessions: mergedLinks } : {}),
 					title: before?.title || clean(user).replace(/\s+/g, " ").slice(0, 90),
 					modifiedAt: new Date().toISOString(),
 					messages: trimSessionMessages(messages),
@@ -298,7 +363,7 @@ export function filePodaProjectMemory(workingDir: string, root = podaProjectMemo
 					...(typeof cacheTokens === "number" && Number.isSafeInteger(cacheTokens) && cacheTokens >= 0 ? { cacheTokens } : {}),
 					...(typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 ? { costUsd } : before?.costUsd !== undefined ? { costUsd: before.costUsd } : {}),
 				};
-				const others = list.filter((entry) => !(entry.cli === cli && entry.id === id));
+				const others = list.filter((entry) => !(entry.cli === cli && entry.id === id) && !(convId && entry.conversationId === convId));
 				// Full text in the five most recent sessions; the older ones keep a marked short version.
 				const ordered = [session, ...others].sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt)).slice(0, MAX_SESSIONS);
 				return { ...project, sessions: ordered.map((entry, index) => (index < FULL_RECENT_SESSIONS ? entry : compact(entry))) };

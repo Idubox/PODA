@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaPortDeps } from "../src/poda/terminal/agents.js";
 import { callDelegateTool, runDelegateServer, stopAllRuns, type DelegateToolOptions, type DelegateToolResult } from "../src/poda/terminal/delegate-server.js";
 import { filePodaDelegationLedger, outcomeOf, type PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
-import { agentStandings, auditedRun, correctedRun, learningSummary, saysClean, shadowChoice, standingNote, usualSpend, verifiedRuns } from "../src/poda/terminal/learning.js";
+import { agentStandings, auditedRun, correctedRun, learningSummary, shadowChoice, standingNote, usualSpend, verifiedRuns } from "../src/poda/terminal/learning.js";
 import podaIduDoExtension from "../src/poda/terminal/pi-idu-do.js";
 import { processStartTime } from "../src/poda/terminal/process-kill.js";
 import { startText } from "../src/process-start.js";
@@ -277,7 +277,7 @@ test("learning: a run that never started or was stopped says nothing of its agen
 test("learning: a task left half done never counts as done well, nor says what is usual", () => {
 	const half = Array.from({ length: 5 }, () => run("explore-1", { outcome: "incomplete" }));
 	const standing = agentStandings([...half, run("explore-1")], NOW).get("explore-1")!;
-	assert.deepEqual([standing.runs, standing.good, standing.incomplete], [6, 1, 5]);
+	assert.deepEqual([standing.runs, standing.good, standing.incomplete], [1, 1, 5]);
 	assert.equal(usualSpend(half, "explore", "opencode"), null);
 	assert.equal(verifiedRuns([half[0]!, run("audit-1", { audited: half[0]!.runId!, defects: 0, clean: true, outcome: "incomplete" })]).size, 0, "half an audit verifies nothing");
 });
@@ -355,8 +355,6 @@ test("learning: idu_do blames the run that the audit names while another agent w
 });
 
 test("learning: only an audit that finished, found nothing and says so verifies a run; what the agent says of itself does not", async () => {
-	for (const text of ["No new serious problems found.", "**Verdict: no issues found.**", "Revisado.\n\nNo encontré problemas.", "- Sin hallazgos.", "0 defects"]) assert.equal(saysClean(text), true, text);
-	for (const text of ["", "Todo listo, los tests pasan", "No problems running the tests, see below", "No issues found, but I could not open b.ts", "Sin errores de compilación", "- High: x\nNo other issues found.", "No encontré problemas en a.ts; no pude leer b.ts"]) assert.equal(saysClean(text), false, text);
 	const f = fleet();
 	const ask = async (need: string, agent: string, reply: Partial<PodaAgentReply>): Promise<void> => {
 		const pending = f.call({ need, agent });
@@ -371,6 +369,11 @@ test("learning: only an audit that finished, found nothing and says so verifies 
 	assert.deepEqual([f.records[1]!.audited, f.records[1]!.defects, f.records[1]!.clean], [f.records[0]!.runId, 0, undefined], "no problem counted is not evidence");
 	assert.equal(verifiedRuns(f.records).size, 0);
 	await ask(`audita ${f.records[0]!.runId}`, "audit-1", { text: "No serious problems found." });
+	assert.equal(verifiedRuns(f.records).size, 0, "nobody knows what it changed here: audited, and no more");
+	f.records[0] = { ...f.records[0]!, changed: ["a.ts"], fileHashes: { "a.ts": "h" } };
+	assert.equal(verifiedRuns(f.records).size, 0, "nobody knows what the audit read");
+	assert.equal(f.records[2]!.clean, undefined, "PODA gave it no changes: its words do not make it a clean one");
+	f.records[2] = { ...f.records[2]!, verdict: "clean", clean: true, evidence: { files: ["a.ts"], coverage: "full", hashes: { "a.ts": "h" } } };
 	assert.deepEqual([...verifiedRuns(f.records)], [f.records[0]!.runId]);
 	assert.equal(agentStandings(f.records, Date.now() + 1000).get("work-1")!.verified, 1);
 	await ask(`audita otra vez ${f.records[0]!.runId}`, "audit-1", { text: "- High: fuga" });

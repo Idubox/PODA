@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -34,20 +33,9 @@ import {
 } from "../src/poda/p07-5-request-telemetry.js";
 
 import { PODA_OBSERVER_PREVENTIVE_PAUSE } from "../src/poda/p07-5-first-mission.js";
+import { ownPort } from "./poda-broker-port.js";
 
 const TOKEN = "test-capability-token-0123456789";
-
-async function freePort(): Promise<number> {
-	return new Promise((resolve, reject) => {
-		const server = createServer();
-		server.once("error", reject);
-		server.listen(0, "127.0.0.1", () => {
-			const address = server.address();
-			const port = typeof address === "object" && address ? address.port : 0;
-			server.close(() => resolve(port));
-		});
-	});
-}
 
 async function until<T>(fn: () => T | null | undefined | false, timeoutMs = 8000): Promise<T> {
 	const deadline = Date.now() + timeoutMs;
@@ -71,8 +59,8 @@ async function startBroker(options: {
 	mkdirSync(state);
 	mkdirSync(control);
 	writeFileSync(join(control, "commands.jsonl"), "");
-	const port = await freePort();
 	const configPath = join(dir, "config.json");
+	const own = ownPort(configPath);
 	writeFileSync(
 		configPath,
 		JSON.stringify({
@@ -82,7 +70,6 @@ async function startBroker(options: {
 			executionId: "e",
 			expectedModel: "poda-fake-chat",
 			modelMaxTokens: 8192,
-			port,
 			tokenSha256: createHash("sha256").update(TOKEN).digest("hex"),
 			tokenExpiresAtEpochMs: Date.now() + 120_000,
 			deadlineEpochMs: Date.now() + 120_000,
@@ -97,7 +84,7 @@ async function startBroker(options: {
 		}),
 	);
 	writeFileSync(join(dir, "broker.cjs"), P07_5_BROKER_SCRIPT);
-	const child = spawn(process.execPath, [join(dir, "broker.cjs")], {
+	const child = spawn(process.execPath, [...own.args, join(dir, "broker.cjs")], {
 		env: { ...process.env, PODA_BROKER_CONFIG: configPath, PODA_BROKER_STATE: state, PODA_BROKER_CONTROL: control },
 		stdio: ["ignore", "pipe", "inherit"],
 	});
@@ -141,7 +128,7 @@ async function startBroker(options: {
 				.map((line) => JSON.parse(line) as PodaBrokerAccountingRecord);
 		},
 		async send(contentBytes: number, options: { maxTokens?: number; token?: string; model?: string } = {}) {
-			const response = await fetch(`http://127.0.0.1:${port}/provider/v1/chat/completions`, {
+			const response = await fetch(`http://127.0.0.1:${own.port()}/provider/v1/chat/completions`, {
 				method: "POST",
 				headers: { "content-type": "application/json", authorization: `Bearer ${options.token ?? TOKEN}` },
 				body: JSON.stringify({

@@ -312,7 +312,27 @@ test("delegation: the same request after one that did not end well is a retry, a
 	await callDelegateTool({ need: "arregla el menu", agent: "work-2" }, next);
 	await callDelegateTool({ need: "arregla el menú", agent: "work-2" }, { ...options, parent: "poda-terminal:x:3" });
 	await callDelegateTool({ need: "arregla el menú", agent: "work-2" }, { ...options, parent: "poda-terminal:otra:1" });
-	assert.deepEqual(records.map((record) => record.retry), [undefined, { of: "IDU-1", after: "failed" }, undefined, undefined]);
+	assert.deepEqual(records.map((record) => record.retry), [undefined, { of: "IDU-1", after: "failed", relayFrom: "work-1" }, undefined, undefined]);
+});
+
+test("delegation: relayFrom compares the agent that really ran on both sides, not the one asked for", async (t) => {
+	const sameActual = toolSetup(t, {}, [
+		{ ok: false, outcome: "failed", slot: "work-2", ranSlot: "work-2" },
+		{ ok: true, outcome: "finished", slot: "work-2", ranSlot: "work-2" },
+	]);
+	await callDelegateTool({ need: "Arregla el menú", agent: "work-1" }, sameActual.options);
+	await callDelegateTool({ need: "arregla el menu", agent: "work-1" }, { ...sameActual.options, parent: "poda-terminal:x:2" });
+	const sameRuns = sameActual.records.filter((record) => record.kind === "run");
+	assert.deepEqual(sameRuns.map((record) => record.ranSlot), ["work-2", "work-2"]);
+	assert.deepEqual(sameRuns[1]!.retry, { of: "IDU-1", after: "failed" }, "same executor is a retry, not a relay");
+	const otherActual = toolSetup(t, {}, [
+		{ ok: false, outcome: "failed", slot: "work-2", ranSlot: "work-2" },
+		{ ok: true, outcome: "finished", slot: "work-3", ranSlot: "work-3" },
+	]);
+	await callDelegateTool({ need: "Arregla el menú", agent: "work-1" }, otherActual.options);
+	await callDelegateTool({ need: "arregla el menu", agent: "work-1" }, { ...otherActual.options, parent: "poda-terminal:x:2" });
+	const otherRuns = otherActual.records.filter((record) => record.kind === "run");
+	assert.deepEqual(otherRuns[1]!.retry, { of: "IDU-1", after: "failed", relayFrom: "work-2" });
 });
 
 // ------------------------------------------------------------ the conversation
@@ -329,7 +349,7 @@ function conversation(limits?: QuotaReaderDeps, cli: "claude" | "codex" = "claud
 		},
 		orchestrator: { clis: () => [{ name: cli, available: true, clean: true }], send: () => ({ cancel: () => {}, done: new Promise<PodaOrchestratorReply>((done) => void (answer = done)) }) },
 		info: { status: async () => [], sessions: () => [], quota: async () => [], runs: () => [], runOutput: () => ({ status: "completed", text: "" }), stopRuns: async () => [], changes: async () => [], diff: async () => "", list: async () => "", copy: async () => true, cliSessions: () => [], sessionTail: () => [] },
-		insight: { ask: () => ({ cancel: () => {}, done: new Promise<PodaInsight | null>((done) => void (suggest = done)) }) },
+		insight: { preference: { read: () => "all", save: () => {} }, ask: () => ({ cancel: () => {}, done: new Promise<PodaInsight | null>((done) => void (suggest = done)) }) },
 		workingDir: "C:/proyecto", branch: null, isSecret: () => false, guardOk: () => true,
 		learning: () => records,
 		delegations: { record: (entry) => void records.push(entry), history: () => records },

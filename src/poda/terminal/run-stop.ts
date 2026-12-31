@@ -3,7 +3,7 @@
  */
 import type { RunRecord } from "../../types.js";
 import { parseStart, type ProcessStart } from "../../process-start.js";
-import { killRecordedProcess, recordedProcessEnded } from "./process-kill.js";
+import { recordedProcessEnded, strikeRecordedProcess } from "./process-kill.js";
 
 /** `finished`: it had ended by itself. `unconfirmed`: it may still be working and spending. */
 export type PodaStopOutcome = "stopped" | "finished" | "unconfirmed";
@@ -11,6 +11,8 @@ export type PodaStopOutcome = "stopped" | "finished" | "unconfirmed";
 /** How long a stop is waited for before it is said that it could not be confirmed. */
 export const STOP_CONFIRM_MS = 15_000;
 const STOP_PAUSE_MS = 500;
+/** For how long after a stop that ended late its record and its processes are still looked at. */
+const LATE_LOOK_MS = 5_000;
 
 /** Waits for something at most this long; `undefined` when it took longer. The timer holds the process: whoever waits must get its answer. */
 export function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
@@ -33,6 +35,9 @@ export interface PodaStopMemory {
 
 export const stopMemory = (): PodaStopMemory => ({ pids: new Map(), working: false, reached: false });
 
+/** One ended by the stop counts as reached, although it was not known in time whether its children ended. One that had ended by itself does not. */
+const reach = async (pid: number, began: ProcessStart | null): Promise<boolean> => ["ended", "struck"].includes(await strikeRecordedProcess(pid, began));
+
 const isOver = (record: Pick<RunRecord, "status">): boolean => record.status !== "running" && record.status !== "pending";
 
 function remember(memory: PodaStopMemory, record: StoppableRecord): void {
@@ -50,6 +55,7 @@ function remember(memory: PodaStopMemory, record: StoppableRecord): void {
  */
 export async function endRun(params: {
 	readonly read: () => StoppableRecord | null;
+	/** Whether it reached the process. That it is gone, `ended` says. */
 	readonly kill?: (pid: number, began: ProcessStart | null) => Promise<boolean>;
 	readonly ended?: (pid: number, began: ProcessStart | null) => Promise<boolean>;
 	/** The same one in every try to stop this run. */
@@ -57,9 +63,18 @@ export async function endRun(params: {
 	readonly confirmMs?: number;
 	readonly pauseMs?: number;
 }): Promise<PodaStopOutcome> {
-	const { read, kill = killRecordedProcess, ended = recordedProcessEnded, memory = stopMemory(), confirmMs = STOP_CONFIRM_MS, pauseMs = STOP_PAUSE_MS } = params;
+	const { read, kill = reach, ended = recordedProcessEnded, memory = stopMemory(), confirmMs = STOP_CONFIRM_MS, pauseMs = STOP_PAUSE_MS } = params;
 	const until = Date.now() + confirmMs;
+	// On a busy machine one stop takes longer than all this time. What came of the last one is looked at all the same, for a moment, and nothing
+	// more is stopped.
+	let lookUntil: number | null = null;
 	for (;;) {
+		let struck = false;
+		const strike = async (pids: readonly (readonly [number, ProcessStart | null])[]): Promise<void> => {
+			if (lookUntil !== null || pids.length === 0) return;
+			struck = true;
+			if ((await Promise.all(pids.map(([pid, began]) => kill(pid, began)))).some(Boolean)) memory.reached = true;
+		};
 		try {
 			const record = read();
 			if (record) {
@@ -67,17 +82,24 @@ export async function endRun(params: {
 				const pids = [...memory.pids];
 				if (!isOver(record)) {
 					memory.working = true;
-					if ((await Promise.all(pids.map(([pid, began]) => kill(pid, began)))).some(Boolean)) memory.reached = true;
+					await strike(pids);
 				} else {
-					if (!memory.working || record.status === "completed") return "finished";
-					// No process known proves nothing.
-					if (pids.length > 0 && (await Promise.all(pids.map(([pid, began]) => ended(pid, began)))).every(Boolean)) return memory.reached ? "stopped" : "finished";
+					// With no known process a finished record is all there is to look at: its behavior is kept.
+					if (pids.length === 0 && (record.status === "completed" || !memory.working)) return "finished";
+					// Finished in the record is not proof: every process it was known with has to have ended too.
+					const over = pids.length > 0 ? await Promise.all(pids.map(([pid, began]) => ended(pid, began))) : [];
+					if (pids.length > 0 && over.every(Boolean)) return record.status === "completed" || !memory.reached ? "finished" : "stopped";
+					// A failed or timed-out record may still have its process alive: stop it with the same identity before looking again.
+					if (record.status === "failed" || record.status === "timeout") await strike(pids);
 				}
 			}
 		} catch {
 			// Not known this time: asked again until the deadline.
 		}
-		if (Date.now() >= until) return "unconfirmed";
+		if (Date.now() >= (lookUntil ?? until)) {
+			if (lookUntil !== null || !struck) return "unconfirmed";
+			lookUntil = Date.now() + Math.min(confirmMs, LATE_LOOK_MS);
+		}
 		await new Promise((resume) => setTimeout(resume, pauseMs));
 	}
 }

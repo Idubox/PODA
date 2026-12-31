@@ -104,10 +104,13 @@ function inventedLogLines(): Record<string, unknown>[] {
 			source: { provider: "acme-provider", account: "secret-account@example.com", group: "acme-group", billing: "api" },
 			wrote: true,
 			changed: ["C:\\secret\\alpha.ts"],
+			fileHashes: { "C:\\secret\\alpha.ts": "alpha-left" },
 		}),
 		runRecord({
 			parent: "turn-a",
 			runId: "run-audit",
+			slot: "audit-1",
+			ranSlot: "audit-1",
 			harness: "codex",
 			model: "audit-model",
 			ok: true,
@@ -115,6 +118,7 @@ function inventedLogLines(): Record<string, unknown>[] {
 			durationMs: 500,
 			audited: "run-a",
 			reviewed: ["run-a"],
+			evidence: { files: ["C:\\secret\\alpha.ts"], coverage: "full", hashes: { "C:\\secret\\alpha.ts": "alpha-left" } },
 			clean: true,
 			verdict: "clean",
 			defects: 0,
@@ -282,6 +286,10 @@ test("Local block: one row per piece of work, with its retries, its review and n
 
 		// Verified by an audit that says nothing of what it cost: the review is not known, not zero.
 		assert.deepEqual([seen(1).verifiedCompletion, seen(1).defectsCount, seen(1).meteredCostUsd, seen(1).blockingMs, seen(1).elapsedMs, seen(1).failureKind, seen(1).reviewEffortUsdEq], [true, 0, 0.05, 2_000, 5_000, null, null]);
+		// The same audit without saying what content it read proves nothing: neither verified nor without defects.
+		const blind = runOfflineReplay({ dataset: "local", localLedgerPath: writeLedger(sb, inventedLogLines().map((record) => ({ ...record, evidence: undefined }))) }).localBlock!;
+		const unread = blind.cells.find((c) => c.scenarioId === "local-work-1" && c.strategy === "current_dispatch")!;
+		assert.deepEqual([unread.verifiedCompletion, unread.defectsCount, unread.meteredCostUsd], [null, null, 0.05]);
 		// The user corrected it: a quality failure, with one more round and no invented number of defects.
 		assert.deepEqual([seen(2).verifiedCompletion, seen(2).failureKind, seen(2).reworkAttempts, seen(2).defectsCount], [false, "quality", 1, null]);
 		// It failed, and the same request sent again went well: one work with a retry, that nobody verified.
