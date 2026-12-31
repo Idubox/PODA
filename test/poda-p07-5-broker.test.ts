@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { request as httpRequest } from "node:http";
+import { createServer } from "node:net";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { P07_5_BROKER_SCRIPT, podaRealUsageReadingRefusal, startPodaOperationalBroker, type PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
@@ -35,6 +36,19 @@ async function fastWaitFor<T>(fn: () => T | null | undefined | false, timeoutMs 
 		await sleep(2);
 	}
 	throw new Error("fastWaitFor timed out");
+}
+
+/** A port the system says is free: one taken at random may be in use, and the broker then never says it is ready. */
+async function freePort(): Promise<number> {
+	const probe = createServer();
+	await new Promise<void>((resolve, reject) => {
+		probe.once("error", reject);
+		probe.listen(0, "127.0.0.1", resolve);
+	});
+	const address = probe.address();
+	await new Promise<void>((resolve) => probe.close(() => resolve()));
+	if (!address || typeof address === "string") throw new Error("no free port");
+	return address.port;
 }
 
 interface TestBroker {
@@ -69,7 +83,7 @@ async function startTestBroker(overrides: {
 	mkdirSync(controlDir, { recursive: true });
 	writeFileSync(join(controlDir, "commands.jsonl"), "", "utf8");
 	const token = "test-capability-token-0123456789";
-	const port = 18000 + Math.floor(Math.random() * 1000);
+	const port = await freePort();
 	const config = {
 		schemaVersion: 1,
 		missionId: "broker-test",
@@ -698,12 +712,14 @@ test("P07.5 operational broker re-checks revocation, cancellation, deadline and 
 	try {
 		const exited = new Promise<void>((resolve) => closing.child.once("close", () => resolve()));
 		const slow = openSlowRequest(closing);
+		// Listened to from the start: the broker may cut it before the rest of the body is sent, and nobody would be waiting for it yet.
+		const answered = slow.response.catch((error: NodeJS.ErrnoException) => error);
 		await sleep(30);
 		closing.appendControl({ cmd: "close" });
 		await fastWaitFor(() => closing.readStatus()?.closeRequested === true);
 		slow.finish();
 		// The broker leaves 120 ms after it is told to: on a loaded machine the rest of the body finds the connection already cut.
-		const reply = await slow.response.catch((error: NodeJS.ErrnoException) => error);
+		const reply = await answered;
 		if (reply instanceof Error) assert.match(String(reply.code), /^(?:ECONNRESET|EPIPE|ECONNREFUSED)$/);
 		else {
 			assert.equal(reply.status, 503);
