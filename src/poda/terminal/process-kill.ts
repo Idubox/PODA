@@ -90,16 +90,34 @@ export async function killProcessTreeAsync(pid: number | undefined): Promise<boo
 }
 
 /** `gone`: it had ended by itself before the signal. `kill` only for the tests. */
-export function strikeOnUnix(pid: number, kill: (pid: number, signal: "SIGKILL") => unknown = (target, signal) => process.kill(target, signal)): "ended" | "gone" | "unconfirmed" {
+export function strikeOnUnix(pid: number, kill: (pid: number, signal: "SIGKILL" | 0) => unknown = (target, signal) => process.kill(target, signal)): "ended" | "gone" | "unconfirmed" {
+	// The main process is checked just before: only one already absent at the start is `gone`.
+	let wasGone = false;
+	try {
+		kill(pid, 0);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ESRCH") wasGone = true;
+		// Any other error leaves it unknown whether it exists or ended.
+		else return "unconfirmed";
+	}
+	let reached = false;
 	for (const target of [-pid, pid]) {
 		try {
 			kill(target, "SIGKILL");
-			return "ended";
+			reached = true;
 		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ESRCH" && target === pid) return "gone";
+			const code = (err as NodeJS.ErrnoException).code;
+			if (target === pid) {
+				// An error other than ESRCH cannot confirm the main process was reached or ended.
+				if (code !== "ESRCH") return "unconfirmed";
+				if (wasGone) return "gone";
+				// It existed at the start and vanished while stopping its group: the stop reached it.
+				return reached ? "ended" : "unconfirmed";
+			}
 		}
 	}
-	return "unconfirmed";
+	if (reached) return wasGone ? "gone" : "ended";
+	return wasGone ? "gone" : "unconfirmed";
 }
 
 /** What the system says of a pid. `unknown`: it could not be asked, which is never the same as `gone`. */
