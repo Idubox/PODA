@@ -66,6 +66,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 export const shortHash = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 12);
 export const coreConfigPath = (home = getIduHome()): string => join(home, "poda-core.json");
 
+/** What Node and the system need to work, and the only variables that the process of an agent gets: none of them can be a key. */
+export const SYSTEM_ENV = /^(?:path|pathext|systemroot|systemdrive|windir|comspec|temp|tmp|tmpdir|home|homedrive|homepath|userprofile|appdata|localappdata|programdata|lang|lc_all|tz|idu_home|node_extra_ca_certs|ssl_cert_file|ssl_cert_dir)$/i;
+
 class Wrong extends Error {}
 const known = (where: string, value: Record<string, unknown>, names: readonly string[]): void => {
 	const strange = Object.keys(value).find((name) => !names.includes(name));
@@ -91,6 +94,7 @@ function providerFrom(name: string, value: unknown): CoreProvider {
 	if (url.username || url.password || url.search || url.hash) throw new Wrong(`la dirección de ${where} no puede llevar usuario, parámetros ni fragmento`);
 	const keyEnv = value.keyEnv ?? null;
 	if (keyEnv !== null && (typeof keyEnv !== "string" || !/^[A-Z][A-Z0-9_]{2,80}$/.test(keyEnv))) throw new Wrong(`\`keyEnv\` de ${where} tiene que ser el nombre de una variable de entorno, no la clave`);
+	if (keyEnv !== null && SYSTEM_ENV.test(keyEnv)) throw new Wrong(`\`keyEnv\` de ${where} es una variable del sistema: la clave necesita una propia`);
 	if (keyEnv === null && !isLoopback(url)) throw new Wrong(`${where} necesita \`keyEnv\`: el nombre de la variable con su clave`);
 	if (value.dataTier !== undefined && !isDataTier(value.dataTier)) throw new Wrong(`\`dataTier\` de ${where} solo puede ser critico, normal o libre`);
 	if (value.account !== undefined && typeof value.account !== "string") throw new Wrong(`\`account\` de ${where} tiene que ser un texto`);

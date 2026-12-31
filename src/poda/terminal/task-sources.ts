@@ -20,8 +20,8 @@ const FILE = "file:";
 
 // ── files ───────────────────────────────────────────────────────────────
 
-/** Databases, key stores and the like: they stay private although the user names one. */
-const PRIVATE_FILE = /(?:\.(?:db3?|sqlite\d?|mdb|accdb|kdbx?|ppk|ovpn|rdp|pst|ost|gpg|asc|wallet)(?:-(?:wal|shm|journal))?|^(?:passwords?|contrase(?:ñ|n)as?|claves)(?:\.\w+)?)$/i;
+/** Databases, key stores and the like: they stay private although the user names one. PODA Core goes by the same names. */
+export const PRIVATE_FILE = /(?:\.(?:db3?|sqlite\d?|mdb|accdb|kdbx?|ppk|ovpn|rdp|pst|ost|gpg|asc|wallet)(?:-(?:wal|shm|journal))?|^(?:passwords?|contrase(?:ñ|n)as?|claves)(?:\.\w+)?)$/i;
 
 export type ExternalFile = { readonly real: string; readonly mark: string } | { readonly refused: "missing" | "not_a_file" | "private"; readonly place?: string };
 

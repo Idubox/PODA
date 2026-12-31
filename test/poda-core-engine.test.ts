@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { addAccounts, apiEngine, unreadQuotes } from "../src/poda/core/api-engine.js";
-import { chatAccount, chatProvider, ProviderError, type ModelAnswer, type ModelProvider, type ModelRequest, type ToolCall } from "../src/poda/core/chat-provider.js";
+import { chatAccount, chatProvider, chatUsage, ProviderError, type ModelAnswer, type ModelProvider, type ModelRequest, type ToolCall } from "../src/poda/core/chat-provider.js";
 import { CORE_LIMITS, type CoreLimits } from "../src/poda/core/config.js";
+import { readJournal } from "../src/poda/core/journal.js";
 import type { CoreEvent, CoreResult, CoreRun } from "../src/poda/core/contract.js";
 import { podaCorePort } from "../src/poda/core/index.js";
 import { CoreJournal, newRunId } from "../src/poda/core/journal.js";
@@ -16,7 +17,7 @@ import { httpTransport } from "../src/poda/core/transport.js";
 import { NotAllowed, Workspace } from "../src/poda/core/workspace.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import { fileScope } from "../src/poda/terminal/task-sources.js";
-import { accountOutput } from "../src/poda/terminal/token-accounting.js";
+import { accountInput, accountOutput } from "../src/poda/terminal/token-accounting.js";
 import { account, FAKE_KEY, fakePort, KEY_ENV, profile } from "./poda-core-fakes.js";
 
 const TASK = "Dónde se define el saludo y por dónde pasa";
@@ -112,7 +113,7 @@ test("no key reaches the provider or the record, and the text of a file is not k
 test("paths that leave the project, private ones, links and devices are refused, however they are written", async (t) => {
 	const where = folder(t);
 	const workspace = new Workspace({ root: where.root, withdrawn: () => [] });
-	const bad = ["../proyecto-ajeno/ajeno.ts", "src/../../proyecto-ajeno/ajeno.ts", join(where.outside, "ajeno.ts"), "/etc/passwd", "\\\\servidor\\c$\\x", "\\\\?\\C:\\x", "C:src/main.ts", "src/main.ts::$DATA", "src/main.ts:oculto", ".env", "src/.env.local", ".git/config", "id_rsa", "datos.sqlite", "NUL", "src/con.txt", "src/main.ts.", "src /main.ts", "src\0/main.ts", "", 7, null, "src", "src/no-existe.ts"];
+	const bad = ["../proyecto-ajeno/ajeno.ts", "src/../../proyecto-ajeno/ajeno.ts", join(where.outside, "ajeno.ts"), "/etc/passwd", "\\\\servidor\\c$\\x", "\\\\?\\C:\\x", "C:src/main.ts", "src/main.ts::$DATA", "src/main.ts:oculto", ".env", "src/.env.local", ".git/config", "id_rsa", "datos.sqlite", "datos.sqlite-wal", "clave.gpg", "src/prod.env", "NUL", "src/con.txt", "src/main.ts.", "src /main.ts", "src\0/main.ts", "", 7, null, "src", "src/no-existe.ts"];
 	for (const path of bad) assert.throws(() => workspace.read(path), NotAllowed, String(path));
 	assert.match(workspace.read("src\\main.ts").text, /^src\/main\.ts:1-/);
 	assert.throws(() => workspace.read("src/main.ts", 5, 2), NotAllowed);
@@ -434,6 +435,114 @@ test("an answer in pieces is put together whole, whatever they cut", async (t) =
 	assert.deepEqual([answer.finish, answer.account?.newInput, answer.account?.cacheRead, answer.account?.outputVisible, answer.account?.reasoning], ["tools", 30, 20, 5, 2]);
 	assert.equal(chatAccount({}), null);
 	assert.equal(chatAccount({ prompt_tokens: 5 })?.newInput, null, "what is not said of the cache is not known");
+});
+
+test("what a provider says that it cost counts only when it fits with itself", () => {
+	const text = (usage?: object, content = "hola") => JSON.stringify({ choices: content ? [{ delta: { content } }] : [], ...(usage ? { usage } : {}) });
+	const of = (events: readonly string[], usage: unknown) => {
+		const { account: one, doubtful } = chatUsage([...events, "[DONE]"], usage);
+		return [one && accountInput(one), one && accountOutput(one), doubtful];
+	};
+	const good = { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 };
+	assert.deepEqual(of([text(), text(good, "")], good), [100, 20, false]);
+	const wrong = { ...good, total_tokens: 999 };
+	assert.deepEqual(of([text(), text(wrong, "")], wrong), [null, null, true], "a total that matches none of its parts");
+	assert.deepEqual(of([text(good), text()], good), [null, null, true], "it went on writing after saying it");
+	assert.deepEqual(of([text()], null), [null, null, false], "it said nothing");
+	// Again and again, with what there is so far.
+	const more = { prompt_tokens: 100, completion_tokens: 30 };
+	assert.deepEqual(of([text({ prompt_tokens: 100, completion_tokens: 10 }), text(more)], more), [100, 30, false]);
+	const less = { prompt_tokens: 100, completion_tokens: 5 };
+	assert.deepEqual(of([text(good), text(less)], less), [null, null, true]);
+	// The cache apart from the input: seen by its size, or by the total.
+	for (const apart of [{ prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 150 } }, { prompt_tokens: 100, completion_tokens: 20, total_tokens: 170, cache_read_input_tokens: 50 }]) {
+		const one = chatAccount(apart)!;
+		assert.deepEqual([one.newInput, one.cacheAccounting], [100, "separate"]);
+		assert.equal(accountInput(one), 100 + one.cacheRead!);
+		assert.equal(accountInput(addAccounts(one, chatAccount(good))!), 200 + one.cacheRead!, "added to one that counts it inside");
+	}
+});
+
+test("a figure that does not fit with the others is not used, and one that is not said does not become another", () => {
+	const event = (value: object) => JSON.stringify(value);
+	const wrote = event({ choices: [{ delta: { content: "hola" } }] });
+	const doubtful = (usage: object, ...after: string[]) => chatUsage([wrote, event({ choices: [], usage }), ...after], usage);
+	for (const usage of [
+		{ prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 150 } },
+		{ prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, completion_tokens_details: { reasoning_tokens: 30 } },
+		{ prompt_tokens: 100, completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 1.5 } },
+	]) assert.deepEqual(doubtful(usage), { account: null, doubtful: true }, event(usage));
+	assert.equal(doubtful({ completion_tokens: 1 }, wrote).doubtful, true, "it went on writing");
+	const half = doubtful({ completion_tokens: 20, cache_read_input_tokens: 15 });
+	assert.deepEqual([half.doubtful, accountInput(half.account!), accountOutput(half.account!)], [false, null, 20], "the cache alone is not the input");
+	// Each one says a part of its cache, and the sum is still of all of it.
+	const read = chatAccount({ prompt_tokens: 100, completion_tokens: 20, cache_read_input_tokens: 50, total_tokens: 170 })!;
+	const written = chatAccount({ prompt_tokens: 100, completion_tokens: 20, cache_creation_input_tokens: 30, total_tokens: 150 })!;
+	assert.deepEqual([accountInput(read), accountInput(written), accountInput(addAccounts(read, written)!), accountOutput(addAccounts(read, written)!)], [150, 130, 280, 40]);
+});
+
+test("what a provider sends after its end is not of the answer", async () => {
+	const said = [{ model: "modelo-a", choices: [{ delta: { content: "hola" }, finish_reason: "stop" }] }, { choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } }];
+	const ask = (...after: unknown[]) => {
+		const body = Buffer.from(sse(...said, "[DONE]", ...after));
+		const provider = chatProvider({ endpoint: "https://api.invalid", key: FAKE_KEY, transport: async () => ({ status: 200, contentType: "text/event-stream", body: (async function* () { yield body; })() }) });
+		return provider({ model: "modelo-a", effort: null, messages: [], tools: [], maxAnswerTokens: 10, signal: new AbortController().signal });
+	};
+	const clean = await ask("[DONE]");
+	assert.deepEqual([clean.text, clean.account?.inputTotal, clean.doubtfulUsage], ["hola", 10, undefined]);
+	const more = await ask({ choices: [{ delta: { content: " y adiós", tool_calls: [{ index: 0, function: { name: "read", arguments: "{}" } }] } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }, "esto no es JSON");
+	assert.deepEqual([more.text, more.calls, more.account, more.doubtfulUsage], ["hola", [], null, true]);
+});
+
+test("what an earlier run spent is not forgotten: neither an answer thrown away without a figure, nor by one that was cut while taking it", async (t) => {
+	const where = folder(t);
+	let withdrawn: readonly string[] = [];
+	const scope = fileScope(join(where.root, "src", "saludo.ts"));
+	const mute = script(asks(call("read", { path: "src/saludo.ts" })), () => ((withdrawn = [scope]), says("Devuelve hola", { account: null })));
+	const first = await start(where, mute.provider, { withdrawn: () => withdrawn }).done;
+	const most = readJournal(first.runId, where.logs)!.discarded[0]!.tokens;
+	assert.ok(most > CORE_LIMITS.maxAnswerTokens);
+	const cut = new ProviderError("Se cortó", true, "PROVIDER_UNAVAILABLE", "provider_or_account");
+	const second = await start(where, script(cut).provider, { sessionId: first.runId }).done;
+	assert.equal(second.accountPartial, true);
+	assert.deepEqual(readJournal(second.runId, where.logs)!.discarded.map((one) => one.tokens), [most], "the same, and once");
+
+	const long = await start(where, script(asks(call("read", { path: "src/saludo.ts" })), asks(call("read", { path: "src/main.ts" }, "c2")), cut).provider).done;
+	const pending = readJournal(long.runId, where.logs)!.uncertainTokens;
+	const halfway: CoreRun = start(where, script(says("no se debe pedir")).provider, { sessionId: long.runId, onEvent: (event) => void (event.kind === "tool_requested" && halfway.cancel()) });
+	const stopped = await halfway.done;
+	assert.deepEqual([stopped.outcome, stopped.started], ["cancelled", false]);
+	const model = script(says("src/saludo.ts:3 y src/main.ts:1"));
+	const last = await start(where, model.provider, { sessionId: stopped.runId }).done;
+	assert.deepEqual([last.outcome, last.account?.inputTotal, model.seen[0]!.messages.filter((one) => one.role === "tool").length], ["finished", 300, 2]);
+	assert.deepEqual([readJournal(last.runId, where.logs)!.uncertain, readJournal(last.runId, where.logs)!.uncertainTokens], [1, pending]);
+});
+
+test("a request that nobody answered takes its place in what is left to whoever goes on", async (t) => {
+	const where = folder(t);
+	const cut = new ProviderError("Se cortó", true, "PROVIDER_UNAVAILABLE", "provider_or_account");
+	const limits = { maxTokens: 24_000 };
+	const first = await start(where, script(asks(call("read", { path: "src/saludo.ts" })), cut).provider, { limits }).done;
+	const asked = logOf(first).trim().split("\n").map((line) => JSON.parse(line) as { kind: string; tokens?: number }).filter((one) => one.kind === "model_request").at(-1)!.tokens!;
+	assert.ok(asked > CORE_LIMITS.maxAnswerTokens);
+	let last = first;
+	let turns = 0;
+	for (; turns < 8 && last.outcome === "uncertain"; turns++) last = await start(where, script(cut).provider, { limits, sessionId: last.runId }).done;
+	assert.equal(last.outcome, "incomplete", "it does not ask for ever, a cut request at a time");
+	assert.match(last.text, /Se acabó el margen/);
+	assert.ok(turns <= Math.ceil(limits.maxTokens / asked), `${turns} veces con ${asked}`);
+});
+
+test("a file with a letter of another alphabet is not taken for a small one", async (t) => {
+	const where = folder(t);
+	writeFileSync(join(where.root, "src", "kana.txt"), `${"あ".repeat(80)}\n`.repeat(80));
+	writeFileSync(join(where.root, "src", "latin.txt"), `${"a".repeat(80)}\n`.repeat(80));
+	const told = async (path: string): Promise<boolean> => {
+		const model = script(asks(call("read", { path })), says(`${path}:1`));
+		await start(where, model.provider, { limits: { maxTokens: 7_000, maxAnswerTokens: 1_000 } }).done;
+		return /no cabe en lo que queda/.test(lastTool(model.seen[1]!));
+	};
+	assert.deepEqual([await told("src/kana.txt"), await told("src/latin.txt")], [true, false], "as many letters, and three times as many bytes");
 });
 
 test("an answer that does not come whole is uncertain, and a refusal is not", async (t) => {

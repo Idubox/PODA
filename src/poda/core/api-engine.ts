@@ -7,6 +7,7 @@
  */
 import { createHash } from "node:crypto";
 import { detectDataFloor, isBelowTier } from "../../data-tiers.js";
+import { PODA_RESERVATION_MAX_BYTES_PER_TOKEN as BYTES_PER_TOKEN } from "../p07-5-input-estimate.js";
 import { toolLine } from "../terminal/activity.js";
 import { accountInput, accountOutput, type TokenAccount } from "../terminal/token-accounting.js";
 import { chatProvider, ProviderError, type Message, type ModelAnswer, type ModelProvider, type ToolCall, type ToolSpec } from "./chat-provider.js";
@@ -48,12 +49,15 @@ const FIELDS: Readonly<Record<string, readonly string[]>> = { search: ["text", "
 const MAX_REPEATED = 3;
 /** From this part of its time on, it concludes. */
 const CONCLUDE_AT = 0.75;
-/** Only to leave margin: once the provider says what it counted, that corrects it. */
-const CHARS_PER_TOKEN = 3;
-const TOOLS_CHARS = JSON.stringify(TOOLS).length;
+/**
+ * What is estimated is only to leave margin: once the provider says what it counted, that corrects it. In bytes, since a letter of another
+ * alphabet is several. Not one for each byte, as the broker of the missions sets apart to be sure: here it would conclude before it began.
+ */
+const TOOLS_BYTES = Buffer.byteLength(JSON.stringify(TOOLS));
 /** What it takes to be told that it has to conclude, and that a request was denied. */
 const LAST_WORDS_CHARS = 400;
 const DENIAL_CHARS = 400;
+const DOUBTFUL = "el gasto que dio el proveedor no cuadra consigo mismo, así que no se usó: el margen se contó por estimación";
 /** What the rest of PODA only looks for in English, or in what the user writes. */
 const PRIVATE_BY_NAME = /credencial|contrase(?:ñ|n)a|secretos?(?![a-z])/i;
 
@@ -67,6 +71,9 @@ const sum = (a: number | null, b: number | null): number | null => (a === null |
 /** A figure missing in one of them is missing in both together, but never the total: it is known also without its parts. */
 export function addAccounts(a: TokenAccount | null, b: TokenAccount | null): TokenAccount | null {
 	if (!a || !b) return a ?? b;
+	// With the cache inside the input in one and apart in the other, or with a part of it that only one of them says, they are added as what they come to.
+	const alike = a.cacheAccounting === b.cacheAccounting && (a.cacheAccounting === "inclusive" || ((a.cacheRead === null) === (b.cacheRead === null) && (a.cacheWrite === null) === (b.cacheWrite === null)));
+	if (!alike) [a, b] = [a, b].map((one): TokenAccount => ({ ...one, inputTotal: accountInput(one), cacheAccounting: "inclusive" })) as [TokenAccount, TokenAccount];
 	const output = sum(accountOutput(a), accountOutput(b));
 	const reasoning = sum(a.reasoning, b.reasoning);
 	return { ...a, newInput: sum(a.newInput, b.newInput), inputTotal: sum(a.inputTotal, b.inputTotal), cacheRead: sum(a.cacheRead, b.cacheRead), cacheWrite: sum(a.cacheWrite, b.cacheWrite), outputVisible: output === null ? null : output - (reasoning ?? 0), reasoning };
@@ -299,7 +306,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 			const lost = [...new Set([...(earlier?.evidence.values() ?? [])].flat().map((one) => one.path))].filter((path) => !workspace.stillGranted(path));
 			if (lost.length > 0) return ended("refused", `No puedo seguir esa ejecución: ya había leído ${lost.join(", ")}, y ahora no tiene permiso. Hay que empezar otra.`, { refusal: "session_mismatch" });
 			journal = new CoreJournal(id, dir, hide);
-			journal.header({ runId: id, resumes: request.sessionId, revision: profile.revision, task: taskHash, workingDir: request.workingDir, pending: earlier?.uncertain ?? 0 });
+			journal.header({ runId: id, resumes: request.sessionId, revision: profile.revision, task: taskHash, workingDir: request.workingDir, pending: earlier?.uncertain ?? 0, pendingTokens: earlier?.uncertainTokens ?? 0, copies: (earlier?.answers.length ?? 0) + (earlier?.discarded.length ?? 0) });
 			emit({ kind: "started", destination: plan.destination });
 			takenAway = () => {
 				try {
@@ -322,7 +329,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 			let turn = 0;
 			let repeated = 0;
 			let useful = 0;
-			const sizeOf = (list: readonly Message[], more = 0): number => Math.ceil(((JSON.stringify(list).length + TOOLS_CHARS + more) / CHARS_PER_TOKEN) * scale);
+			const sizeOf = (list: readonly Message[], more = 0): number => Math.ceil(((Buffer.byteLength(JSON.stringify(list)) + TOOLS_BYTES + more) / BYTES_PER_TOKEN) * scale);
 			/** `learns`: what was asked is what is estimated now, so the difference is of the estimate. */
 			const spend = (one: TokenAccount | null, asked: number, answer: { readonly text: string; readonly calls: readonly ToolCall[] }, learns: boolean): void => {
 				account = addAccounts(account, one);
@@ -331,7 +338,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 				if (read === null || wrote === null || one?.outputVisible === null) accountPartial = true;
 				if (read !== null && learns) scale = Math.max(scale, (read / asked) * scale);
 				usedTokens += read ?? asked;
-				usedTokens += wrote ?? Math.ceil(((answer.text.length + JSON.stringify(answer.calls).length) / CHARS_PER_TOKEN) * scale);
+				usedTokens += wrote ?? Math.ceil((Buffer.byteLength(answer.text + JSON.stringify(answer.calls)) / BYTES_PER_TOKEN) * scale);
 			};
 			// The clock cannot ring during a long reading: it is looked at too, so that nothing is done nor asked for out of time.
 			const onTime = (): void => {
@@ -377,11 +384,16 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 			if (earlier) {
 				if (earlier.uncertain > 0) {
 					accountPartial = true;
-					notes.push(`peticiones anteriores que quedaron sin respuesta y pudieron cobrarse, fuera de estas cuentas: ${earlier.uncertain}`);
+					usedTokens += earlier.uncertainTokens;
+					notes.push(`peticiones anteriores que quedaron sin respuesta y pudieron cobrarse, fuera de estas cuentas y descontadas del margen por su máximo: ${earlier.uncertain}`);
 				}
-				for (const [index, one] of earlier.discarded.entries()) {
-					spend(one, 0, { text: "", calls: [] }, false);
-					emit({ kind: "model_answer", request: `descartada-${index + 1}`, account: one, servedModel: unknown("es de la ejecución anterior") });
+				for (const [index, { account: one, tokens }] of earlier.discarded.entries()) {
+					const read = one && accountInput(one);
+					const wrote = one && accountOutput(one);
+					account = addAccounts(account, one);
+					accountPartial ||= read === null || wrote === null;
+					usedTokens += read === null || wrote === null ? tokens : read + wrote;
+					journal.event({ kind: "model_answer", request: `descartada-${index + 1}`, account: one, servedModel: unknown("es de la ejecución anterior"), tokens });
 				}
 				// What the model had asked for is read again, since it is not kept; the model is not asked again for what it already said.
 				for (const [index, said] of earlier.answers.entries()) {
@@ -417,7 +429,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 				}
 				onTime();
 				const name = `${id}-${turn}`;
-				emit({ kind: "model_request", request: name, turn, concluding: why !== null });
+				emit({ kind: "model_request", request: name, turn, concluding: why !== null, tokens: sizeOf(messages) + limits.maxAnswerTokens });
 				inFlight = true;
 				let answer: ModelAnswer;
 				try {
@@ -439,6 +451,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 					served = servedNow;
 					if (served !== profile.model) notes.push(`se pidió ${modelLabel(profile)} y el proveedor dice que respondió ${served}`);
 				}
+				if (answer.doubtfulUsage && !notes.includes(DOUBTFUL)) notes.push(DOUBTFUL);
 				spend(answer.account, sizeOf(messages), answer, true);
 				// It may have been taken away while the model was writing with it.
 				const goneSince = takenAway();
