@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -14,7 +14,7 @@ import { idupiAgentPort, type PodaAgentCall, type PodaAgentGlance, type PodaAgen
 import { PodaConversation, type PodaConversationDeps, type PodaConversationHost } from "../src/poda/terminal/conversation.js";
 import { callDelegateTool, stopAllRuns, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
-import { approveTest, MANOS_ENV } from "../src/poda/terminal/manos.js";
+import { approveTest, MANOS_ENV, runManosAction } from "../src/poda/terminal/manos.js";
 import { buildTaskFingerprint, filePodaTaskStore, type PodaTaskStore } from "../src/poda/terminal/task-recovery.js";
 import { CONVERSATION_FLOOR_REASON } from "../src/data-tiers.js";
 import { routeFleetByTier } from "../src/tier-routing.js";
@@ -748,4 +748,51 @@ test("872 C: stop and turn close stop the long test; cancelling before the notic
 	assert.equal(cancelled.isError, true);
 	assert.match(say(cancelled), /cancel/i);
 	assert.equal(thirdOptions.testing!.count, 0);
+});
+
+test("872 C: a confirmed stop does not wait for a stranger that holds the output of the test", async (t) => {
+	const { dir } = testProject(t);
+	const pidFile = join(dir, "stranger.pid");
+	// It outlives the test and keeps its output open, as a process that Windows started at the same moment may do.
+	writeFileSync(join(dir, "hang.cjs"), [
+		`const one = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(()=>{},30000)"], { cwd: require("node:os").tmpdir(), detached: true, windowsHide: true, stdio: ["ignore", "inherit", "inherit"] });`,
+		`one.unref();`,
+		`require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, process.pid + " " + one.pid + " ");`,
+		`setTimeout(() => {}, 30000);`,
+	].join("\n"));
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { held: "node hang.cjs" } }));
+	approveTest(dir, "held", process.env.IDU_HOME!);
+	const testing = { count: 0 };
+	const controller = new AbortController();
+	let held = 0;
+	let stranger = 0;
+	try {
+		const running = runManosAction("test", { action: "test", run: "held" }, {
+			workingDir: dir,
+			manos: true,
+			testing,
+			testTimeoutMs: 60_000,
+			// All that is of the test is ended, and confirmed; the stranger is not of it.
+			stopTree: async (child) => {
+				process.kill(held, "SIGKILL");
+				child.kill("SIGKILL");
+				return true;
+			},
+		}, controller.signal);
+		const until = Date.now() + 20_000;
+		while (stranger === 0 && Date.now() < until) {
+			const said = existsSync(pidFile) ? /^(\d+) (\d+) $/.exec(readFileSync(pidFile, "utf8")) : null;
+			if (said) [held, stranger] = [Number(said[1]), Number(said[2])];
+			else await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		assert.ok(stranger > 0, "the stranger holds the output");
+		controller.abort();
+		const reply = await running;
+		assert.equal(reply.outcome, "cancelled", reply.text);
+		assert.doesNotMatch(reply.text, /stop not confirmed/);
+		assert.equal(testing.count, 0);
+		assert.doesNotThrow(() => process.kill(stranger, 0), "it was still there: the stop did not wait for it");
+	} finally {
+		if (stranger > 0) try { process.kill(stranger, "SIGKILL"); } catch {}
+	}
 });
