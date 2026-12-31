@@ -18,6 +18,7 @@ import { buildWorkerSpawnEnv } from "../../runner.js";
 import { cleanupRunTmp, prepareRunTmp } from "../../run-tmp.js";
 import { redactSecretsInText, scanFileContent } from "../../security-scan.js";
 import type { PodaDelegationLedger } from "./delegations.js";
+import { projectKey } from "./evidence-now.js";
 import { killChildTreeAsync } from "./process-kill.js";
 import { hashTaskContent } from "./task-recovery.js";
 
@@ -628,6 +629,8 @@ function recordDirect(
 			files: 0,
 			labels: [],
 			direct: fields.direct,
+			// The record is one for all the projects, and two may have a file of the same name.
+			project: projectKey(options.workingDir),
 			...(fields.ok !== undefined ? { ok: fields.ok } : {}),
 			...(fields.file ? { file: fields.file, changed: [fields.file], wrote: true, ...(fields.dirty ? { dirty: [fields.file] } : {}) } : {}),
 			...(fields.testName ? { testName: fields.testName } : {}),

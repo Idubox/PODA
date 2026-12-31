@@ -81,6 +81,9 @@ No puede impedir lo que una CLI haga con sus propias herramientas de red. Si una
 | Ver qué archivos cambiaron | `/cambios` |
 | Saber cuánto queda en cada cuenta | `/limite`, `/cuota` |
 | Saber qué costó y cómo salió | `/resultados` |
+| Saber quién cambió un archivo y si se revisó | Pregúntaselo al orquestador |
+
+Para lo último, el orquestador pide a PODA `archivo@history`, o `archivo@history?nombre` para una función. Recibe los cambios que hizo cada agente, la tarea para la que se hicieron, quién los revisó, la última prueba que pasó por ellos y los commits de git. No arranca ningún agente. PODA anota los cambios por archivo y no por línea: de quién es cada línea solo lo dice git, y solo si tiene commit.
 
 ## Si algo falla
 
