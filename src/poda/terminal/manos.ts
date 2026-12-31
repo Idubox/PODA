@@ -28,6 +28,8 @@ const MAX_TEST_FILES = 20;
 export const MANOS_ACTIONS: ReadonlySet<string> = new Set(["edit", "undo", "test"]);
 const MAX_PATH_CHARS = 500;
 const MAX_CAPTURE = 200_000;
+/** What the output of a test already stopped is waited for. */
+const STOPPED_OUTPUT_MS = 500;
 const NO_PERMISSION = "Direct actions are off: the user can turn them on with /manos in PODA.";
 const NO_AGENT = "An agent is writing right now: try the direct action when it finishes.";
 const NO_TEST = "A test is running right now: try again when it finishes.";
@@ -1152,10 +1154,13 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 			let retry: NodeJS.Timeout | null = null;
 			let treeStopped = true;
 			let killCheck: Promise<boolean> | null = null;
+			let exit: { readonly code: number | null } | null = null;
+			let drain: NodeJS.Timeout | null = null;
 			const finish = (result: { code: number | null; error?: string }): void => {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timer);
+				if (drain) clearTimeout(drain);
 				if (fallback) clearTimeout(fallback);
 				if (retry) clearTimeout(retry);
 				signal?.removeEventListener("abort", onAbort);
@@ -1185,6 +1190,17 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 				// Markers are tiny and may fall out of the tail of a long output; keep them apart.
 				for (const match of text.matchAll(/\[poda-test\] \{[^\r\n]*\}/g)) markerText = (markerText + match[0] + "\n").slice(-20_000);
 			};
+			// A stop that was confirmed, of a child that ended, is over. On Windows a process started at the same moment may have got the
+			// other end of its output, and `close` waits for that stranger: it only gets a moment, for what was still on its way.
+			const stopIsOver = (): void => {
+				if (settled || drain || !killCheck || !treeStopped || !exit) return;
+				const { code } = exit;
+				drain = setTimeout(() => {
+					child.stdout?.destroy();
+					child.stderr?.destroy();
+					finish({ code });
+				}, STOPPED_OUTPUT_MS);
+			};
 			const kill = (): void => {
 				treeStopped = false;
 				stopState.confirmed = false;
@@ -1193,6 +1209,7 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 					if (reached) {
 						treeStopped = true;
 						stopState.confirmed = true;
+						stopIsOver();
 					}
 				});
 				retry = setTimeout(() => {
@@ -1202,6 +1219,7 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 						if (reached) {
 							treeStopped = true;
 							stopState.confirmed = true;
+							stopIsOver();
 						}
 					}).catch(() => false);
 				}, 3_000);
@@ -1209,6 +1227,7 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 				fallback = setTimeout(() => {
 					child.stdout?.destroy();
 					child.stderr?.destroy();
+					if (treeStopped && exit) return finish({ code: exit.code });
 					treeStopped = false;
 					finish({ code: null, error: "process tree did not close after being stopped" });
 				}, 8_000);
@@ -1230,6 +1249,10 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 			child.once("error", (err) => {
 				startFailed = true;
 				finish({ code: null, error: err.message });
+			});
+			child.once("exit", (code) => {
+				exit = { code };
+				stopIsOver();
 			});
 			child.once("close", (code) => {
 				stopState.closed = true;
