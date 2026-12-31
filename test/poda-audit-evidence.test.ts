@@ -218,7 +218,8 @@ test("audit evidence: what does not fit is said before anything is spent, with g
 test("audit evidence: with nothing to review it is blocked; with files it goes, and never proves anything", (t) => {
 	const { dir } = repo(t, { "a.ts": "a\n" });
 	assert.match(blocked(evidence(dir)), /no uncommitted changes.*commit or range/);
-	assert.equal(ready(evidence(dir, { files: [join(dir, "a.ts")] })).coverage, "none");
+	assert.equal(evidence(dir, { files: [join(dir, "a.ts")] }).kind, "none", "loose words with files imply them: with no changes, the normal audit goes");
+	assert.equal(ready(evidence(dir, { need: "audita el diff", files: [join(dir, "a.ts")] })).coverage, "none");
 	assert.equal(evidence(dir, { need: "audita lo último" }).kind, "none", "not asked for in so many words: as before");
 	const plain = mkdtempSync(join(tmpdir(), "poda-evidence-plain-"));
 	t.after(() => rmSync(plain, { recursive: true, force: true }));
