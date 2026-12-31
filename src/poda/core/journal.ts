@@ -14,7 +14,7 @@ import type { ToolCall } from "./chat-provider.js";
 import type { CoreEvent, CoreEventBody, CoreEvidence } from "./contract.js";
 
 export const coreJournalDir = (home = getIduHome()): string => join(home, "poda", "core");
-const RUN_ID = /^CORE-\d{14}-[a-z0-9.-]{1,40}-[0-9a-f]{8}$/;
+export const RUN_ID = /^CORE-\d{14}-[a-z0-9.-]{1,40}-[0-9a-f]{8}$/;
 
 export function newRunId(alias: string, now = new Date()): string {
 	return `CORE-${now.toISOString().replace(/\D/g, "").slice(0, 14)}-${alias}-${randomBytes(4).toString("hex")}`;
@@ -33,10 +33,10 @@ export function eachText<T>(value: T, change: (text: string) => string): T {
 	return Object.fromEntries(Object.entries(value).map(([name, item]) => [change(name), eachText(item, change)])) as T;
 }
 
-export class CoreJournal {
+/** A record that only grows, line by line, without keys. */
+export class RunLog {
 	readonly path: string;
 	readonly #fd: number;
-	#seq = 0;
 	#open = true;
 
 	/** `hide`: takes out the key of this very run, which may look like nothing known. */
@@ -51,9 +51,28 @@ export class CoreJournal {
 		this.#fd = openSync(this.path, "ax", 0o600);
 	}
 
-	#line(value: JournalEntry, sure: boolean): void {
+	/** `sure`: it is on disk before going on. */
+	protected write(value: object, sure: boolean): void {
 		writeSync(this.#fd, `${JSON.stringify(eachText(redactSecretsDeep(value), this.hide))}\n`);
 		if (sure) fsyncSync(this.#fd);
+	}
+
+	close(): void {
+		if (!this.#open) return;
+		this.#open = false;
+		try {
+			closeSync(this.#fd);
+		} catch {
+			// What was written is already there, and the result of the work does not depend on this.
+		}
+	}
+}
+
+export class CoreJournal extends RunLog {
+	#seq = 0;
+
+	#line(value: JournalEntry, sure: boolean): void {
+		this.write(value, sure);
 	}
 
 	header(value: Omit<Extract<JournalEntry, { kind: "header" }>, "kind">): void {
@@ -65,16 +84,6 @@ export class CoreJournal {
 		const event = { seq: ++this.#seq, at: new Date().toISOString(), ...body } as CoreEvent;
 		this.#line(answer ? { ...event, answer } : event, body.kind === "model_request" || body.kind === "ended");
 		return eachText(event, this.hide);
-	}
-
-	close(): void {
-		if (!this.#open) return;
-		this.#open = false;
-		try {
-			closeSync(this.#fd);
-		} catch {
-			// What was written is already there, and the result of the work does not depend on this.
-		}
 	}
 }
 

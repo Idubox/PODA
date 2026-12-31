@@ -121,6 +121,20 @@ export class Workspace {
 		}
 	}
 
+	/** Of what was read, the files that no longer say the same there, or that can no longer be read. */
+	changed(evidence: readonly CoreEvidence[]): string[] {
+		const byPath = new Map<string, CoreEvidence[]>();
+		for (const one of evidence) byPath.set(one.path, [...(byPath.get(one.path) ?? []), one]);
+		return [...byPath].filter(([path, places]) => {
+			try {
+				const lines = this.#content(pathParts(path)).text.split(/\r?\n/);
+				return places.some((one) => sha256(lines.slice(one.from - 1, one.to).join("\n")) !== one.sha256);
+			} catch {
+				return true;
+			}
+		}).map(([path]) => path);
+	}
+
 	/** The place on disk of a path of the project, with no link on the way. */
 	#locate(parts: readonly string[]): { readonly real: string; readonly shown: string } {
 		let at = this.#root;
