@@ -24,7 +24,7 @@ import { MEMORIA_PI_TOOLS, MEMORIA_SERVER, memoriaAvailable, memoriaLaunch, with
 import { activityTracker, logToolUsage, runActivity, type PodaActivityCounts } from "./activity.js";
 import { readBounded } from "./info.js";
 import { endRun, STOP_CONFIRM_MS, stopMemory, within, type PodaStopOutcome } from "./run-stop.js";
-import { spentAny, type PodaRunOutcome } from "./delegations.js";
+import { spentAny, type PodaDelegationRecord, type PodaRunOutcome } from "./delegations.js";
 import { stoppedByUser } from "./user-stops.js";
 import { ARMARIO_PI_TOOLS, ARMARIO_SERVER, armarioBrokerArgs, listArmarioSkills } from "./armario-broker.js";
 import { readMochila, withMochila } from "./mochila.js";
@@ -211,6 +211,8 @@ export interface PodaAgentPort {
 	setFleetTier?(params: { readonly name: string; readonly tier: "critico" | "normal" | "libre" | "none"; readonly workingDir: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
 	/** Runs one real ping turn via `idu-pi fleet ping` to test model/CLI compatibility. */
 	pingModel?(params: { readonly model: string; readonly harness?: string; readonly workingDir: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
+	/** Looks at the project as a run begins; what it gives back says, once it ended, what changed since. Absent: nobody looks. */
+	watch?(workingDir: string): Promise<() => Promise<NonNullable<PodaDelegationRecord["seen"]>>>;
 	resolveProfile?(params: { readonly slot: string; readonly task: string; readonly files: readonly string[]; readonly fleet?: string; readonly dataFloor?: "libre" | "normal" | "critico"; readonly workingDir: string }): (Partial<PodaResolvedProfile> & { readonly canWrite?: boolean; readonly fleet?: string }) | { readonly error: string };
 	send(params: {
 		readonly slot: string;

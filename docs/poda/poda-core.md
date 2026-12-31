@@ -101,9 +101,49 @@ Límites de los planes:
 - Que una cita se haya leído no demuestra que lo que se dice de ella sea cierto: eso depende del auditor.
 - Que un texto hable de datos delicados se decide por sus palabras. Puede rechazar uno inofensivo, y no reconoce uno que no las use.
 
+## La misma evidencia para una CLI y para una API
+
+Con PODA Core encendido, PODA mira el proyecto con git antes y después de cada encargo, lo haga una CLI o un agente propio. Así puede decir qué archivos se añadieron, cambiaron o borraron, también con un agente que solo lee: **que no cambió nada solo se sabe si se ha mirado**. Si cambia algo mientras trabaja uno que solo lee, PODA avisa.
+
+`evidence.ts` junta eso con lo que `idu_do` ya anotaba de cada encargo. No guarda otra contabilidad.
+
+| Dato | De dónde sale |
+| --- | --- |
+| Qué cambió, y la revisión antes y después | PODA, con git |
+| Cómo terminó o se detuvo, intento y a cuál repite | PODA |
+| Qué modelo respondió, tokens y precio | Lo dice la CLI o el proveedor |
+| Si está probado, revisado o verificado | Las pruebas y las auditorías de otros, nunca lo que el agente dice de su trabajo |
+
+- Lo que nadie midió consta como desconocido, con su motivo, y nunca como cero.
+- Lo cobrado, el precio calculado y la cuota son tres datos distintos.
+- Un trabajo solo consta como verificado si se revisó todo lo que cambió. Los registros de antes, en los que nadie miró el proyecto, no pasan a verificados.
+- Entre lo que cambió se señalan aparte las pruebas, la configuración, lo que ejecuta y lo que comprueba. Se decide por el nombre del archivo.
+- Al seguir una ejecución cortada, cada una lleva solo su gasto. Sumarlas no cuenta nada dos veces.
+
+Lo que no ve: los archivos que git ignora, lo de dentro de un submódulo, un cambio que se deshizo antes de terminar y quién hizo cada cambio, porque tú también puedes estar editando. Con más de 500 archivos con cambios sin commit no mira, y lo dice.
+
+El mismo encargo de lectura por las dos vías, con proveedores simulados. **No compara modelos ni calidad**, solo qué se puede saber de cada vía. Los tokens son inventados. Se repite con `test/poda-core-evidence.test.ts`.
+
+| | PODA Core | CLI simulada |
+| --- | --- | --- |
+| Vía | API, sin CLI | CLI |
+| Intento | 1 | 1 |
+| Se pidió | poda-core · simulado/modelo-a | claude · anthropic/modelo-cli |
+| Corrió | poda-core · simulado/modelo-a | claude · anthropic/modelo-cli |
+| Dice que respondió | modelo-a | modelo-cli |
+| Cómo acabó | terminó | terminó |
+| Archivos que cambiaron | ninguno, comprobado | ninguno, comprobado |
+| Entrada nueva | 300 | 10 |
+| Caché leída | 0 | 0 |
+| Caché escrita | no consta: el proveedor no lo dijo | no consta: la CLI no lo dijo |
+| Salida | 30 | 2 |
+| Faltan cifras | no | no |
+| Costo | no consta: nadie dio un precio | no consta: nadie dio un precio |
+| Comprobado | solo que terminó | solo que terminó |
+
 ## Qué garantiza
 
-- **Apagado no cambia nada.** `withPodaCore` devuelve el mismo objeto que recibió. Encendido, las llamadas a una CLI pasan con sus mismos argumentos.
+- **Apagado no cambia nada.** `withPodaCore` devuelve el mismo objeto que recibió. Encendido, las llamadas a una CLI pasan con sus mismos argumentos; lo único que se añade es mirar el proyecto con git antes y después.
 - **Lo que se enseña es lo que corre.** El destino se fija en un plan de un solo uso. Si después cambia el modelo, la dirección, la cuenta, la clave o el nivel de datos, no arranca: dice a dónde iría ahora, y eso vale desde el próximo turno.
 - **No hay sustitutos.** Sin clave, sin permiso o con un error, lo dice y termina. PODA tampoco lo propone cuando se agota la cuota de una CLI.
 - **Solo lee el proyecto.** Rutas relativas, sin enlaces, sin archivos ocultos ni de claves, sin los que piden un nivel de datos que el proveedor no tiene, y sin lo que retiraste con `/fuentes`. Si retiras algo que ya leyó, no da su respuesta; lo leído ya había llegado al proveedor.
@@ -128,7 +168,7 @@ Límites de los planes:
 
 ## Cómo está hecho
 
-Todo vive en `src/poda/core/`. El resto de PODA solo lo conoce en dos sitios, donde `idu_do` abre su puerta a los agentes (`delegate-server.ts` y `pi-idu-do.ts`), y en la regla que impide proponerlo como relevo.
+Todo vive en `src/poda/core/`. El resto de PODA solo lo conoce donde `idu_do` abre su puerta a los agentes (`delegate-server.ts` y `pi-idu-do.ts`), en la regla que impide proponerlo como relevo y en `watch`, la función opcional que mira el proyecto y que apagado no existe.
 
 | Archivo | Responsabilidad |
 | --- | --- |
@@ -139,6 +179,8 @@ Todo vive en `src/poda/core/`. El resto de PODA solo lo conoce en dos sitios, do
 | `host.ts` | Abrir el proceso del agente, escucharlo, pararlo y contar cómo acabó |
 | `worker.ts` | Lo que corre en ese proceso |
 | `cli-engine.ts` | La vía CLI bajo el mismo contrato. Solo para comparar en pruebas |
+| `tree-seen.ts` | Qué cambió en el proyecto mientras trabajaba un agente, según git |
+| `evidence.ts` | Lo que se sabe de cada ejecución, igual para una CLI y para una API |
 | `workspace.ts` | `search` y `read`, con todo lo que no se puede leer |
 | `transport.ts` | La salida a la red y el único sitio con la clave |
 | `chat-provider.ts` | Una petición al modelo y su respuesta por partes |
@@ -218,6 +260,6 @@ Sale de leer los adaptadores, no de ejecutarlas con cuentas reales. Los detalles
 
 ## Probarlo
 
-`test/poda-core-contract.test.ts`, `test/poda-core-engine.test.ts`, `test/poda-core-process.test.ts` para el proceso aparte y `test/poda-core-plan.test.ts` para los planes. La segunda levanta un servidor en este equipo y recorre el camino completo desde `idu_do`: respuesta en trozos, cortada o ilegible, error, redirección, cancelación, límite y reanudación.
+`test/poda-core-contract.test.ts`, `test/poda-core-engine.test.ts`, `test/poda-core-process.test.ts` para el proceso aparte, `test/poda-core-evidence.test.ts` para la evidencia de las dos vías y `test/poda-core-plan.test.ts` para los planes. La segunda levanta un servidor en este equipo y recorre el camino completo desde `idu_do`: respuesta en trozos, cortada o ilegible, error, redirección, cancelación, límite y reanudación.
 
 Falta, y necesita permiso para gastar: una petición real a un proveedor.

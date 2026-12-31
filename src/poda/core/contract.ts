@@ -108,6 +108,7 @@ export interface CoreResult {
 	readonly observed: { readonly model: Known<string> };
 	/** Whether anything reached the provider: from there on it may have cost, however it ended. */
 	readonly started: boolean;
+	/** What this one asked for. What another one that it goes on from had spent is in the result of that one, and only there. */
 	readonly account: TokenAccount | null;
 	/** True when some request has no figure: the account is then a lower bound. */
 	readonly accountPartial: boolean;

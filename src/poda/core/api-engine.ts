@@ -384,13 +384,13 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 				}
 			};
 			if (earlier) {
+				// What it spent is in its own account: here it only takes its place in the margin, or whoever adds the two would count it twice.
 				if (earlier.uncertain > 0) {
-					accountPartial = true;
 					usedTokens += earlier.uncertainTokens;
 					notes.push(`peticiones anteriores que quedaron sin respuesta y pudieron cobrarse, fuera de estas cuentas y descontadas del margen por su máximo: ${earlier.uncertain}`);
 				}
 				for (const [index, { account: one, tokens }] of earlier.discarded.entries()) {
-					spend(one, tokens);
+					usedTokens += tokens;
 					journal.event({ kind: "model_answer", request: `descartada-${index + 1}`, account: one, servedModel: unknown("es de la ejecución anterior"), tokens });
 				}
 				// What the model had asked for is read again, since it is not kept; the model is not asked again for what it already said.
@@ -399,7 +399,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 					const answer = { ...said, text: hide(said.text), calls: said.calls.map((call) => cleanCall(call, hide)) };
 					turn += 1;
 					// What counted for it then, and not what it would be now: what it had read may be shorter.
-					spend(said.account, said.tokens);
+					usedTokens += said.tokens;
 					journal.event({ kind: "model_answer", request: `anterior-${index + 1}`, account: said.account, servedModel: unknown("es de la ejecución anterior"), tokens: said.tokens }, { text: answer.text, calls: answer.calls });
 					messages.push({ role: "assistant", content: answer.text, calls: answer.calls });
 					await doCalls(answer.calls, (call) => earlier.evidence.get(`${index + 1}:${call}`));
@@ -422,7 +422,6 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 					limit = why;
 					emit({ kind: "limit", limit: why });
 					if (left < size + limits.maxAnswerTokens || turn > limits.maxTurns) {
-						accountPartial ||= account === null;
 						return ended("incomplete", "Se acabó el margen antes de poder responder.", partialOf(written));
 					}
 					messages.push({ role: "user", content: "Se acabó el margen y ya no hay herramientas. Responde ahora con lo que has leído, y di qué falta por comprobar." });
