@@ -87,6 +87,21 @@ export interface PodaAuditEvidence {
 	readonly digest?: string;
 }
 
+/** The project before and after a run: its commit with what was not in it, and the files that are not the same. Never whose the change is. */
+export interface PodaTreeSeen {
+	readonly from: string;
+	readonly to: string;
+	readonly added: readonly string[];
+	readonly modified: readonly string[];
+	readonly deleted: readonly string[];
+	/** Files that may have changed: they could not be read whole. */
+	readonly unsure?: readonly string[];
+	/** Another agent that writes was at work too. */
+	readonly shared?: true;
+	/** Fingerprints of the changed files in the final snapshot, same format as `fileHashes`. Records from before lack it. */
+	readonly fileHashes?: Readonly<Record<string, string>>;
+}
+
 /** Defect lifecycle of an audit: new, repeated from an earlier round, or fixed since one. */
 export interface PodaDefectFindings {
 	readonly new: number;
@@ -207,6 +222,8 @@ export interface PodaDelegationRecord {
 	readonly dirty?: readonly string[];
 	/** False when another agent that writes overlapped it in time. */
 	readonly exclusive?: boolean;
+	/** What PODA saw change in the project around this run, whether or not it could write. Only with PODA Core on (experimental); without it, nobody looked. */
+	readonly seen?: PodaTreeSeen | { readonly unknown: string };
 	/** For an audit: the run of the work it reviewed, and the problems it reported in it. */
 	readonly audited?: string;
 	/** For an audit that got the changes from PODA: every run whose changed files were all among them. */
@@ -430,6 +447,23 @@ function readFrom(path: string, start: number, size: number): string {
 	return buffer.toString("utf8");
 }
 
+const isTextList = (value: unknown): value is readonly string[] => Array.isArray(value) && value.every((one) => typeof one === "string");
+
+function seenShapeOk(value: unknown): boolean {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const seen = value as Record<string, unknown>;
+	if ("unknown" in seen) return Object.keys(seen).length === 1 && typeof seen.unknown === "string";
+	if (typeof seen.from !== "string" || typeof seen.to !== "string") return false;
+	if (!isTextList(seen.added) || !isTextList(seen.modified) || !isTextList(seen.deleted)) return false;
+	if (seen.unsure !== undefined && !isTextList(seen.unsure)) return false;
+	if (seen.shared !== undefined && seen.shared !== true) return false;
+	if (seen.fileHashes !== undefined) {
+		if (typeof seen.fileHashes !== "object" || seen.fileHashes === null || Array.isArray(seen.fileHashes)) return false;
+		if (!Object.values(seen.fileHashes).every((one) => typeof one === "string")) return false;
+	}
+	return true;
+}
+
 /** The records in some lines of the file. A line that is not a record, such as one half written by a run that was cut, is left out. */
 function parseLines(lines: readonly string[]): PodaDelegationRecord[] {
 	const records: PodaDelegationRecord[] = [];
@@ -437,7 +471,9 @@ function parseLines(lines: readonly string[]): PodaDelegationRecord[] {
 		if (!line.trim()) continue;
 		try {
 			const record = JSON.parse(line) as PodaDelegationRecord;
-			if (record && record.v === 1 && typeof record.at === "string" && Array.isArray(record.labels)) records.push(record);
+			if (!record || record.v !== 1 || typeof record.at !== "string" || !Array.isArray(record.labels)) continue;
+			if (record.seen !== undefined && !seenShapeOk(record.seen)) records.push({ ...record, seen: { unknown: "no se pudo leer qué cambió en el proyecto" } });
+			else records.push(record);
 		} catch {
 			// Not a record.
 		}

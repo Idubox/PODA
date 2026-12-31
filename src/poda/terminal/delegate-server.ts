@@ -375,6 +375,8 @@ const inFlightAnswers = new WeakMap<DelegatedRun, number>();
 
 const resultVersionOf = (run: DelegatedRun): number => runResultVersion.get(run) ?? 0;
 const isAnswerReserved = (run: DelegatedRun): boolean => inFlightAnswers.get(run) === resultVersionOf(run);
+/** Runs waiting for the project snapshot before starting: cancelling answers with the pre-start result. */
+const WATCH_IN_FLIGHT = new WeakSet<DelegatedRun>();
 
 function copyAnswered(from: object, to: object): void {
 	const entry = answeredRuns.get(from);
@@ -2391,6 +2393,10 @@ async function answerOf(run: DelegatedRun, until: WaitLimits & { readonly collap
 	recordWaitEvent(run, outcome.why);
 	if (outcome.why === "cancelled") {
 		if (!run.kept && run.waiters === 0) requestStop(run, "cancel");
+		if (WATCH_IN_FLIGHT.has(run) && !run.call) {
+			await run.result;
+			if (run.finished) return answeredResult(run.finished, run, true);
+		}
 		return text("Cancelled.", true);
 	}
 	if (run.finished) {
@@ -3663,6 +3669,7 @@ function startRun(params: Omit<Parameters<typeof runAgent>[0], "run">): Delegate
 	run.result = runAgent({ ...params, run })
 		.catch((err: unknown) => text(err instanceof Error ? err.message : String(err), true))
 		.then((result) => {
+			WATCH_IN_FLIGHT.delete(run);
 			params.placed();
 			run.finished = result;
 			run.endedAt = Date.now();
@@ -4069,6 +4076,7 @@ async function runAgent(params: {
 			runId: startedRunId,
 		});
 	}
+	let seenSince: (() => Promise<NonNullable<PodaDelegationRecord["seen"]>>) | null = null;
 	/** Of the files a run changed, those that already had uncommitted changes when it started. */
 	const dirtyOf = (changed: readonly string[]): { dirty?: string[] } => {
 		const dirty = changed.filter((path) => workBefore?.has(path));
@@ -4169,6 +4177,37 @@ async function runAgent(params: {
 			for (const [candidateAccount, reading] of readings) beforeByAccount.set(candidateAccount, reading);
 		}
 	}
+	// Looked at right before starting the agent, after any wait for quota and before the last checks.
+	if (options.port.watch) {
+		WATCH_IN_FLIGHT.add(run);
+		let aborted = false;
+		let onAbort: (() => void) | null = null;
+		try {
+			const watching = Promise.resolve(options.port.watch(options.workingDir));
+			void watching.catch(() => undefined);
+			const stopped = params.signal
+				? new Promise<"aborted">((resolve) => {
+						if (params.signal!.aborted) resolve("aborted");
+						else {
+							onAbort = () => resolve("aborted");
+							params.signal!.addEventListener("abort", onAbort, { once: true });
+						}
+					})
+				: null;
+			if (stopped) {
+				const outcome = await Promise.race([watching.then((since) => ({ since }), () => ({ since: null })), stopped]);
+				if (outcome === "aborted") aborted = true;
+				else seenSince = (outcome as { readonly since: typeof seenSince }).since;
+			} else {
+				seenSince = await watching.catch(() => null);
+			}
+		} catch {
+			seenSince = null;
+		} finally {
+			if (onAbort) params.signal?.removeEventListener("abort", onAbort);
+			if (!aborted) WATCH_IN_FLIGHT.delete(run);
+		}
+	}
 	if (params.signal?.aborted || options.closed?.value) {
 		return beforeStartFail(params.signal?.aborted ? "Cancelled before it started." : "The orchestrator is gone: nothing was started.");
 	}
@@ -4246,7 +4285,6 @@ async function runAgent(params: {
 			return beforeStartFail(`No inicié el agente ${agent.slot}: no pude registrar que empieza a escribir en el historial de la tarea (${began.error || "el registro no aceptó el evento"}). No se ejecutó nada; el hueco y la cuenta quedan libres.`);
 		}
 	}
-
 	let call: PodaAgentCall;
 	try {
 		call = options.port.send({
@@ -4359,6 +4397,20 @@ async function runAgent(params: {
 		const changed = workBefore && workAfter ? changedPaths(workBefore, workAfter) : undefined;
 		const exclusive = !(writerAtStart || (options.writing?.count ?? 0) > 1 || overlapsWriting(options, startedMs, Date.now(), reply.runId));
 		const ranSlot = reply.ranSlot ?? reply.slot ?? agent.slot;
+		const seen = await (async (): Promise<PodaDelegationRecord["seen"]> => {
+			if (!options.port.watch) return undefined;
+			// While it may go on, there is no end to compare with.
+			if (reply.stop === "unconfirmed") return { unknown: "puede seguir trabajando" };
+			if (!seenSince) return { unknown: "no se pudo mirar el proyecto" };
+			let now: NonNullable<PodaDelegationRecord["seen"]>;
+			try {
+				now = await seenSince();
+			} catch {
+				return { unknown: "no se pudo mirar el proyecto" };
+			}
+			const others = writerAtStart || (options.writing?.count ?? 0) > (params.writes ? 1 : 0) || overlapsWriting(options, startedMs, Date.now(), reply.runId);
+			return "unknown" in now || !others ? now : { ...now, shared: true };
+		})();
 		const actualAgent = params.agents.find((candidate) => candidate.slot.toLowerCase() === ranSlot.toLowerCase());
 		const reportedHarness = reply.harness || actualAgent?.harness || agent.harness;
 		const actualAccount = accountOfAgent({
@@ -4523,6 +4575,11 @@ PODA: ${limitNote}.`;
 				warnings.push(`Aviso: ${ranSlot} no es work y cambió archivos de código: ${shown}`);
 			}
 		}
+		// One that may write has a list of its own of what it changed.
+		if (!params.writes && seen && !("unknown" in seen)) {
+			const touched = [...seen.added, ...seen.modified, ...seen.deleted];
+			if (touched.length > 0) warnings.push(`Aviso: ${ranSlot} solo podía leer y, mientras trabajaba, ${touched.length === 1 ? "cambió un archivo" : `cambiaron ${touched.length} archivos`} del proyecto: ${touched.slice(0, 5).join(", ")}${touched.length > 5 ? ` (+${touched.length - 5})` : ""}. ${seen.shared ? "Otro agente escribía a la vez" : "No consta quién lo hizo"}.`);
+		}
 		const warningLog = reply.logPath && existsSync(reply.logPath) ? (() => {
 			try {
 				return readLogTail(reply.logPath);
@@ -4575,6 +4632,7 @@ PODA: ${limitNote}.`;
 				project: projectKey(options.workingDir),
 				...(changed !== undefined ? { changed, ...(changed.length ? { fileHashes: hashTaskFiles(options.workingDir, changed) } : {}), ...dirtyOf(changed) } : {}),
 				...(params.writes ? { exclusive } : {}),
+				...(seen ? { seen } : {}),
 				...learnedHere.fields,
 				...(verdict ? { verdict } : {}),
 				...(shadowPick ? { shadow: shadowPick } : {}),
@@ -4604,6 +4662,7 @@ PODA: ${limitNote}.`;
 				wrote: params.writes,
 				...(changed !== undefined ? { changed, ...dirtyOf(changed) } : {}),
 				...(params.writes ? { exclusive } : {}),
+				...(options.port.watch ? { seen: { unknown: "no se supo cómo terminó" } } : {}),
 				...(shadowPick ? { shadow: shadowPick } : {}),
 			},
 		});
