@@ -6,6 +6,7 @@
  */
 import { classifyStructuredEnvelopeError } from "../../summary.js";
 import type { FailureOrigin, StructuredErrorClass } from "../../types.js";
+import { readPodaUsageReport } from "../p07-5-usage-report.js";
 import { TOKEN_ACCOUNTING_VERSION, type TokenAccount } from "../terminal/token-accounting.js";
 import { CORE_HARNESS } from "./config.js";
 import { hideKey, WireError, type Transport } from "./transport.js";
@@ -40,6 +41,8 @@ export interface ModelAnswer {
 	readonly finish: "stop" | "tools" | "length" | "filtered";
 	readonly servedModel: string | null;
 	readonly account: TokenAccount | null;
+	/** It said what it cost, and it does not add up: `account` is then null. */
+	readonly doubtfulUsage?: true;
 }
 export type ModelProvider = (request: ModelRequest) => Promise<ModelAnswer>;
 
@@ -65,29 +68,67 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const textOf = (value: unknown): string => (typeof value === "string" ? value : "");
 const count = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
 
-/** This format counts the cache inside the input and the reasoning inside the output. A figure that is not there stays unknown. */
+/**
+ * This format counts the cache inside the input and the reasoning inside the output. Some providers count the cache apart: it is seen when it
+ * is larger than the input, or when their total only fits that way. A figure that is not there stays unknown.
+ */
 export function chatAccount(usage: unknown): TokenAccount | null {
 	if (!isRecord(usage)) return null;
 	const inputTotal = count(usage.prompt_tokens);
 	const output = count(usage.completion_tokens);
 	if (inputTotal === null && output === null) return null;
-	const cacheRead = isRecord(usage.prompt_tokens_details) ? count(usage.prompt_tokens_details.cached_tokens) : null;
-	const reasoning = isRecord(usage.completion_tokens_details) ? count(usage.completion_tokens_details.reasoning_tokens) : null;
+	// A part of something that is not said would be taken for all of it.
+	const cacheRead = inputTotal === null ? null : ((isRecord(usage.prompt_tokens_details) ? count(usage.prompt_tokens_details.cached_tokens) : null) ?? count(usage.cache_read_input_tokens));
+	const cacheWrite = inputTotal === null ? null : count(usage.cache_creation_input_tokens);
+	const reasoning = output !== null && isRecord(usage.completion_tokens_details) ? count(usage.completion_tokens_details.reasoning_tokens) : null;
+	const beside = (cacheRead ?? 0) + (cacheWrite ?? 0);
+	const apart = inputTotal !== null && beside > 0 && (beside > inputTotal || usage.total_tokens === inputTotal + (output ?? 0) + beside);
 	return {
 		version: TOKEN_ACCOUNTING_VERSION,
 		harness: CORE_HARNESS,
 		// Without a word about the cache, how much was new is not known: the total says it apart.
-		newInput: inputTotal === null || cacheRead === null ? null : Math.max(0, inputTotal - cacheRead),
+		newInput: apart ? inputTotal : inputTotal === null || cacheRead === null ? null : Math.max(0, inputTotal - cacheRead),
 		inputTotal,
 		cacheRead,
-		cacheWrite: null,
+		cacheWrite,
 		outputVisible: output === null ? null : Math.max(0, output - (reasoning ?? 0)),
 		reasoning,
 		costUsd: null,
 		costOrigin: null,
-		cacheAccounting: "inclusive",
+		cacheAccounting: apart ? "separate" : "inclusive",
 		reasoningAccounting: "inclusive",
 	};
+}
+
+const DONE = "[DONE]";
+
+/** What the reader of the broker does not look at: more reasoning than output, and a cache that does not fit in the input that the total puts it in. */
+function contradicts(usage: unknown): boolean {
+	if (!isRecord(usage)) return false;
+	const [input, output, total] = [usage.prompt_tokens, usage.completion_tokens, usage.total_tokens].map(count);
+	const reasoning = isRecord(usage.completion_tokens_details) ? (usage.completion_tokens_details.reasoning_tokens ?? null) : null;
+	if (reasoning !== null && (!Number.isSafeInteger(reasoning) || (reasoning as number) < 0 || (output !== null && (reasoning as number) > output!))) return true;
+	if (input === null || total === null) return false;
+	const cached = (isRecord(usage.prompt_tokens_details) ? count(usage.prompt_tokens_details.cached_tokens) : null) ?? count(usage.cache_read_input_tokens) ?? 0;
+	return total === input! + (output ?? 0) && cached + (count(usage.cache_creation_input_tokens) ?? 0) > input!;
+}
+
+/**
+ * What a whole answer cost, by all that it said of it and not only by the last thing: a report that contradicts itself, or another one, or
+ * that came before the end of the text, is no figure. It is read by the same code as in the broker of the missions. `doubtful`: it said
+ * something, and it cannot be used.
+ */
+export function chatUsage(events: readonly string[], usage: unknown): { readonly account: TokenAccount | null; readonly doubtful: boolean } {
+	if (contradicts(usage)) return { account: null, doubtful: true };
+	const raw = events.map((event) => `data: ${event.replace(/[\r\n]+/g, " ")}`).join("\n");
+	// Most say it once; some, again and again with what there is so far.
+	const reports = (["single", "cumulative"] as const).map((counting) => readPodaUsageReport(raw, { counting, cachePolicy: "conservative", bodyBytes: 0, maxBytesPerToken: 1, streamEnded: true, truncated: false }));
+	if (reports.some((report) => report.usable)) return { account: chatAccount(usage), doubtful: false };
+	const [once] = reports as [(typeof reports)[number], ...typeof reports];
+	// Only one of the two figures, said at the end: what is there is true, and the other one is not known.
+	const last = events.filter((event) => event !== DONE).at(-1);
+	if ((once.input === null) !== (once.output === null) && last !== undefined && (JSON.parse(last) as { usage?: unknown }).usage) return { account: chatAccount(usage), doubtful: false };
+	return { account: null, doubtful: once.reports > 0 || usage !== null };
 }
 
 function bodyOf(request: ModelRequest): string {
@@ -111,15 +152,29 @@ class Assembly {
 	text = "";
 	finish: string | null = null;
 	model: string | null = null;
-	account: TokenAccount | null = null;
+	/** The last thing that it said of what it cost, and all the events, to look at one with the others. */
+	usage: unknown = null;
+	readonly events: string[] = [];
 	done = false;
 	readonly #calls = new Map<number, { id: string; name: string; args: string }>();
 
-	add(value: unknown): void {
+	add(text: string): void {
+		if (this.done) {
+			// It had ended: nothing of what comes is of the answer, and what it said that it cost is in doubt.
+			if (text !== DONE) this.events.push(text);
+			return;
+		}
+		if (text === DONE) {
+			this.done = true;
+			this.events.push(text);
+			return;
+		}
+		const value: unknown = JSON.parse(text);
 		if (!isRecord(value)) return;
+		this.events.push(text);
 		if (isRecord(value.error)) throw value.error;
 		if (typeof value.model === "string" && value.model) this.model = value.model;
-		this.account = chatAccount(value.usage) ?? this.account;
+		this.usage = value.usage ?? this.usage;
 		const choice = Array.isArray(value.choices) ? value.choices[0] : undefined;
 		if (!isRecord(choice)) return;
 		const part = isRecord(choice.delta) ? choice.delta : isRecord(choice.message) ? choice.message : {};
@@ -181,8 +236,7 @@ export function chatProvider(params: { readonly endpoint: string; readonly trans
 			if (data.length === 0) return;
 			const text = data.join("\n");
 			data = [];
-			if (text.trim() === "[DONE]") whole.done = true;
-			else whole.add(JSON.parse(text));
+			whole.add(text.trim());
 		};
 		const line = (row: string): void => {
 			if (row === "") event();
@@ -215,7 +269,7 @@ export function chatProvider(params: { readonly endpoint: string; readonly trans
 				for (const row of pending.split(/\r?\n/)) line(row);
 				event();
 			} else {
-				whole.add(JSON.parse(pending));
+				whole.add(pending);
 				whole.done = true;
 			}
 		} catch (err) {
@@ -230,12 +284,14 @@ export function chatProvider(params: { readonly endpoint: string; readonly trans
 		const calls = whole.calls();
 		const finish = finishOf(whole.finish, calls.length > 0);
 		if (finish === null) throw new ProviderError("El proveedor terminó por un motivo que PODA no conoce, así que no doy la respuesta por buena.", true, "HARNESS_ERROR_ENVELOPE", "provider_or_account", whole.text);
+		const { account, doubtful } = chatUsage(whole.events, whole.usage);
 		return {
 			text: whole.text,
 			calls,
 			finish,
 			servedModel: whole.model,
-			account: whole.account,
+			account,
+			...(doubtful ? { doubtfulUsage: true as const } : {}),
 		};
 	};
 }

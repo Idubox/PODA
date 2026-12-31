@@ -72,8 +72,9 @@ export interface CoreEvidence {
 
 export type CoreEventBody =
 	| { readonly kind: "started"; readonly destination: CoreDestination }
-	| { readonly kind: "model_request"; readonly request: string; readonly turn: number; readonly concluding: boolean }
-	| { readonly kind: "model_answer"; readonly request: string; readonly account: TokenAccount | null; readonly servedModel: Known<string> }
+	/** `tokens`: the most that it may cost, as it was estimated. If nobody ever says what it cost, that is what counts. */
+	| { readonly kind: "model_request"; readonly request: string; readonly turn: number; readonly concluding: boolean; readonly tokens: number }
+	| { readonly kind: "model_answer"; readonly request: string; readonly account: TokenAccount | null; readonly servedModel: Known<string>; /** Of one taken from an earlier run: what counts for it when it has no figure. */ readonly tokens?: number }
 	/** `uncertain` false: it was refused or never left, so it cost nothing. */
 	| { readonly kind: "model_failed"; readonly request: string; readonly uncertain: boolean }
 	| { readonly kind: "tool_requested"; readonly call: string; readonly tool: string; readonly what: string }
@@ -117,6 +118,8 @@ export interface CoreResult {
 	readonly durationMs: number;
 	readonly logPath?: string;
 	readonly notes: readonly string[];
+	/** It had to be ended from outside, and nobody could confirm that it was: it may go on, and spend. */
+	readonly unconfirmed?: true;
 }
 
 export interface CoreSnapshot {
@@ -134,6 +137,10 @@ export interface CoreRun {
 	/** Never rejects. */
 	readonly done: Promise<CoreResult>;
 	snapshot(): CoreSnapshot;
+	/** Its process is gone, whatever was said of it before. Absent: it is with `done`. Never rejects. */
+	readonly gone?: Promise<void>;
+	/** After an end that was not confirmed: tries again, and says whether nothing of it is left. Absent where there is nothing to end. */
+	endAgain?(): Promise<boolean>;
 }
 
 export interface CoreStart {

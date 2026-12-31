@@ -12,6 +12,7 @@ import { known, unknown, type CoreDestination, type CorePlan, type CoreRequest, 
 /** What was shown this long ago is shown again before it runs. */
 const PLAN_MS = 10 * 60_000;
 const MAX_PLANS = 50;
+const MIN_KEY_CHARS = 8;
 
 export interface CorePlannerDeps {
 	readonly config?: () => CoreConfig;
@@ -51,10 +52,11 @@ export class CorePlanner {
 		this.#now = deps.now ?? Date.now;
 	}
 
-	/** The key, for whoever makes the request and for nobody else. */
+	/** The key, for whoever makes the request and for nobody else. One too short to be taken out of a text without breaking it is not used. */
 	keyOf(profile: CoreAgentProfile): string | null {
-		const key = profile.provider.keyEnv === null ? "" : this.#env[profile.provider.keyEnv]?.trim();
-		return key === undefined || (key === "" && profile.provider.keyEnv !== null) ? null : key;
+		if (profile.provider.keyEnv === null) return "";
+		const key = this.#env[profile.provider.keyEnv]?.trim() ?? "";
+		return key.length < MIN_KEY_CHARS ? null : key;
 	}
 
 	/** All that decides where it goes and who pays, in a text that tells none of it. */
@@ -80,7 +82,7 @@ export class CorePlanner {
 		}
 		const key = this.keyOf(profile);
 		if (key === null) {
-			return { refusal: "no_api_authorization", message: `No inicié ${profile.alias}: falta la variable de entorno ${profile.provider.keyEnv} con la clave de API de "${profile.provider.name}". La cuenta de una CLI no sirve para esto, y no lo mandé a otro agente.` };
+			return { refusal: "no_api_authorization", message: `No inicié ${profile.alias}: falta la variable de entorno ${profile.provider.keyEnv} con la clave de API de "${profile.provider.name}", o es demasiado corta para ser una. La cuenta de una CLI no sirve para esto, y no lo mandé a otro agente.` };
 		}
 		const print = JSON.stringify([this.identityOf(profile), floor.tier]);
 		return { profile, plan: { destination: destinationOf(profile), tier: floor.tier, tierReason: floor.reason }, print };

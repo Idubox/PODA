@@ -9,7 +9,7 @@ import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, read
 import { isAbsolute, join, relative } from "node:path";
 import { redactSecretsInText } from "../../security-scan.js";
 import { KEY_FILE } from "../terminal/manos.js";
-import { fileScope } from "../terminal/task-sources.js";
+import { fileScope, PRIVATE_FILE } from "../terminal/task-sources.js";
 import type { CoreEvidence } from "./contract.js";
 
 export const MAX_READ_LINES = 400;
@@ -23,7 +23,8 @@ const MAX_SEARCH_MS = 15_000;
 const SKIPPED = new Set(["node_modules", "dist", "build", "out", "coverage", "target", "vendor"]);
 /** Names that Windows takes for a device wherever they are. */
 const DEVICE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\..*)?$/i;
-const PRIVATE_NAME = /\.(?:db3?|sqlite\d?|mdb|accdb|kdbx?|ovpn|rdp|pst|ost|asc|wallet|env)$|^(?:passwords?|contrase(?:ñ|n)as?|claves|env)(?:\.\w+)?$/i;
+/** Beside the ones that are private for all of PODA: here nobody named them. */
+const ENV_FILE = /\.env$|^env(?:\.\w+)?$/i;
 
 export class NotAllowed extends Error {}
 
@@ -52,7 +53,7 @@ const slashes = (path: string): string => path.replaceAll("\\", "/");
 /** Why a name inside the project is not shown, or null. */
 function hiddenName(name: string): string | null {
 	if (name.startsWith(".") && name !== ".github") return "es una carpeta o un archivo oculto";
-	if (KEY_FILE.test(name) || PRIVATE_NAME.test(name)) return "puede guardar claves o datos privados";
+	if (KEY_FILE.test(name) || PRIVATE_FILE.test(name) || ENV_FILE.test(name)) return "puede guardar claves o datos privados";
 	return null;
 }
 

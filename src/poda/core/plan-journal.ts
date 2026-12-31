@@ -62,7 +62,7 @@ export type PlanBody = Omit<PlanHeader, "at"> | Omit<StepStarted, "at"> | Omit<S
 export class PlanJournal extends RunLog {
 	/** Throws when it cannot be written: a step that is not written down does not go on. */
 	add(body: PlanBody): void {
-		this.write({ ...body, at: new Date().toISOString() }, true);
+		this.write({ ...body, at: new Date().toISOString() });
 	}
 }
 
