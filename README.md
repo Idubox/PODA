@@ -46,6 +46,7 @@ sola herramienta, `idu_do`, y reparte el trabajo entre los agentes de tu flota.
 - [Pruebas y construcción](#pruebas-y-construcción)
 - [Gobernanza](#gobernanza)
 - [Documentación](#documentación)
+- [Licencia](#licencia)
 
 ---
 
@@ -868,6 +869,16 @@ El protocolo operativo completo está en
 | [docs/architecture.md](docs/architecture.md) | Arquitectura vigente |
 | [docs/mcp-server.md](docs/mcp-server.md) | Configuración por cliente |
 | [openspec/](openspec/) | Intención canónica: propuestas, specs y criterios de aceptación |
+
+---
+
+## Licencia
+
+PODA es código abierto con licencia [Apache 2.0](LICENSE). Copyright 2026 Eric Flores.
+
+Si redistribuyes PODA o una versión derivada, incluye la licencia y conserva la mención del archivo
+[NOTICE](NOTICE). El material de terceros mantiene sus propias licencias: está en
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ---
 
