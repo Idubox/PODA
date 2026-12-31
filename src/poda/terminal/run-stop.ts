@@ -73,9 +73,15 @@ export async function endRun(params: {
 					memory.working = true;
 					if ((await Promise.all(pids.map(([pid, began]) => kill(pid, began)))).some(Boolean)) memory.reached = true;
 				} else {
-					if (!memory.working || record.status === "completed") return "finished";
-					// No process known proves nothing.
-					if (pids.length > 0 && (await Promise.all(pids.map(([pid, began]) => ended(pid, began)))).every(Boolean)) return memory.reached ? "stopped" : "finished";
+					// With no known process a finished record is all there is to look at: its behavior is kept.
+					if (pids.length === 0 && (record.status === "completed" || !memory.working)) return "finished";
+					// Finished in the record is not proof: every process it was known with has to have ended too.
+					const over = pids.length > 0 ? await Promise.all(pids.map(([pid, began]) => ended(pid, began))) : [];
+					if (pids.length > 0 && over.every(Boolean)) return record.status === "completed" || !memory.reached ? "finished" : "stopped";
+					// A failed or timed-out record may still have its process alive: stop it with the same identity before looking again.
+					if (pids.length > 0 && !over.every(Boolean) && (record.status === "failed" || record.status === "timeout")) {
+						if ((await Promise.all(pids.map(([pid, began]) => kill(pid, began)))).some(Boolean)) memory.reached = true;
+					}
 				}
 			}
 		} catch {

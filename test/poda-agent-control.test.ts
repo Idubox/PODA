@@ -637,7 +637,7 @@ test("agent control: on Unix, one that had ended before the signal is not one th
 	assert.equal(strikeOnUnix(42, failing("ESRCH")), "gone");
 	assert.equal(strikeOnUnix(42, failing("EPERM")), "unconfirmed");
 	const sent: number[] = [];
-	assert.equal(strikeOnUnix(42, (pid) => { if (pid < 0) failing("ESRCH")(); sent.push(pid); }), "ended");
+	assert.equal(strikeOnUnix(42, (pid, signal) => { if (pid < 0) failing("ESRCH")(); if (signal === "SIGKILL") sent.push(pid); }), "ended");
 	assert.deepEqual(sent, [42]);
 });
 
