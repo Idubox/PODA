@@ -240,25 +240,31 @@ test("the saved report says whether the installed CLI works; missing or other ve
 				harness: "qwen",
 				version: "0.14.5",
 				sha: "s",
-				contract: "c",
-				at: "",
+				contract: contractHash("qwen"),
+				at: "2026-12-23T00:00:00Z",
 				tookMs: 1,
 				checks: [{ id: "start", state: "failed", detail: "it did not finish a task with PODA's flags (code 0)" }],
 			},
 			dir,
 		);
-		assert.deepEqual(installedCapabilityFor("qwen", "0.14.5", dir), { state: "not-operational", reason: "it did not finish a task with PODA's flags (code 0)" });
-		assert.equal(installedCapabilityFor("qwen", "0.15.0", dir).state, "not-checked", "a report of another version says nothing of this one");
+		const qwenFingerprint = { cliBinarySha256: "s", cliVersion: "0.14.5" };
+		assert.deepEqual(installedCapabilityFor("qwen", "0.14.5", dir, qwenFingerprint), {
+			state: "not-operational",
+			reason: "it did not finish a task with PODA's flags (code 0)",
+			version: "0.14.5",
+			at: "2026-12-23T00:00:00Z",
+		});
+		assert.equal(installedCapabilityFor("qwen", "0.15.0", dir, qwenFingerprint).state, "not-checked", "a report of another version says nothing of this one");
 		saveCapabilityReport(
-			{ harness: "opencode", version: "opencode v2.6.6", sha: "s", contract: "c", at: "", tookMs: 1, checks: [{ id: "start", state: "ok", detail: "" }] },
+			{ harness: "opencode", version: "opencode v2.6.6", sha: "s", contract: contractHash("opencode"), at: "", tookMs: 1, checks: [{ id: "start", state: "ok", detail: "" }] },
 			dir,
 		);
-		assert.equal(installedCapabilityFor("opencode", "2.6.6", dir).state, "works", "the version in a banner still matches the package version");
+		assert.equal(installedCapabilityFor("opencode", "2.6.6", dir, { cliBinarySha256: "s", cliVersion: "2.6.6" }).state, "works", "the version in a banner still matches the package version");
 		saveCapabilityReport(
-			{ harness: "pi", version: "1.11.0", sha: "s", contract: "c", at: "", tookMs: 1, checks: [{ id: "start", state: "unknown", detail: "" }] },
+			{ harness: "pi", version: "1.11.0", sha: "s", contract: contractHash("pi"), at: "", tookMs: 1, checks: [{ id: "start", state: "unknown", detail: "" }] },
 			dir,
 		);
-		assert.equal(installedCapabilityFor("pi", "1.11.0", dir).state, "not-checked");
+		assert.equal(installedCapabilityFor("pi", "1.11.0", dir, { cliBinarySha256: "s", cliVersion: "1.11.0" }).state, "not-checked");
 	} finally {
 		cleanup();
 	}

@@ -14,7 +14,7 @@ import {
 	type InventoryDeps,
 } from "../src/inventory.js";
 import type { ToolStatus } from "../src/doctor.js";
-import type { CapabilityReport } from "../src/cli-capabilities.js";
+import { contractHash, type CapabilityReport } from "../src/cli-capabilities.js";
 
 const HOME = "/home/u";
 const NPM_ROOT = "/home/u/npm/node_modules";
@@ -205,14 +205,26 @@ test("inventory tells a CLI that does not work from one never checked, reading o
 		harness: "gentle-shell",
 		version: "5.1.0",
 		sha: "s",
-		contract: "c",
-		at: "",
+		contract: contractHash("gentle-shell"),
+		at: "2026-12-23T00:00:00Z",
 		tookMs: 1,
 		checks: [{ id: "start", state: "failed", detail: "it did not finish a task with PODA's flags (code 0)" }],
 	};
-	const items = await collectInventory(fakeDeps({ capabilityReports: { "gentle-shell": report } }), { offline: true });
+	const items = await collectInventory(
+		fakeDeps({
+			capabilityReports: { "gentle-shell": report },
+			which: (c) => (c === "gentle-shell" ? "/usr/bin/gentle-shell" : fakeDeps().which(c)),
+			fingerprint: () => ({ cliBinarySha256: "s", cliVersion: "5.1.0" }),
+		}),
+		{ offline: true },
+	);
 	const broken = items.find((i) => i.id === "npm:gentle-pi")!;
-	assert.deepEqual(broken.capability, { state: "not-operational", reason: "it did not finish a task with PODA's flags (code 0)" });
+	assert.deepEqual(broken.capability, {
+		state: "not-operational",
+		reason: "it did not finish a task with PODA's flags (code 0)",
+		version: "5.1.0",
+		at: "2026-12-23T00:00:00Z",
+	});
 	const list = formatInventory(items);
 	assert.match(list, /gentle-pi: not operational: it did not finish a task with PODA's flags/);
 	assert.match(list, /not operational/);

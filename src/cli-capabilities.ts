@@ -14,12 +14,14 @@ import { dirname, join } from "node:path";
 import { captureCliFingerprint } from "./cli-fingerprint.js";
 import { buildWorkerArgs, unwrapCmdExecutable } from "./cmdline.js";
 import { DEFAULT_CONFIG, getIduHome } from "./config-defaults.js";
+import { compareVersions, parseVersion } from "./doctor.js";
 import { startFakeProvider, type FakeAnswer, type FakeProvider, type FakeRequest, type FakeUsage } from "./fake-provider.js";
 import { HARNESS_CLI_CONTRACTS } from "./harness-contract.js";
 import { readJsonFile, writeJsonAtomic } from "./json-file.js";
 import { accountInput, accountOutput, tokenAccount } from "./poda/terminal/token-accounting.js";
 import { isProcessAlive } from "./process-utils.js";
 import { killChildTreeAsync } from "./poda/terminal/process-kill.js";
+import { redactSecretsInText } from "./security-scan.js";
 import { extractNativeSessionId } from "./session-ids.js";
 import { canonicalHarnessName } from "./session-policy.js";
 import { extractSummaryOutcome } from "./summary.js";
@@ -35,6 +37,18 @@ export interface CapabilityCheck {
 	readonly detail: string;
 }
 
+export type StartFailureClass = "timeout-no-request" | "timeout-with-request" | "no-request" | "no-output" | "process-failed" | "output-unreadable";
+
+export interface StartDiagnosis {
+	readonly class: StartFailureClass;
+	readonly requests: number;
+	readonly responses: number;
+	readonly exitCode: number | null;
+	readonly tookMs: number;
+	/** Error name from a closed list, or null when the CLI did not report a known one. */
+	readonly errorName?: string | null;
+}
+
 export interface CapabilityReport {
 	readonly harness: string;
 	readonly version: string | null;
@@ -44,6 +58,8 @@ export interface CapabilityReport {
 	readonly at: string;
 	readonly tookMs: number;
 	readonly checks: readonly CapabilityCheck[];
+	/** Structured reason when the first task did not finish. */
+	readonly diagnosis?: StartDiagnosis;
 }
 
 /** Bumps when the checks themselves change. */
@@ -282,6 +298,8 @@ interface RunOutput {
 	readonly timedOut: boolean;
 	/** Only when the run was stopped on purpose: whether its process went away. */
 	readonly stopped: boolean | null;
+	/** Set when its output could not be read. */
+	readonly readError: string | null;
 }
 
 export function launch(command: string, args: readonly string[], options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly stopWhen?: () => boolean }): Promise<RunOutput> {
@@ -291,13 +309,14 @@ export function launch(command: string, args: readonly string[], options: { read
 		let timedOut = false;
 		let asked = false;
 		let finished = false;
+		let readError: string | null = null;
 		const child = spawn(command, [...args], { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, detached: process.platform !== "win32" });
 		const end = (exitCode: number | null): void => {
 			if (finished) return;
 			finished = true;
 			clearTimeout(limit);
 			clearInterval(watch);
-			done({ stdout, stderr, exitCode, timedOut, stopped: asked ? !child.pid || !isProcessAlive(child.pid) : null });
+			done({ stdout, stderr, exitCode, timedOut, stopped: asked ? !child.pid || !isProcessAlive(child.pid) : null, readError });
 		};
 		const limit = setTimeout(() => {
 			timedOut = true;
@@ -312,6 +331,8 @@ export function launch(command: string, args: readonly string[], options: { read
 		}, 50);
 		child.stdout?.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));
 		child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
+		child.stdout?.on("error", (err) => (readError = err.message));
+		child.stderr?.on("error", (err) => (readError = err.message));
 		child.on("error", (err) => {
 			stderr += err.message;
 			end(null);
@@ -321,6 +342,70 @@ export function launch(command: string, args: readonly string[], options: { read
 }
 
 const lastLine = (text: string): string => text.trim().split(/\r?\n/).filter(Boolean).at(-1)?.trim().slice(0, 240) ?? "";
+
+// Only names from this closed list may leave a CLI summary: no raw output, ids, paths or JSON.
+const CLOSED_ERROR_NAMES = [
+	"ECONNREFUSED",
+	"ECONNRESET",
+	"ETIMEDOUT",
+	"ENOTFOUND",
+	"EAI_AGAIN",
+	"EPIPE",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+	"EBUSY",
+	"EPERM",
+	"EACCES",
+	"ENOENT",
+	"ENOSPC",
+	"EEXIST",
+	"EINTEGRITY",
+	"EBADENGINE",
+	"ERESOLVE",
+	"ETARGET",
+	"E401",
+	"E403",
+	"E404",
+	"EINVAL",
+	"ERR_INVALID_ARG_TYPE",
+	"fetch failed",
+	"SSL_ERROR_SYSCALL",
+	"network error",
+	"Connection error",
+];
+
+export function closedErrorName(text: string | null | undefined): string | null {
+	if (!text) return null;
+	const lower = text.toLowerCase();
+	return CLOSED_ERROR_NAMES.find((name) => lower.includes(name.toLowerCase())) ?? null;
+}
+
+/** Redacts secrets and drops ids, user paths and whole JSON blocks from old or raw CLI text. */
+export function sanitizeCliReason(raw: string | null | undefined, max = 240): string {
+	if (!raw) return "";
+	let out = redactSecretsInText(String(raw));
+	const start = out.indexOf("{");
+	if (start !== -1) {
+		// Old reports cut the text: a block that never closes goes to the end.
+		const end = out.lastIndexOf("}");
+		out = `${out.slice(0, start)}[detalle omitido]${end > start ? out.slice(end + 1) : ""}`;
+	}
+	out = out.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "[id]");
+	out = out.replace(/\b(?:session[_-]?id|uuid)(?:\s*[:=]\s*|\s+)"?[^"\s,}]+"?/gi, "[id]");
+	out = out.replace(/\bses_[A-Za-z0-9]+/g, "[id]");
+	// A folder of the user may have spaces: the whole path goes, up to what surely ends it.
+	out = out.replace(/[A-Za-z]:[\\/]+Users[\\/]+[^"'\r\n<>|;,]*/gi, "[ruta]");
+	out = out.replace(/\/(?:home|Users)\/[^"'\r\n<>|;,]*/g, "[ruta]");
+	return out.replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/** A one-line, safe reason for an installer or CLI failure: only a known error name leaves it. */
+export function summarizeErrorOutput(text: string, fallback = "sin detalle"): string {
+	const name = closedErrorName(text);
+	if (name) return name;
+	// Free text may carry a path, an id or a name: no rule tells them all.
+	return fallback;
+}
 const near = (a: number, b: number): boolean => Math.abs(a - b) <= Math.max(1e-9, Math.abs(b) * 0.01);
 const costOf = (requests: number): number => (requests * (USAGE.newInput * PRICE.input + USAGE.cacheRead * PRICE.cacheRead + USAGE.output * PRICE.output)) / 1e6;
 
@@ -338,6 +423,68 @@ function headerOf(request: FakeRequest | undefined, names: readonly string[]): s
 	return null;
 }
 
+export interface StartObservation {
+	readonly timedOut: boolean;
+	readonly exitCode: number | null;
+	readonly requests: number;
+	readonly responses: number;
+	readonly readError?: string | null;
+}
+
+/** The six ways the first task can fail, kept apart instead of guessing from the output. */
+export function classifyStartFailure(o: StartObservation): StartFailureClass {
+	if (o.timedOut) return o.requests > 0 ? "timeout-with-request" : "timeout-no-request";
+	if (o.readError) return "output-unreadable";
+	if (o.exitCode !== 0) return "process-failed";
+	if (o.requests === 0) return "no-request";
+	return "no-output";
+}
+
+interface CliResultEvent {
+	readonly isError: boolean | null;
+	readonly text: string | null;
+}
+
+/** The last structured `result` event of a CLI (Qwen and others), parsed line by line. */
+function lastResultEvent(stdout: string): CliResultEvent | null {
+	for (const raw of stdout.split(/\r?\n/).reverse()) {
+		const line = raw.trim();
+		if (!line.startsWith("{") || !line.endsWith("}")) continue;
+		try {
+			const parsed = JSON.parse(line) as { type?: unknown; is_error?: unknown; result?: unknown };
+			if (parsed.type !== "result") continue;
+			return { isError: typeof parsed.is_error === "boolean" ? parsed.is_error : null, text: typeof parsed.result === "string" ? parsed.result : null };
+		} catch {
+			// Not an event.
+		}
+	}
+	return null;
+}
+
+function startFailureReason(observation: StartObservation, diagnosis: StartDiagnosis, stdout: string): string {
+	const counts = `${diagnosis.requests} requests, ${diagnosis.responses} responses`;
+	const code = `code ${diagnosis.exitCode ?? "?"}`;
+	switch (diagnosis.class) {
+		case "timeout-no-request":
+			return `it did not finish a task with PODA's flags (no answer in ${RUN_LIMIT_MS / 1000} s; ${counts}; no request reached the provider)`;
+		case "timeout-with-request":
+			return `it did not finish a task with PODA's flags (no answer in ${RUN_LIMIT_MS / 1000} s; ${counts}; it reached the provider and got no answer)`;
+		case "no-request": {
+			const result = lastResultEvent(stdout);
+			const errorName = closedErrorName(result?.text) ?? diagnosis.errorName ?? null;
+			const apiError = errorName !== null || (result?.text ?? "").startsWith("[API Error");
+			const reported = result ? `; result event said ${result.isError === true ? "error" : "success"}${apiError ? `, reported ${errorName ?? "an API error"}` : ""}` : "";
+			return `it did not finish a task with PODA's flags (${code}; ${counts}; it ended without asking the provider${reported})`;
+		}
+		case "no-output":
+			return `it did not finish a task with PODA's flags (${code}; ${counts}; the response did not reach its output)`;
+		case "process-failed":
+			return `it did not finish a task with PODA's flags (${code}; ${counts}; the process failed)`;
+		case "output-unreadable":
+			return `it did not finish a task with PODA's flags (${counts}; its output could not be read)`;
+	}
+}
+
 export interface CapabilityOptions {
 	/** The program to try instead of the installed one: a version that is not installed yet. */
 	readonly command?: string;
@@ -352,9 +499,10 @@ export async function checkCliCapabilities(rawHarness: string, options: Capabili
 	const startedAt = Date.now();
 	const root = mkdtempSync(join(tmpdir(), "poda-check-"));
 	const checks: CapabilityCheck[] = [];
-	const add = (id: CapabilityId, state: CapabilityCheck["state"], detail: string): void => void checks.push({ id, state, detail });
+	const add = (id: CapabilityId, state: CapabilityCheck["state"], detail: string): void => void checks.push({ id, state, detail: sanitizeCliReason(detail) });
 	let fingerprint: CliBinaryFingerprint = {};
 	let provider: FakeProvider | null = null;
+	let failure: StartDiagnosis | undefined;
 	try {
 		const home = join(root, "home");
 		const iduHome = join(root, "idu");
@@ -400,12 +548,15 @@ export async function checkCliCapabilities(rawHarness: string, options: Capabili
 				if (!fingerprint.cliBinarySha256) fingerprint = captureCliFingerprint(program.command, program.args);
 				server.script(answers);
 				const before = server.requests.length;
+				const started = Date.now();
 				const output = await launch(program.command, program.args, {
 					cwd: workspace,
 					env: { ...plainEnv(home, tmp), ...probe.env?.(ctx), ...capsule.envOverrides },
 					...(how.stopOnHang ? { stopWhen: () => server.requests.slice(before).some((request) => request.answer?.kind === "hang") } : {}),
 				});
-				return { ...output, main: server.requests.slice(before).filter((request) => request.answer !== null), all: server.requests.slice(before) };
+				const tookMs = Date.now() - started;
+				const all = server.requests.slice(before);
+				return { ...output, tookMs, main: all.filter((request) => request.answer !== null), all };
 			} finally {
 				cleanupWorkerCapsule(capsule.capsuleDir, iduHome);
 			}
@@ -424,9 +575,20 @@ export async function checkCliCapabilities(rawHarness: string, options: Capabili
 			],
 			{ write: true, sessionId: firstId },
 		);
-		if (first.exitCode !== 0 || first.main.length === 0) {
-			const why = first.timedOut ? `no answer in ${RUN_LIMIT_MS / 1000} s` : `code ${first.exitCode ?? "?"}: ${lastLine(first.stderr) || lastLine(first.stdout) || "no text"}`;
-			add("start", "failed", `it did not finish a task with PODA's flags (${why})`);
+		if (first.exitCode !== 0 || first.main.length === 0 || !first.stdout.trim()) {
+			const requests = first.all.length;
+			const responses = first.all.filter((request) => request.answer?.kind !== "hang").length;
+			const observation: StartObservation = { timedOut: first.timedOut, exitCode: first.exitCode, requests, responses, readError: first.readError };
+			const diagnosis: StartDiagnosis = {
+				class: classifyStartFailure(observation),
+				requests,
+				responses,
+				exitCode: first.exitCode,
+				tookMs: first.tookMs,
+				errorName: closedErrorName(first.stderr) ?? closedErrorName(first.stdout) ?? null,
+			};
+			failure = diagnosis;
+			add("start", "failed", startFailureReason(observation, diagnosis, first.stdout));
 			return report();
 		}
 		add("start", "ok", "it takes PODA's flags and finishes a task");
@@ -518,7 +680,7 @@ export async function checkCliCapabilities(rawHarness: string, options: Capabili
 		return report();
 	} catch (err) {
 		// Something of the check itself broke: that says nothing of the CLI.
-		if (!checks.some((check) => check.id === "start")) add("start", "unknown", `the check could not be made: ${(err instanceof Error ? err.message : String(err)).slice(0, 240)}`);
+		if (!checks.some((check) => check.id === "start")) add("start", "unknown", `the check could not be made: ${sanitizeCliReason(err instanceof Error ? err.message : String(err))}`);
 		return report();
 	} finally {
 		await provider?.close();
@@ -558,14 +720,16 @@ export async function checkCliCapabilities(rawHarness: string, options: Capabili
 	}
 
 	function report(): CapabilityReport {
+		const rawVersion = fingerprint.cliVersion ?? null;
 		return {
 			harness,
-			version: fingerprint.cliVersion ?? null,
+			version: rawVersion ? parseVersion(rawVersion) : null,
 			sha: fingerprint.cliBinarySha256 ?? null,
 			contract: contractHash(harness),
 			at: (options.now?.() ?? new Date()).toISOString(),
 			tookMs: Date.now() - startedAt,
 			checks,
+			...(failure ? { diagnosis: failure } : {}),
 		};
 	}
 }
@@ -574,16 +738,36 @@ export async function checkCliCapabilities(rawHarness: string, options: Capabili
 
 const reportsPath = (iduHome?: string): string => join(iduHome ?? getIduHome(), "cli-capabilities.json");
 
+const sanitizeReport = (report: CapabilityReport): CapabilityReport => ({
+	...report,
+	version: report.version ? parseVersion(report.version) ?? sanitizeCliReason(report.version) : null,
+	checks: Array.isArray(report.checks) ? report.checks.map((check) => ({ ...check, detail: sanitizeCliReason(check.detail) })) : [],
+});
+
 export function loadCapabilityReports(iduHome?: string): Record<string, CapabilityReport> {
 	const saved = readJsonFile<{ version?: number; clis?: Record<string, CapabilityReport> }>(reportsPath(iduHome));
-	return saved?.clis && typeof saved.clis === "object" ? saved.clis : {};
+	if (!saved?.clis || typeof saved.clis !== "object") return {};
+	return Object.fromEntries(Object.entries(saved.clis).map(([name, report]) => [name, sanitizeReport(report)]));
 }
 
 export function saveCapabilityReport(report: CapabilityReport, iduHome?: string): void {
 	try {
-		writeJsonAtomic(reportsPath(iduHome), { version: 1, clis: { ...loadCapabilityReports(iduHome), [report.harness]: report } });
+		const clean = sanitizeReport(report);
+		writeJsonAtomic(reportsPath(iduHome), { version: 1, clis: { ...loadCapabilityReports(iduHome), [clean.harness]: clean } });
 	} catch {
 		// It is only tried again the next time.
+	}
+}
+
+export function invalidateCapabilityReport(harness: string, iduHome?: string): void {
+	try {
+		const name = canonicalHarnessName(harness.trim().toLowerCase());
+		const all = loadCapabilityReports(iduHome);
+		if (!(name in all)) return;
+		delete all[name];
+		writeJsonAtomic(reportsPath(iduHome), { version: 1, clis: all });
+	} catch {
+		// Nothing saved to invalidate.
 	}
 }
 
@@ -592,31 +776,80 @@ export type InstalledCapabilityState = "works" | "not-operational" | "not-checke
 export interface InstalledCapability {
 	readonly state: InstalledCapabilityState;
 	readonly reason: string;
+	/** Version the saved report was made for. */
+	readonly version?: string | null;
+	/** When the saved report was made. */
+	readonly at?: string | null;
+	/** A timeout is a doubtful result, not a confirmed fault. */
+	readonly doubtful?: boolean;
 }
 
-const versionNumber = (value: string | null | undefined): string | null => {
-	if (!value) return null;
-	const match = /(?:^|[^\d])(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/.exec(value);
-	return match?.[1] ?? null;
+type CapabilityFingerprint =
+	| CliBinaryFingerprint
+	| string
+	| null
+	| undefined
+	| {
+			readonly sha?: string | null;
+			readonly cliBinarySha256?: string | null;
+			readonly cliVersion?: string | null;
+			readonly contract?: string | null;
+	  };
+
+const sameVersion = (a: string | null | undefined, b: string | null | undefined): boolean => {
+	const pa = parseVersion(a ?? "");
+	const pb = parseVersion(b ?? "");
+	if (!pa || !pb) return false;
+	return compareVersions(pa, pb) === 0;
+};
+
+const fingerprintSha = (fingerprint: CapabilityFingerprint): string | null | undefined => {
+	if (fingerprint === undefined || fingerprint === null) return undefined;
+	if (typeof fingerprint === "string") return fingerprint;
+	if ("sha" in fingerprint) return fingerprint.sha ?? fingerprint.cliBinarySha256 ?? undefined;
+	return fingerprint.cliBinarySha256 ?? undefined;
+};
+
+const fingerprintContract = (fingerprint: CapabilityFingerprint): string | null | undefined => {
+	if (!fingerprint || typeof fingerprint === "string") return undefined;
+	return "contract" in fingerprint ? (fingerprint.contract ?? undefined) : undefined;
 };
 
 /** Whether the saved report says the installed version itself works; reads only the saved report. */
-export function installedCapabilityFrom(reports: Record<string, CapabilityReport>, harness: string, version: string | null): InstalledCapability {
+export function installedCapabilityFrom(reports: Record<string, CapabilityReport>, harness: string, version: string | null, fingerprint?: CapabilityFingerprint): InstalledCapability {
 	const name = canonicalHarnessName(harness.trim().toLowerCase());
+	if (!localCheckSupported(name)) return { state: "not-checked", reason: "sin comprobación local" };
 	const report = reports[name];
 	if (!report) return { state: "not-checked", reason: "not checked" };
-	const installed = versionNumber(version);
-	const reported = versionNumber(report.version);
-	if (!installed || !reported || installed !== reported) return { state: "not-checked", reason: "not checked for this version" };
+	if (!sameVersion(version, report.version)) return { state: "not-checked", reason: "not checked for this version" };
+	if (report.contract !== contractHash(name) || (fingerprintContract(fingerprint) !== undefined && fingerprintContract(fingerprint) !== contractHash(name))) {
+		return { state: "not-checked", reason: "not checked: its checks changed" };
+	}
+	const sha = fingerprintSha(fingerprint);
+	if (!sha) return { state: "not-checked", reason: "not checked: no binary fingerprint" };
+	if (report.sha !== sha) return { state: "not-checked", reason: "not checked: the binary changed" };
+	const where = { version: report.version ?? null, at: report.at ?? null };
+	const blocking = blockingChecks(report);
+	if (blocking.length > 0) return { state: "not-operational", reason: sanitizeCliReason(blocking.map((check) => check.detail).join("; ")), ...where };
 	const start = report.checks.find((check) => check.id === "start");
-	if (start?.state === "failed") return { state: "not-operational", reason: start.detail };
-	if (start?.state === "ok") return { state: "works", reason: "" };
-	return { state: "not-checked", reason: "its start was not checked" };
+	if (start?.state === "failed") {
+		const timedOut = report.diagnosis?.class === "timeout-no-request" || report.diagnosis?.class === "timeout-with-request" || (!report.diagnosis && start.detail.includes("no answer in "));
+		if (timedOut) {
+			const detail = sanitizeCliReason(start.detail);
+			return { state: "not-operational", reason: `dudoso (${report.at ?? "sin fecha"}): ${detail}`, doubtful: true, ...where };
+		}
+		return { state: "not-operational", reason: sanitizeCliReason(start.detail), ...where };
+	}
+	// It finished a task, but PODA cannot read what it answers: as an agent it is of no use.
+	const answer = report.checks.find((check) => check.id === "answer");
+	if (answer?.state === "failed") return { state: "not-operational", reason: sanitizeCliReason(answer.detail), ...where };
+	if (start?.state === "ok") return { state: "works", reason: "", ...where };
+	return { state: "not-checked", reason: "its start was not checked", ...where };
 }
 
 /** Reads the saved report of the installed CLI; never starts a process or runs a check. */
-export function installedCapabilityFor(harness: string, version: string | null, iduHome?: string): InstalledCapability {
-	return installedCapabilityFrom(loadCapabilityReports(iduHome), harness, version);
+export function installedCapabilityFor(harness: string, version: string | null, iduHome?: string, fingerprint?: CapabilityFingerprint): InstalledCapability {
+	return installedCapabilityFrom(loadCapabilityReports(iduHome), harness, version, fingerprint);
 }
 
 /** The remembered result, only if it is about this same program and about what PODA asks today. */
@@ -642,8 +875,12 @@ export function trustedUsage(usage: UsageReport, harness: string, fingerprint: C
 
 export function formatCapabilityReport(report: CapabilityReport): string {
 	const mark = { ok: "ok     ", failed: "FAILED ", unknown: "unknown" } as const;
+	const diagnosis = report.diagnosis
+		? `  diagnóstico: ${report.diagnosis.class}, ${report.diagnosis.requests} peticiones, ${report.diagnosis.responses} respuestas, código ${report.diagnosis.exitCode ?? "?"}, ${report.diagnosis.tookMs} ms`
+		: null;
 	return [
-		`${report.harness} ${report.version ?? "(version unknown)"}  ${report.checks.filter((check) => check.state === "ok").length} of ${report.checks.length} ok, ${Math.round(report.tookMs / 1000)} s, no model calls`,
-		...report.checks.map((check) => `  ${mark[check.state]} ${check.id.padEnd(9)} ${check.detail}`),
+		`${report.harness} ${report.version ?? "(version unknown)"}  ${report.checks.filter((check) => check.state === "ok").length} of ${report.checks.length} ok, ${Math.round(report.tookMs / 1000)} s, no model calls (comprobado como AGENTE; como orquestador: sin comprobar)`,
+		...report.checks.map((check) => `  ${mark[check.state]} ${check.id.padEnd(9)} ${sanitizeCliReason(check.detail)}`),
+		...(diagnosis ? [diagnosis] : []),
 	].join("\n");
 }
