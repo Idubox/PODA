@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { basename, join, resolve, sep } from "node:path";
 import { getIduHome } from "./config.js";
 import { redactSecretsInText } from "./security-scan.js";
+import { runSucceeded } from "./session-policy.js";
 import type { FailureOrigin, RunRecord } from "./types.js";
 
 export type FailureProvenance = "trusted_runner_metadata" | "trusted_postflight_gate";
@@ -85,6 +86,8 @@ const DEFAULT_MAX_EXCERPT_BYTES = 2048;
 function inferOriginFromErrorClass(errorClass: string): FailureOrigin {
 	if (
 		errorClass === "QUOTA_EXHAUSTED" ||
+		errorClass === "RATE_LIMITED" ||
+		errorClass === "CONTEXT_LENGTH_EXCEEDED" ||
 		errorClass === "AUTH_EXPIRED" ||
 		errorClass === "MODEL_NOT_IN_PLAN" ||
 		errorClass === "PROVIDER_UNAVAILABLE"
@@ -124,7 +127,7 @@ function inferOriginFromErrorClass(errorClass: string): FailureOrigin {
  * untrusted worker stdout, `resultSummary`, or raw error strings.
  */
 function classifySessionFailure(record: RunRecord): { errorClass: string; failureOrigin: FailureOrigin } | null {
-	if (record.status === "completed") return null;
+	if (runSucceeded(record)) return null;
 	if (record.status === "running" || record.status === "pending") return null;
 
 	if (typeof record.errorClass === "string" && record.errorClass.trim()) {
@@ -141,6 +144,9 @@ function classifySessionFailure(record: RunRecord): { errorClass: string; failur
 	}
 	if (record.status === "timeout") {
 		return { errorClass: "EXECUTION_TIMEOUT", failureOrigin: "timeout" };
+	}
+	if (record.incomplete === true) {
+		return { errorClass: "INCOMPLETE_RUN", failureOrigin: "unknown" };
 	}
 	if (typeof record.exitCode === "number") {
 		return { errorClass: `EXIT_CODE_${record.exitCode}`, failureOrigin: "worker_exit" };

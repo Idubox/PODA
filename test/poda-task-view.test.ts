@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { PriceBook } from "../src/poda/terminal/costs.js";
 import type { PodaDelegationRecord, PodaTurnQuota } from "../src/poda/terminal/delegations.js";
+import { runStages } from "../src/poda/terminal/learning.js";
 import { recentTasks, taskDetail, tasksSummary } from "../src/poda/terminal/task-view.js";
 import { tokenAccount, type TokenAccount } from "../src/poda/terminal/token-accounting.js";
 import { readTurnUsage, type TurnUsage } from "../src/poda/terminal/turn-usage.js";
@@ -37,18 +38,64 @@ test("task view: finished is not verified, and what backs a result is said", () 
 	};
 	assert.deepEqual(evidence([run("1", "work-1", 1, 5, wrote), turn(1, 4)]), ["finished", "unverified"], "the word of an agent proves nothing");
 	assert.deepEqual(evidence([run("1", "explore-1", 1, 5), turn(1, 4)]), ["finished", "nothing_changed"]);
-	const audit = (fields: Partial<PodaDelegationRecord>) => [run("1", "work-1", 1, 9, wrote), run("2", "audit-1", 1, 6, { audited: "1", ...fields }), turn(1, 4)];
+	const audit = (fields: Partial<PodaDelegationRecord>) => [run("1", "work-1", 1, 9, wrote), run("2", "audit-1", 1, 6, { audited: "1", evidence: read, ...fields }), turn(1, 4)];
 	assert.deepEqual(evidence(audit({ clean: true, defects: 0 })), ["finished", "audited"]);
+	assert.deepEqual(evidence(audit({ clean: true, defects: 0, evidence: undefined })), ["finished", "unverified"], "the audit does not say what it read");
+	const unknown = audit({ clean: true, defects: 0 }).map((record) => ({ ...record, fileHashes: undefined }));
+	assert.deepEqual(evidence(unknown), ["finished", "unverified"], "nobody knows which content was judged");
+	// Tests of a later task prove the change too, and are not called an audit.
+	const later = [run("1", "work-1", 1, 9, wrote), turn(1, 8), { ...direct("test", 2, 5), testRevision: { "src/a.ts": "a1" } }, turn(2, 4)];
+	assert.deepEqual(recentTasks(later).map((task) => [task.id, task.evidence]), [[parent(2), "nothing_changed"], [parent(1), "tested"]]);
+	const detail = flat(taskDetail(later, 2, book)!);
+	assert.match(detail, /work-1 .+ · terminó, sus pruebas pasan/);
+	assert.doesNotMatch(detail, /auditad/);
 	assert.deepEqual(evidence(audit({ defects: 2 })), ["finished", "problems"]);
 	assert.deepEqual(evidence([...audit({ defects: 2 }).slice(0, 2), direct("edit", 1, 5), direct("test", 1, 4.5), turn(1, 4)]), ["finished", "tested"], "fixed and tested after the audit");
 	assert.deepEqual(evidence([...audit({ defects: 2 }).slice(0, 2), direct("edit", 1, 5), turn(1, 4)]), ["finished", "problems"], "an edit after the audit does not prove that it was right, nor that it was fixed");
 	assert.deepEqual(evidence([direct("test", 1, 8), direct("edit", 1, 6), turn(1, 4)]), ["finished", "unverified"], "the tests are of before the change");
 	assert.deepEqual(evidence([direct("edit", 1, 8), direct("test", 1, 6, false), turn(1, 4)]), ["finished", "tests_failed"]);
+	assert.deepEqual(evidence([direct("edit", 1, 8), { ...direct("test", 1, 6), testName: "lint" }, turn(1, 4)]), ["finished", "unverified"], "a style check is not a test");
+	// What a test proves is what it covered, with the content that it had in front.
+	const tested = (...tests: Partial<PodaDelegationRecord>[]) => evidence([direct("edit", 1, 8), ...tests.map((fields, index) => ({ ...direct("test", 1, 7 - index), ...fields })), turn(1, 4)])[1];
+	assert.equal(tested({}), "tested");
+	assert.equal(tested({ testRevision: { "src/b.ts": "b1" } }), "unverified", "it saw another file");
+	assert.equal(tested({ testRevision: undefined }), "unverified", "nobody knows what it saw");
+	assert.equal(tested({ testScope: ["test/b.test.ts"] }), "unverified", "only a part was run");
+	assert.equal(tested({ testName: undefined }), "unverified", "nobody knows which check it was");
+	assert.equal(tested({ ok: false }, { testScope: ["test/b.test.ts"] }), "tests_failed", "a part that passes does not take back a failure");
+	assert.equal(tested({ ok: false }, {}), "tested");
+	assert.deepEqual(evidence([run("1", "work-1", 1, 8, wrote), { ...direct("test", 1, 6), testRevision: { "src/a.ts": "a2" } }, turn(1, 4)]), ["finished", "unverified"], "the content was not the one that the agent left");
+	assert.deepEqual(evidence([direct("edit", 1, 8), direct("test", 1, 7), { ...direct("edit", 1, 6), direct: "undo" }, turn(1, 4)]), ["finished", "unverified"], "an undo changes it too");
 	assert.deepEqual(evidence([run("1", "work-1", 1, 5, wrote), turn(1, 4, {}, false, true)]), ["cancelled", "unverified"]);
 	assert.deepEqual(evidence([run("1", "work-1", 1, 5, wrote)]), ["open", "unverified"], "without the record of its turn nobody knows how it ended");
 	const correction: PodaDelegationRecord = { ...base, at: at(3), kind: "correction", parent: parent(1), asked: "", slot: null };
 	assert.deepEqual(evidence([run("1", "work-1", 1, 5, wrote), turn(1, 4), correction]), ["finished", "problems"]);
 	assert.deepEqual(evidence([run("1", "work-1", 1, 5, wrote), turn(1, 4), correction, direct("edit", 2, 2), direct("test", 2, 1.5), turn(2, 1, { task: parent(1), link: { kind: "correction", turn: parent(1) } })]), ["finished", "tested"], "a later turn dealt with it");
+});
+
+test("audit-1: a later defect audit wins over a passing test, missing hashes do not prove, and tests use the shared rule", () => {
+	const evidence = (records: PodaDelegationRecord[]) => {
+		const [task] = recentTasks(records);
+		return [task!.state, task!.evidence];
+	};
+	const defectAudit = (minutes: number) =>
+		run("2", "audit-1", 1, minutes, { audited: "1", attributed: { "1": 1 }, attributedDefectKeys: { "1": ["k"] }, defectKeys: ["k"], defects: 1 });
+	// 9. A passing test before a defect audit, with no edit in between, is problems; audit, edit, test is tested.
+	assert.deepEqual(evidence([run("1", "work-1", 1, 9, wrote), direct("test", 1, 7), defectAudit(6), turn(1, 4)]), ["finished", "problems"]);
+	assert.deepEqual(evidence([run("1", "work-1", 1, 9, wrote), defectAudit(7), direct("edit", 1, 6), direct("test", 1, 5), turn(1, 4)]), ["finished", "tested"]);
+	// 10. A "missing" fingerprint is not proof unless the recorded change left the file missing.
+	assert.deepEqual(evidence([direct("edit", 1, 8), { ...direct("test", 1, 7), testRevision: { "src/a.ts": "missing" } }, turn(1, 4)]), ["finished", "unverified"]);
+	assert.deepEqual(evidence([{ ...direct("edit", 1, 8), fileHashes: { "src/a.ts": "missing" } }, { ...direct("test", 1, 7), testRevision: { "src/a.ts": "missing" } }, turn(1, 4)]), ["finished", "tested"]);
+	// 11. Without testName, asked "test" is not a test in the view or in learning.
+	const unnamed = { ...direct("test", 1, 7), testName: undefined, asked: "test" };
+	assert.deepEqual(evidence([direct("edit", 1, 8), unnamed, turn(1, 4)]), ["finished", "unverified"]);
+	const learningRun = run("IDU-shared", "work-1", 1, 9, wrote);
+	const stage = runStages([learningRun, unnamed]).get("IDU-shared")!;
+	assert.equal(stage.stage, "finished");
+	assert.equal(stage.verified, false);
+	// A passing test of another scope does not take back a failure; one of the same scope does.
+	assert.deepEqual(evidence([direct("edit", 1, 8), { ...direct("test", 1, 7), ok: false, testScope: ["src/a.ts"] }, { ...direct("test", 1, 6), ok: true, testScope: ["test/b.test.ts"], testRevision: { "src/a.ts": "a1", "test/b.test.ts": "b1" } }, turn(1, 4)]), ["finished", "tests_failed"]);
+	assert.deepEqual(evidence([direct("edit", 1, 8), { ...direct("test", 1, 7), ok: false, testScope: ["src/a.ts"] }, { ...direct("test", 1, 6), ok: true, testScope: [] }, turn(1, 4)]), ["finished", "tested"]);
 });
 
 test("task view: the list groups the turns of a task, newest first, and every line fits", () => {
@@ -85,7 +132,7 @@ test("task view: the breakdown keeps API cost, money and subscription apart, and
 	const history = [
 		run("IDU-1", "work-1", 1, 8, { ...wrote, ok: false, outcome: "failed", source: source("vercel", "api"), quota: quota(0, 0, [0.3, 0.31]) }),
 		run("IDU-2", "work-2", 1, 7, { ...wrote, retry: { of: "IDU-1", after: "failed" }, source: source("opendesign", "api") }),
-		run("IDU-3", "audit-2", 1, 7, { harness: "codex", model: "gpt-6.3-astra", accounting: account("codex", 10_000, 0, 0, null), audited: "IDU-2", clean: true, defects: 0, verdict: "clean", source: source("codex", "plan"), quota: quota(44, 42, null) }),
+		run("IDU-3", "audit-2", 1, 7, { harness: "codex", model: "gpt-6.3-astra", accounting: account("codex", 10_000, 0, 0, null), audited: "IDU-2", evidence: read, clean: true, defects: 0, verdict: "clean", source: source("codex", "plan"), quota: quota(44, 42, null) }),
 		turn(1, 4, { source: source("claude", "plan") }),
 	];
 	const out = taskDetail(history, 1, book)!;

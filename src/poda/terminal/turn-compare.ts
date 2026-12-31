@@ -71,7 +71,7 @@ export function turnGroups(history: readonly PodaDelegationRecord[]): { readonly
 		const { turn } = record;
 		if (!turn.build) return void (unknown += 1);
 		// What the user cut short says nothing of how long the work takes.
-		if (turn.cancelled) return;
+		if (turn.cancelled || turn.unfinished === "working") return;
 		const { version, screen, tool, live, manos, clean } = turn.build;
 		const key = JSON.stringify([turn.cli, turn.model, turn.effort, version, screen, tool, live, manos, clean, turn.usage?.account?.version ?? null]);
 		byKey.set(key, [...(byKey.get(key) ?? []), { record, turn }]);

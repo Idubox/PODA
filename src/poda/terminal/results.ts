@@ -5,7 +5,7 @@
 import type { ArmarioRecord } from "./armario.js";
 import { costParts, once, sharedPriceBook, turnAccount, type PriceBook } from "./costs.js";
 import { outcomeOf, type PodaDelegationRecord } from "./delegations.js";
-import { agentStandings, DAY_MS, defectsByRun, measureVersion, median, MIN_START_FAILURES_TO_SAY, ranSlotOf, shortTokens, spentBy, verifiedRuns } from "./learning.js";
+import { agentStandings, DAY_MS, defectsByRun, isConclusiveAudit, measureVersion, median, MIN_START_FAILURES_TO_SAY, ranSlotOf, shortTokens, spentBy, unownedProblems, verifiedRuns } from "./learning.js";
 import { accountInput, accountWork } from "./token-accounting.js";
 import { workSplit } from "./turn-usage.js";
 
@@ -356,11 +356,12 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 
 	// Calidad: only audits that name the work reviewed count as reviewed jobs; problems without an owner or of the
 	// orchestrator are counted as problems but do not invent a reviewed job.
-	const audits = current.filter((record) => record.audited || record.attributed || record.unattributed || record.orchestrator);
+	const audits = current.filter((record) => (record.verdict === undefined || isConclusiveAudit(record)) && (record.audited || record.attributed || record.unattributed || record.orchestrator));
 	const windowDefects = defectsByRun(audits);
 	const found = [...windowDefects.values()].reduce((sum, value) => sum + value, 0);
-	const unattributed = audits.reduce((sum, record) => sum + (record.unattributed ?? 0), 0);
-	const fromOrchestrator = audits.reduce((sum, record) => sum + (record.orchestrator ?? 0), 0);
+	const unowned = unownedProblems(audits);
+	const unattributed = unowned.unattributed;
+	const fromOrchestrator = unowned.orchestrator;
 	const problems = found + unattributed + fromOrchestrator;
 	const verified = verifiedRuns(history);
 	const reviewedIds = new Set<string>();

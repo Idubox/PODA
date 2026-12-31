@@ -99,6 +99,8 @@ export interface PodaAgentGlance {
 	readonly activity: readonly string[];
 	/** What it has used so far, when its CLI says so while it works. */
 	readonly tokens: PodaAgentReply["tokens"];
+	/** Disjoint token categories so far, when the port can compute them from the log. */
+	readonly account?: TokenAccount | null;
 	/** The agent that really works, when idu-pi put another in the place of the one asked for. */
 	readonly instead?: { readonly slot: string; readonly who: string };
 	/** Explicit permission/approval prompt blocking the agent, when the port knows of one. */
@@ -228,6 +230,35 @@ function unreportedSubagentsIn(harness: string, log: string, whole: boolean): nu
 	const calls = readTurnUsage(name, log.split(/\r?\n/)).calls;
 	const count = name === "opencode" ? (calls["subagent"] ?? 0) + (calls["task"] ?? 0) : calls["agent"] ?? 0;
 	return count > 0 ? count : undefined;
+}
+
+/**
+ * Whether a run log ends with a structured failed turn (Pi writes `message_end` with `stopReason: "error"` and
+ * `auto_retry_end` with `success: false`; Codex, `turn.failed`; Claude and those like it, a `result` with an error). Exit code 0 and a last prose line do not make that run finished.
+ */
+export function logEndedWithError(log: string): boolean {
+	const lines = stripLogHeader(log).split(/\r?\n/);
+	for (let index = lines.length - 1; index >= 0; index--) {
+		const line = lines[index]!.trim();
+		if (!line.startsWith("{")) continue;
+		let event: any;
+		try {
+			event = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (event?.type === "agent_settled" || event?.type === "entry_appended") continue;
+		if (event?.type === "auto_retry_end") return event.success === false;
+		if ((event?.type === "message_end" || event?.type === "turn_end") && event.message?.role === "assistant") return event.message.stopReason === "error";
+		// The other CLIs close, or fail, with one event of their own: the last one decides, whatever came before it.
+		if (event?.type === "turn.failed" || event?.type === "error") return true;
+		if (event?.type === "turn.completed") return false;
+		if (event?.type === "result") return event.is_error === true || Boolean(event.error);
+		if (event?.type === "event" && event.event?.type === "error") return true;
+		if (event?.type === "event" && event.event?.type === "run_end") return false;
+		if (event?.type === "text" || event?.type === "assistant" || (event?.type === "item.completed" && event.item?.type === "agent_message")) return false;
+	}
+	return false;
 }
 
 const HARNESS_ALIASES: Readonly<Record<string, string>> = {
@@ -612,6 +643,11 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				const role = roleOfSlot(result.profile || slot);
 				if (result.status === "completed" && !result.error) {
 					if (result.partial) return "incomplete";
+					// A CLI that exits 0 after its last structured turn failed did not finish its task.
+					if (result.logPath) {
+						const read = logData(result.logPath);
+						if (read.log && logEndedWithError(read.log)) return "incomplete";
+					}
 					if (role === "audit" || role === "explore") {
 						const usage = toolUsageOf(result);
 						if (usage.reported && !usage.used) return "incomplete";
@@ -626,16 +662,26 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				}
 				return neverWorked(result) ? "not_started" : "failed";
 			};
+			const withPartial = (account: TokenAccount | null): TokenAccount | null => (account ? { ...account, partial: true as const } : null);
 			const fromResult = (result: DelegateResult, notes: readonly string[]): PodaAgentReply => {
 				const read = logData(result.logPath);
-				const account = accountOfRun({
+				const measured = accountOfRun({
 					harness: result.harness,
 					usage: result.usage,
 					log: read.log,
 					whole: read.whole,
 					resumed: typeof result.isResumed === "boolean" ? result.isResumed : runId ? manager.getStatus(runId)?.isResumed ?? null : null,
 				});
+				// A cut run or one whose CLI did not finish has only the steps it reported so far.
+				const account = result.status !== "completed" || result.partial === true ? withPartial(measured) : measured;
 				const unreported = unreportedSubagentsIn(result.harness, read.log, read.whole);
+				let failureOrigin = result.failureOrigin;
+				let errorClass = result.errorClass;
+				if (!failureOrigin && read.log && logEndedWithError(read.log)) {
+					const classified = extractSummaryOutcome(read.log, result.harness);
+					failureOrigin = classified.failureOrigin ?? failureOrigin;
+					errorClass = classified.errorClass ?? errorClass;
+				}
 				return {
 					ok: result.status === "completed" && !result.error,
 					outcome: outcomeOfResult(result),
@@ -648,6 +694,8 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					tokens: tokensOfAccount(account),
 					account,
 					...(unreported !== undefined ? { unreported } : {}),
+					...(failureOrigin ? { failureOrigin } : {}),
+					...(errorClass ? { errorClass } : {}),
 					...profileRan(result.runId ?? runId),
 					runId: result.runId ?? runId,
 					...(result.profile ? { ranSlot: result.profile } : {}),
@@ -672,10 +720,11 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					const read = logOf();
 					if (!read) return {};
 					const unreported = unreportedSubagentsIn(read.record.profile.harness, read.log, read.whole);
+					const account = withPartial(accountIn(read));
 					return {
 						partial: redactSecretsInText(extractCleanSummary(read.log, read.record.profile.harness)).trim(),
-						tokens: tokensIn(read),
-						account: accountIn(read),
+						tokens: tokensOfAccount(account),
+						account,
 						...(unreported !== undefined ? { unreported } : {}),
 						...profileRan(runId),
 						logPath: read.record.logPath,
@@ -814,6 +863,7 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 						// Only what the record says.
 					}
 					const { profile, request } = read.record;
+					const account = accountIn(read);
 					const instead = request?.profile && request.profile !== slot ? { slot: request.profile, who: [profile.harness, [profile.provider, profile.model].filter(Boolean).join("/")].filter(Boolean).join(" · ") } : null;
 					return { lastActivityAt: Number.isFinite(written) ? written : null, activity: runActivity(read.log, GLANCE_ACTIVITY), tokens: tokensIn(read), ...(instead ? { instead } : {}) };
 				},

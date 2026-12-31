@@ -592,17 +592,19 @@ function bestEffortOverwriteAndUnlink(filePath: string): void {
 /**
  * The MCP servers a capsule of this harness could receive: the ones `prepareWorkerCapsule` resolves from the same
  * user configuration, without the denied ones. Command Code cannot receive any. Reads names only, never values.
+ * `includeDisabled`: also those the user turned off, only to be able to say so.
  */
-export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: string } = {}): string[] {
+export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: string; includeDisabled?: boolean } = {}): string[] {
 	const harness = canonicalHarnessName(harnessRaw.trim().toLowerCase());
 	const homeDir = options.homeDir ?? homedir();
 	let names: string[] = [];
+	const offered = (entry: unknown): boolean => isEnabledJsonEntry(entry) || (options.includeDisabled === true && asRecord(entry) !== null);
 	switch (harness) {
 		case "codex": {
 			const configPath = join(homeDir, ".codex", "config.toml");
 			if (!existsSync(configPath)) break;
 			names = Object.entries(parseCodexMcpEntries(readFileSync(configPath, "utf8")))
-				.filter(([, entry]) => !entry.disabled && Boolean(entry.command || entry.url))
+				.filter(([, entry]) => (!entry.disabled || options.includeDisabled === true) && Boolean(entry.command || entry.url))
 				.map(([name]) => name);
 			break;
 		}
@@ -610,7 +612,7 @@ export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: stri
 			const claudeJson = readJsonRecord(join(homeDir, ".claude.json"));
 			const settingsJson = readJsonRecord(join(homeDir, ".claude", "settings.json"));
 			names = Object.entries({ ...(asRecord(settingsJson?.mcpServers) ?? {}), ...(asRecord(claudeJson?.mcpServers) ?? {}) })
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		}
@@ -619,7 +621,7 @@ export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: stri
 			const gentleMcpPath = join(homeDir, ".pi", "gentle-ai", "mcp.json");
 			const sourcePath = harness === "gentle-shell" && existsSync(gentleMcpPath) ? gentleMcpPath : join(homeDir, ".pi", "agent", "mcp.json");
 			names = Object.entries(asRecord(readJsonRecord(sourcePath)?.mcpServers) ?? {})
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		}
@@ -631,29 +633,29 @@ export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: stri
 			for (const [name, value] of Object.entries(mcp)) {
 				if (name === "servers" || name === "timeout") continue;
 				const entry = asRecord(value);
-				if (entry && (entry.command || entry.url) && isEnabledJsonEntry(entry)) names.push(name);
+				if (entry && (entry.command || entry.url) && offered(entry)) names.push(name);
 			}
-			for (const [name, value] of Object.entries(asRecord(mcp.servers) ?? {})) if (isEnabledJsonEntry(value)) names.push(name);
+			for (const [name, value] of Object.entries(asRecord(mcp.servers) ?? {})) if (offered(value)) names.push(name);
 			break;
 		}
 		case "antigravity":
 			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".gemini", "antigravity", "mcp_config.json"))?.mcpServers) ?? {})
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		case "mcode":
 			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".minimax", "mcp.json"))?.mcpServers) ?? {})
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		case "kimi":
 			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".kimi-code", "mcp.json"))?.mcpServers) ?? {})
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		case "qwen":
 			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".qwen", "settings.json"))?.mcpServers) ?? {})
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		default:

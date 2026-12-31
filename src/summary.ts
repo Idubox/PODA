@@ -115,7 +115,20 @@ export function classifyStructuredEnvelopeError(signal: EnvelopeErrorSignal): {
 		/context_length|context_window/.test(errType) ||
 		/\b(?:context length|context window|context_length_exceeded|prompt (?:is )?too long|too many tokens|input is too long|maximum context)\b/i.test(msg)
 	) {
+		return { errorClass: "CONTEXT_LENGTH_EXCEEDED", failureOrigin: "provider_or_account" };
+	}
+	// A window, credit or quota that ran out is not the same as asking too often: only the first one exhausts the account.
+	const quotaWords = /\b(?:dai|week|month)ly limit|\b5[- ]?h(?:ours?)? limit|quota exceeded|quota exhausted|insufficient[_ ]quota|usage limit|credit balance|billing hard limit|out of quota|hit your limit|cuota agotada|sin cuota|sin saldo\b/i;
+	const quotaStructured = /insufficient_quota|quota|usage_limit|credit|billing/.test(code) || /quota|insufficient_quota/.test(errType);
+	const rateStructured = /rate_?limit|too_?many_requests|throttl/.test(code) || /rate_?limit|too_?many_requests|throttl/.test(errType);
+	if (saysShortWindow(msg) && !/insufficient_quota|usage_limit|credit|billing/.test(`${code} ${errType}`) && (quotaStructured || rateStructured || status === 429 || quotaWords.test(msg))) {
+		return { errorClass: "RATE_LIMITED", failureOrigin: "provider_or_account" };
+	}
+	if (quotaStructured || (quotaWords.test(msg) && (rateStructured || status === 429))) {
 		return { errorClass: "QUOTA_EXHAUSTED", failureOrigin: "provider_or_account" };
+	}
+	if (rateStructured || status === 429) {
+		return { errorClass: "RATE_LIMITED", failureOrigin: "provider_or_account" };
 	}
 	if (
 		status === 401 ||
@@ -138,8 +151,12 @@ export function classifyStructuredEnvelopeError(signal: EnvelopeErrorSignal): {
 		return { errorClass: "PROVIDER_UNAVAILABLE", failureOrigin: "provider_or_account" };
 	}
 
-	if (/\b(?:weekly limit|rate limit|quota exceeded|too many requests|usage limit|credit balance|429)\b/i.test(msg)) {
+	// A bare "429" in prose is only a mention: it must not become an exhausted account.
+	if (quotaWords.test(msg)) {
 		return { errorClass: "QUOTA_EXHAUSTED", failureOrigin: "provider_or_account" };
+	}
+	if (/\b(?:rate limit|too many requests|throttl\w*)\b/i.test(msg)) {
+		return { errorClass: "RATE_LIMITED", failureOrigin: "provider_or_account" };
 	}
 	if (/\b(?:unauthorized|authentication failed|invalid api key|token expired|re-?authenticate|oauth.*expired|401)\b/i.test(msg)) {
 		return { errorClass: "AUTH_EXPIRED", failureOrigin: "provider_or_account" };

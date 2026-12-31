@@ -261,6 +261,8 @@ export type ProtocolAnomalyCode =
 
 export type StructuredErrorClass =
 	| "QUOTA_EXHAUSTED"
+	| "RATE_LIMITED"
+	| "CONTEXT_LENGTH_EXCEEDED"
 	| "AUTH_EXPIRED"
 	| "MODEL_NOT_IN_PLAN"
 	| "PROVIDER_UNAVAILABLE"
