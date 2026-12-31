@@ -768,5 +768,11 @@ export function runArmarioBroker(io: { readonly input: NodeJS.ReadableStream; re
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	const spec = parseArmarioBrokerArgs(process.argv.slice(2));
-	void runArmarioBroker({ input: process.stdin, output: process.stdout, broker: new ArmarioBroker(spec) }).then(() => process.exit(0));
+	// Its guard is loaded before the first request is read: without it, an agent of a task gets no armario.
+	void armarioSourceGuard(spec)
+		.then((guard) => runArmarioBroker({ input: process.stdin, output: process.stdout, broker: new ArmarioBroker(spec, undefined, guard) }))
+		.then(
+			() => process.exit(0),
+			() => process.exit(1),
+		);
 }

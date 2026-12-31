@@ -560,7 +560,12 @@ export function attributeDefects(history: readonly PodaDelegationRecord[], paren
 		? []
 		: history.filter((record) => {
 				const at = Date.parse(record.at);
-				return record.kind === "run" && Boolean(record.runId) && record.wrote === true && screenOf(record.parent) === screen && at <= startedMs && startedMs - at <= AUDIT_LINK_MS && outcomeOf(record) !== "not_started";
+				if (!(record.kind === "run" && Boolean(record.runId) && record.wrote === true && screenOf(record.parent) === screen && at <= startedMs && startedMs - at <= AUDIT_LINK_MS && outcomeOf(record) !== "not_started")) return false;
+				if (!shownSet) return true;
+				// Among the audited: only runs whose changes were all inside the evidence the auditor really received.
+				if (!Array.isArray(record.changed) || record.changed.length === 0) return false;
+				if (!["finished", "incomplete"].includes(outcomeOf(record))) return false;
+				return record.changed.every((path) => shownSet.has(pathKey(path)));
 			});
 	const slotsOf = (records: readonly PodaDelegationRecord[]): string[] =>
 		[...new Set(records.flatMap((record) => {
@@ -674,7 +679,7 @@ export function correctedRuns(history: readonly PodaDelegationRecord[]): Set<Pod
 	return blamed;
 }
 
-/** Problems auditors found in each run, by its id: several audits of the same work count the most any one found. */
+/** Problems auditors found in each run, by its id: the same defect in two rounds counts once. */
 export function defectsByRun(history: readonly PodaDelegationRecord[]): Map<string, number> {
 	const found = new Map<string, number>();
 	const unique = new Map<string, Set<string>>();
@@ -1171,8 +1176,9 @@ export interface PodaAgentStanding {
 	/** Runs lately that say something of its quality (`judgedOf`), and those that went well: see `wentWell`. */
 	readonly runs: number;
 	readonly good: number;
-	/** Of those, the ones that left the task half done, and the ones an audit verified. */
+	/** Runs that left the task half done, also those that their provider cut, which are not among `runs`. */
 	readonly incomplete: number;
+	/** Of `runs`, the ones whose changes are verified. */
 	readonly verified: number;
 	/** Runs with a passing orchestrator test, and of those the ones covering only some changed files. */
 	readonly tested: number;
