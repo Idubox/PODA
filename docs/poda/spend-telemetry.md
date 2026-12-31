@@ -13,6 +13,9 @@ records stay valid.
 | `source` | Provider, opaque account, quota group, billing (`plan`, `api`, `subscription` or null) and `free` for free models. |
 | `quota` | The readings before and after: time, percentage left by window, renewal dates and balance. `concurrent` when PODA knew of other work on the account. |
 | `turn.session` | On a turn: a hash of the session of the CLI and what it had spent when the turn ended, for a CLI that only gives totals (Claude its cost and tokens by model, Codex its tokens). |
+| `turn.unfinished` | On a turn that is not whole yet, or was cut, see "A turn that is cut". |
+| `turn.limit` | On a turn: its quota group went down the user's maximum (`/limite`). When, which window, how many points. `partial` when it is not counted from the start. |
+| `turn.usage.looks` | On a turn: how many `idu_do` looks were read again, see "Looks read again". |
 | `waited` | On a run: how long the orchestrator was stopped waiting for it (`ms`), and for it alone (`aloneMs`). Zero when it worked meanwhile. |
 | `kind: "aux"` | Work outside the task: the Haiku suggestion and direct talks with a specialist. |
 
@@ -67,16 +70,19 @@ how much was left to others, not what the task would have cost without them: tha
 ## In the screen (step 3)
 
 `/resultados` adds the cost of the last week by function and the six latest tasks; `/resultados 2` opens the second one. Code:
-`src/poda/terminal/task-view.ts`. It shows the share of the cost and the share of the new tokens as two columns, and money and
+`src/poda/terminal/task-view.ts`. It shows the share of the cost and the share of the work tokens as two columns, and money and
 subscription in lines of their own. In front of a figure, `≥` is the least that is known and `~` holds an estimate. What has no
 figures, and the accounts without a reading, are named.
 
-By function it also shows the new tokens (input and output), the cache read and the cache written, the time that each one worked and how
-long it had the orchestrator stopped. The times worked of agents side by side add up to more than the clock; the times stopped do not
+By function it also shows the input that is not cache, the output, the cache read and the cache written, each in its column, the time that
+each one worked and how long it had the orchestrator stopped. Work tokens are input that is not cache, cache written and output; the
+"Tokens" line adds the whole input, cache read included. The times worked of agents side by side add up to more than the clock; the times stopped do not
 overlap. A line below splits the cost of the task between the orchestrator, the agents and the auxiliary calls.
 
 **The average per turn is the row of the orchestrator divided.** Both take the money from `turnAccount` and `costParts` (`costs.ts`), and each
-turn counts once although it was saved twice. When an average does not cover every turn it says so: `en 21 de 23 turnos`. Until 2026-12-24 the
+turn counts once although it was saved twice. When an average does not cover every turn it says so: `en 21 de 23`. Work tokens, cache read,
+cache written, start, wait and cost each have their own count. "Agentes evitados por memoria" and "por repetición" count agents that did not
+start, not reads. Until 2026-12-24 the
 heading read the raw figure of the record: it averaged only the turns that had one, and in the old records of Claude that figure was the total
 of the whole session, not of the turn. The share of time waiting is measured against the turns that measured it, and the line says how many
 did not and how long they were: that is why its hours can be fewer than those of the row.
@@ -161,15 +167,61 @@ Nothing is missing. The difference of 34.8563 that comes out of the published fi
 decimals (110.06). An independent check: the record of turn 7 kept the total of the session as it was then, 39.980653, which is the sum of
 turns 1 to 6 plus turn 7.
 
+## The maximum per turn (`/limite`)
+
+Two things use the same maximum, counted by quota group (`quotaGroup` in `limits.ts`) from the reading at the start of the turn:
+
+| Who reaches it | What happens |
+| --- | --- |
+| The orchestrator | The user is told once in that turn and the record keeps it. Nothing is stopped and no model is called. |
+| A new delegation | It does not start when its group has already gone down the maximum. The ones at work go on. |
+
+- The start reading reaches the delegate server in a signed note of the turn, so what the orchestrator used before its first agent counts.
+  A group without that reading is counted from the first one, and the message says so. If the window renewed, from then.
+- It is not a strict limit. PODA sees the quota only when it reads it: the panel every minute (Claude at most every 5 minutes, Codex every
+  10) and the end of the turn. Use outside PODA is in the figure.
+- Naming an agent does not lift the maximum. When it is reached, `idu_do` leaves a signed file in the folder of the turn and the screen tells
+  the user, with another agent of another quota if there is one. `/limite permitir <agent>` leaves one signed exception there: it serves
+  for one run of that agent in that turn, and is gone when the turn ends. No model is called to decide it. With nothing left in the quota,
+  the exception is not offered. What the agents at work may still use is a guess, and does not hold back a named one.
+- A reading whose window has renewed, or an old one without a date, is unknown: never exhausted.
+
+## A turn that is cut
+
+A turn is written as it starts (`unfinished: "working"`: who, task and first reading), again as it ends if a reading is still to come
+(`"reading"`: everything but that one) and whole at the end. That is three lines at most, whatever it says. The readers of the file
+keep only the last line of each turn, so nothing counts twice; if PODA is cut, the last one written stays and is partial. A turn without an end
+is "sin cierre registrado" in `/resultados`, not a failure, and is left out of the comparison of versions.
+
+## Looks read again
+
+`LookTally` in `turn-usage.ts` compares, while the turn lasts, hashes of what each look asked and got. The record keeps only counts: `first`,
+`other` (another range or search of a file already read), `changed`, `compacted` (the same after a compaction) and `again` (the same request
+and text, the only one that may be redundant), with the characters of the last one. Nothing is blocked, cached or said to the model.
+
+Not measured: orchestrators other than Claude, what agents read, repeats between turns of the same session, and ranges that overlap.
+
 ## Limits
 
 - Use of the same account outside PODA cannot be seen, so `observed` is not proof of exclusive use.
 - Antigravity answers only through a model, so it is never asked. OpenDesign reports no quota.
 - A provider may update its figure late; that use then falls outside the two readings.
 - Suggestions and direct talks keep tokens, not quota readings.
-- A record of a turn waits for the last reading; a crash of PODA in between loses it.
+- The suggestion runs on Claude Haiku, only when the user turned it on. Its tokens and cost are an `aux` record with the `parent` of the turn
+  that asked for it. It starts after the last reading of that turn, and the next one does not start from a reading made before it ended, so
+  its quota is in neither; how much it was is unknown. One cut by the next message can still overlap it: that turn is then `shared`.
+- What a turn that was cut had used by then is not kept: the CLI only says it as it ends.
 
 ## Cost of measuring
 
-No model call and no text in any prompt. At most two free HTTPS requests per run and two per orchestrator turn. The first one of a run
+No model call and no text in any prompt. At most two free HTTPS requests per run and two per orchestrator turn; a turn that starts
+right after another uses its last reading, unless a suggestion ran in between on the same quota. The maximum per turn adds none. The first one of a run
 goes in parallel with it, and the last one of a run delays its answer by the time it takes, three seconds at most.
+
+## Conciliación, errores y etapas (2026-12-29, #868/#872)
+
+- **429 y cuota.** `classifyStructuredEnvelopeError` separa `RATE_LIMITED` (429 o límite de frecuencia) de `QUOTA_EXHAUSTED` (código/tipo de cuota, uso, crédito o ventana). Solo la cuota abre el cortacircuitos de la cuenta (`remediations`, `routing-policy`, `failure-miner`, `project-telemetry`, `optimizer/rollback`); un límite pasajero no la marca como agotada ni se excluye del criterio de cambio puntual de agente. Un 429 seguido de eventos válidos no es la causa final; si es el último, queda como frecuencia o cuota según la señal estructurada.
+- **Registro concurrente.** `filePodaDelegationLedger.append` oculta secretos también en valores anidados; dos procesos reales pueden escribir sus ledgers de proyecto y el global sin perder ni mezclar filas, y el global es la suma exacta de los proyectos (prueba con procesos reales en `test/poda-accounting-868.test.ts`).
+- **P04.** Antigravity lee `cachedReadTokens`, `cachedWriteTokens` y `thoughtTokens`; Pi con salida 0 pero `message_end stopReason=error` o `auto_retry_end success=false` queda `incomplete`; una ejecución `stopped` es consumo parcial y se enseña con `≥` y «detenido». Los registros históricos no se reescriben. Tabla en `tmp/estabilizacion-2.6.0/m2/p04-conciliacion.md`.
+- **Etapas.** Definidas en `learning.ts` (`runStages`): terminado → probado → auditado → verificado; prueba parcial «probado (parcial, N de M)»; bloqueado/parcial/inconclusivo/diff incompleto no cuentan; si cambia un archivo cubierto la evidencia caduca y se dice. La auditoría guarda los archivos y hashes que recibió de verdad; un mismo defecto en dos rondas cuenta una vez. La lista de agentes y `/aprendizaje` usan estos recuentos.
+- **Medidas en sombra (#873).** `shadowMeasures` y `summarizeReadSizes` separan petición, predicción, uso, alternativa, utilidad y falta de respuesta; red, reutilización, bytes y recorte; cobertura de 30 días, agentes evitados y consultas repetidas con su denominador o «sin dato»; por capacidad, precisión, cobertura y coste de recuperar una omisión (tiempo y tokens, o «desconocido» si no se midió). No guarda texto ni rutas y no cambia selección ni permisos.

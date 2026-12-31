@@ -277,7 +277,7 @@ test("learning: a run that never started or was stopped says nothing of its agen
 test("learning: a task left half done never counts as done well, nor says what is usual", () => {
 	const half = Array.from({ length: 5 }, () => run("explore-1", { outcome: "incomplete" }));
 	const standing = agentStandings([...half, run("explore-1")], NOW).get("explore-1")!;
-	assert.deepEqual([standing.runs, standing.good, standing.incomplete], [6, 1, 5]);
+	assert.deepEqual([standing.runs, standing.good, standing.incomplete], [1, 1, 5]);
 	assert.equal(usualSpend(half, "explore", "opencode"), null);
 	assert.equal(verifiedRuns([half[0]!, run("audit-1", { audited: half[0]!.runId!, defects: 0, clean: true, outcome: "incomplete" })]).size, 0, "half an audit verifies nothing");
 });
@@ -371,6 +371,11 @@ test("learning: only an audit that finished, found nothing and says so verifies 
 	assert.deepEqual([f.records[1]!.audited, f.records[1]!.defects, f.records[1]!.clean], [f.records[0]!.runId, 0, undefined], "no problem counted is not evidence");
 	assert.equal(verifiedRuns(f.records).size, 0);
 	await ask(`audita ${f.records[0]!.runId}`, "audit-1", { text: "No serious problems found." });
+	assert.equal(verifiedRuns(f.records).size, 0, "nobody knows what it changed here: audited, and no more");
+	f.records[0] = { ...f.records[0]!, changed: ["a.ts"], fileHashes: { "a.ts": "h" } };
+	assert.equal(verifiedRuns(f.records).size, 0, "nobody knows what the audit read");
+	assert.equal(f.records[2]!.clean, undefined, "PODA gave it no changes: its words do not make it a clean one");
+	f.records[2] = { ...f.records[2]!, verdict: "clean", clean: true, evidence: { files: ["a.ts"], coverage: "full", hashes: { "a.ts": "h" } } };
 	assert.deepEqual([...verifiedRuns(f.records)], [f.records[0]!.runId]);
 	assert.equal(agentStandings(f.records, Date.now() + 1000).get("work-1")!.verified, 1);
 	await ask(`audita otra vez ${f.records[0]!.runId}`, "audit-1", { text: "- High: fuga" });

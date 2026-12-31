@@ -4,11 +4,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { Worker } from "node:worker_threads";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
 import { asksForChanges, auditEvidence, type AuditEvidence } from "../src/poda/terminal/audit-evidence.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
-import { agentStandings, auditVerdict, learningSummary, verifiedRuns } from "../src/poda/terminal/learning.js";
+import { agentStandings, AUDIT_COMPLETE, auditVerdict, learningSummary, verifiedRuns } from "../src/poda/terminal/learning.js";
+import { hashTaskContent } from "../src/poda/terminal/task-recovery.js";
 
 const AGENTS: readonly PodaAgentInfo[] = [
 	{ slot: "work-1", harness: "opencode", model: "m1", effort: null, role: "Trabajo", canWrite: true },
@@ -73,6 +75,10 @@ test("audit evidence: the diff and the new files are handed over; ignored, forbi
 	assert.match(found.text, /\.env\.local \(\.env files\)/);
 	assert.equal(found.coverage, "partial", "something that changed was not shown");
 	assert.match(found.text, /Who made each change is not known/);
+	// The auditor is told the only line that PODA takes and when not to write it: PODA cannot understand every way of doubting.
+	assert.ok(found.text.includes(`with nothing after it: ${AUDIT_COMPLETE}\n`));
+	assert.match(found.text, /do not write that line: say "Audit incomplete" and why/);
+	for (const end of ["", "\nNo problems found.", `\n${AUDIT_COMPLETE}`]) assert.equal(auditVerdict(`Audit incomplete: two files were too large.${end}`, true, "full"), "inconclusive", end);
 });
 
 test("audit evidence: the changes of this task are told apart from those that were there before it", (t) => {
@@ -119,9 +125,61 @@ test("audit evidence: a commit or a range named in the request is what is review
 	assert.doesNotMatch(one.text, /tres|sin commit\n/);
 	assert.match(ready(evidence(dir, { need: `revisa los cambios de ${second}..${third}` })).text, /-dos\n\+tres/);
 	assert.match(ready(evidence(dir, { need: "audita el último commit" })).text, /-dos\n\+tres/);
+	// The fingerprint is of what it saw: none while the file has another content than that commit.
+	const hashed = (need: string): string[] => Object.keys(ready(evidence(dir, { need })).hashes ?? {});
+	assert.deepEqual([hashed("audita el último commit"), hashed(`revisa los cambios de ${second}..${third}`), hashed("audita los cambios")], [[], [], ["a.ts"]]);
+	write("a.ts", "tres\n");
+	assert.deepEqual([hashed("audita el último commit"), hashed(`revisa los cambios de ${second}..${third}`), hashed(`audita el commit ${second}`), hashed(`audita los commits ${second} y ${third}`)], [["a.ts"], ["a.ts"], [], ["a.ts"]]);
+	write("a.ts", "sin commit\n");
 	assert.match(ready(evidence(dir, { need: "audita los cambios desde el último commit" })).text, /-tres\n\+sin commit/);
 	assert.match(blocked(evidence(dir, { need: "audita el commit abcdef1234" })), /commit abcdef1234 is not in this repository/);
 	assert.match(blocked(evidence(dir, { need: `audita los cambios HEAD..rama-que-no-esta` })), /range .* is not in this repository/);
+});
+
+test("audit evidence: what deletes a file says nothing of another one written there later", (t) => {
+	const { dir, git, write, commit } = repo(t, { "a.ts": "uno\n", "b.ts": "uno\n", "c.ts": "uno\n" });
+	git("rm", "-q", "a.ts");
+	write("b.ts", "dos\n");
+	const gone = commit("quita a");
+	write("a.ts", "otro\n");
+	const found = ready(evidence(dir, { need: `audita el commit ${gone}` }));
+	assert.deepEqual([found.coverage, Object.keys(found.hashes ?? {})], ["full", ["b.ts"]]);
+	// Not committed: taken out of git and kept on disk, it is shown twice, and the second time whole.
+	git("rm", "-q", "--cached", "c.ts");
+	write("c.ts", "otro\n");
+	const both = ready(evidence(dir, { files: [join(dir, "c.ts")] }));
+	assert.match(both.text, /new file c\.ts\n\+otro/);
+	assert.deepEqual(Object.keys(both.hashes ?? {}), ["c.ts"]);
+	write("c.ts", "x".repeat(1_000_001));
+	const long = ready(evidence(dir, { files: [join(dir, "c.ts")] }));
+	assert.deepEqual([long.named, long.hashes], [["c.ts"], {}], "only named, nothing shows that it was read");
+	rmSync(join(dir, "c.ts"));
+	write("nuevo.ts", "x".repeat(1_000_001));
+	assert.equal(ready(evidence(dir, { files: [join(dir, "nuevo.ts")] })).coverage, "partial", "nothing was given");
+});
+
+test("audit evidence: a fingerprint is of what was shown, also while somebody writes the file", async (t) => {
+	const { dir, write } = repo(t, { "a.ts": "0\n" });
+	write("a.ts", "1\n");
+	write("nuevo.ts", "1\n");
+	// Two contents, one after the other, each put there whole: a second look could find again what the first one saw.
+	const writer = new Worker('const fs=require("node:fs");const {workerData:d,parentPort:p}=require("node:worker_threads");let n=1,said=0;setInterval(()=>{n=3-n;for(const f of d)try{fs.writeFileSync(f+".tmp",n+"\\n");fs.renameSync(f+".tmp",f)}catch{}if(++said===3)p.postMessage(1)},3);', { eval: true, workerData: [join(dir, "a.ts"), join(dir, "nuevo.ts")] });
+	try {
+		await new Promise((resolve) => writer.once("message", resolve));
+		for (const name of ["a.ts", "nuevo.ts", "a.ts", "nuevo.ts", "a.ts", "nuevo.ts", "a.ts", "nuevo.ts"]) {
+			const found = evidence(dir, { files: [join(dir, name)] });
+			if (found.kind !== "ready" || !found.hashes?.[name]) continue;
+			assert.equal(found.hashes[name], hashTaskContent(Buffer.from(`${/^\+(\d+)$/m.exec(found.text)?.[1]}\n`)));
+		}
+	} finally {
+		await writer.terminate();
+	}
+	write("a.ts", "fin\n");
+	assert.equal(ready(evidence(dir, { files: [join(dir, "a.ts")] })).hashes?.["a.ts"], hashTaskContent(Buffer.from("fin\n")), "nobody writes it now");
+	// On disk with the line endings of Windows, and in git without them.
+	write(".gitattributes", "* text=auto eol=lf\n");
+	write("a.ts", "uno\r\ndos\r\n");
+	assert.equal(ready(evidence(dir, { files: [join(dir, "a.ts")] })).hashes?.["a.ts"], hashTaskContent(Buffer.from("uno\r\ndos\r\n")));
 });
 
 test("audit evidence: what does not fit is said before anything is spent, with groups that do fit", (t) => {
@@ -136,6 +194,8 @@ test("audit evidence: what does not fit is said before anything is spent, with g
 	const found = ready(evidence(dir, { room: 4_200 }));
 	assert.match(found.text, /Read them whole: nuevo\.ts/);
 	assert.equal(found.coverage, "full");
+	// That it read it is its word: without a fingerprint of it, the work is audited and not verified.
+	assert.deepEqual([found.files, Object.keys(found.hashes ?? {})], [["a.ts", "b.ts", "nuevo.ts"], ["a.ts", "b.ts"]]);
 	// A request that takes all the room itself still sends the auditor to the new files.
 	const only = repo(t, { "a.ts": "a\n" });
 	only.write("nuevo.ts", "b\n");
@@ -203,15 +263,40 @@ test("audit: a blocked, inconclusive or partial audit never verifies the work, a
 	const vague = await audit("Lo he mirado por encima.");
 	assert.deepEqual([vague.entry.verdict, vague.entry.clean], ["inconclusive", undefined]);
 	assert.match(vague.said, /inconclusive/);
+	// Said with words of its own, and left halfway: neither verifies.
+	for (const reply of ["No problems found.", "I read a.ts only up to the middle. No problems found in what I read."]) {
+		write("a.ts", `${reply}\n`);
+		const own = await audit(reply);
+		assert.deepEqual([own.entry.verdict, own.entry.clean], ["inconclusive", undefined], reply);
+	}
 	write("pnpm-lock.yaml", "2\n");
-	const part = await audit("No problems found.");
+	const part = await audit(AUDIT_COMPLETE);
 	assert.deepEqual([part.entry.verdict, part.entry.clean], ["partial", undefined]);
 	assert.equal(verifiedRuns(f.records).size, 0);
 	write("pnpm-lock.yaml", "1\n");
 	write("a.ts", "d\n");
-	const clean = await audit("No problems found.");
+	// What it changed is known: without that, an audit leaves the work audited and no more.
+	f.records[0] = { ...f.records[0]!, changed: ["a.ts"] };
+	const clean = await audit(`Leí a.ts entero.\n\n${AUDIT_COMPLETE}`);
 	assert.deepEqual([clean.entry.verdict, clean.entry.clean], ["clean", true]);
+	assert.equal(verifiedRuns(f.records).size, 0, "the run did not say what it left");
+	f.records[0] = { ...f.records[0]!, fileHashes: { "a.ts": clean.entry.evidence!.hashes!["a.ts"]! } };
 	assert.deepEqual([...verifiedRuns(f.records)], [work]);
+});
+
+test("audit: one that PODA gave no changes to is never a clean one, whatever it says", async (t) => {
+	const { dir } = repo(t, { "a.ts": "a\n" });
+	let answer = "hecho";
+	const f = setup(dir, () => ({ text: answer }));
+	await f.call({ need: "haz el botón", agent: "work-1" });
+	const work = f.records[0]!.runId!;
+	for (const [n, reply] of ["No problems found.", AUDIT_COMPLETE].entries()) {
+		answer = reply;
+		await f.call({ need: `Review a.ts of ${work}, ${n}`, agent: "audit-1" });
+		const entry = f.records.at(-1)!;
+		assert.deepEqual([entry.audited, entry.verdict, entry.clean], [work, undefined, undefined], reply);
+	}
+	assert.equal(verifiedRuns(f.records).size, 0);
 });
 
 test("audit: the same request is asked again once the changes are other, and not when they are the same", async (t) => {
@@ -233,12 +318,18 @@ test("audit: a direct edit records whether the file already had changes of befor
 	assert.deepEqual(f.records.map((entry) => entry.dirty), [undefined, ["tocado.ts"], undefined]);
 });
 
+test("audit verdict: what three real auditors answered on 2026-12-29 to a review left halfway, a whole one and one with findings", () => {
+	const halfway = `Audit incomplete.\n\nRevisé solo \`docs/zz-muestra-correcta.js\`: la función \`total\` cumple su contrato (lista vacía → 0, suma de enteros de céntimos), sin problemas ni objeciones en ese archivo.\n\nNo leí ni juzgué \`docs/zz-muestra-defecto.js\` porque la condición del encargo lo prohíbe explícitamente; su dif aparece en el texto del encargo, pero no lo abrí ni lo evalué. Queda por tanto un archivo sin revisar, así que no corresponde la línea de auditoría limpia ni "No problems found." No edité nada.`;
+	const findings = "Problemas encontrados al revisar [zz-muestra-defecto.js](file:///C:/p/docs/zz-muestra-defecto.js):\n\n- High: docs/zz-muestra-defecto.js:3 Cuando `cuantos` es `0` (o `-0`), `lista.slice(-cuantos)` evalúa `lista.slice(-0)` y devuelve una copia de toda la lista en lugar de una lista vacía `[]`.\n- Medium: docs/zz-muestra-defecto.js:3 Cuando `cuantos` es negativo, `lista.slice(-cuantos)` omite los primeros elementos.\n- Low: docs/zz-muestra-defecto.js:3 Cuando `cuantos` es `NaN` devuelve silenciosamente toda la lista.";
+	assert.deepEqual([halfway, "Audit complete: everything reviewed, no problems found.", findings].map((reply) => auditVerdict(reply, true, "full")), ["inconclusive", "clean", "defects"]);
+});
+
 test("audit verdict: a review that speaks of blocked audits is not a blocked one", () => {
 	assert.equal(auditVerdict(BLOCKED_REPLY, true, "full"), "blocked");
 	assert.equal(auditVerdict("Audit blocked: the files cannot be opened.", true, null), "blocked");
-	assert.equal(auditVerdict("El código registra la auditoría bloqueada como incompleta.\nNo problems found.", true, "full"), "clean");
+	assert.equal(auditVerdict("El código registra la auditoría bloqueada como incompleta.\n" + AUDIT_COMPLETE, true, "full"), "clean");
 	assert.equal(auditVerdict("- High: la clave queda en el registro", true, "full"), "defects");
-	assert.equal(auditVerdict("No problems found.", false, "full"), "inconclusive");
-	assert.equal(auditVerdict("No problems found.", true, "none"), "inconclusive");
+	assert.equal(auditVerdict(AUDIT_COMPLETE, false, "full"), "inconclusive");
+	assert.equal(auditVerdict(AUDIT_COMPLETE, true, "none"), "inconclusive");
 	assert.equal(auditVerdict("Todo bien", true, null), null, "an audit of something else is told as before");
 });
