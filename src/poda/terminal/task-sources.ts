@@ -126,21 +126,23 @@ const read = (texts: readonly string[]): string[] => {
 		for (let level = 0; level < 4; level++) {
 			all.add(now);
 			all.add(now.replace(/\u001b\[[0-9;]{0,20}m/g, ""));
-			const next = now.replace(/\\(?:u([0-9a-f]{4})|([\\/"nrt]))/gi, (_said, code: string | undefined, sign: string | undefined) => (code ? String.fromCharCode(Number.parseInt(code, 16)) : /[nrt]/i.test(sign!) ? "\n" : sign!));
+			const next = now.replace(/\\(?:u([0-9a-f]{4})|([\\/"nrtbf]))/gi, (_said, code: string | undefined, sign: string | undefined) => (code ? String.fromCharCode(Number.parseInt(code, 16)) : /[nrtbf]/i.test(sign!) ? "\n" : sign!));
 			if (next === now) break;
 			now = next;
 		}
 	}
 	return [...all];
 };
+const ENTITIES: Readonly<Record<string, string>> = { sol: "/", bsol: "\\", amp: "&", lt: "<", gt: ">" };
+/** The signs that HTML and addresses write in another way. Bytes that are not of UTF-8 are read as an unknown letter, without an error for each. */
 const unescaped = (text: string): string =>
-	text.replace(/&(?:#47|#x2f|sol);/gi, "/").replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
-		try {
-			return decodeURIComponent(run);
-		} catch {
-			return run;
-		}
-	});
+	text
+		.replace(/&(?:#(\d{1,8})|#x([0-9a-f]{1,8})|(sol|bsol|amp|lt|gt));/gi, (said, decimal: string | undefined, hex: string | undefined, name: string | undefined) => {
+			if (name) return ENTITIES[name.toLowerCase()]!;
+			const code = decimal ? Number(decimal) : Number.parseInt(hex!, 16);
+			return code <= 0x10ffff ? String.fromCodePoint(code) : said;
+		})
+		.replace(/(?:%[0-9a-f]{2})+/gi, (run) => Buffer.from(run.replace(/%/g, ""), "hex").toString("utf8"));
 /** An address or a path as one shape: it may come escaped, with either bar, with room around it ("acme / lib", as GitHub shows it) and in any case. */
 const flat = (text: string): string => unescaped(unescaped(text)).normalize("NFC").replace(/\s+/g, " ").replace(/ ?[\\/]+ ?/g, "/").toLowerCase();
 /** With its steps taken: "x/../lib" is "lib". */
@@ -153,26 +155,39 @@ function walked(path: string): string {
 	}
 	return steps.join("/");
 }
-/** Only its words and its bars: a name may have its owner or itself stressed, linked or in a tag, as in "acme/**lib**". */
+/**
+ * Only its words and its bars, as Markdown and HTML show them: a name may have its owner or itself stressed, linked, in a tag or with its
+ * signs escaped, as in "[acme](…)/**my\_lib**". What stresses may part two words or be in the middle of one ("my-<mark>lib</mark>"): both ways.
+ */
 function bare(text: string): string[] {
-	const words = unescaped(unescaped(text))
-		.replace(/<[^<>]{0,300}>/g, " ")
-		.replace(/[^\p{L}\p{N}_.\-\\/]+/gu, " ");
-	return [words, words.replace(EDGES, " ")];
+	const words = (one: string): string => one.replace(/[^\p{L}\p{N}_.\-\\/:]+/gu, " ");
+	const whole = unescaped(unescaped(text)).replace(/\]\([^()\n]*\)|\]\[[^[\]\n]*\]/g, "]");
+	// A bar before a sign escapes it in Markdown, and in a path of Windows it is one more bar: "C:\notes\**new.txt**".
+	return [...new Set([whole, whole.replace(/\\(?=[^\p{L}\p{N}\s\\/])/gu, "")])].flatMap((shown) => {
+		const parted = words(shown.replace(/<[^<>]*>/g, " "));
+		return [parted, parted.replace(EDGES, " "), words(shown.replace(/<[^<>]*>|[*`~]+/g, ""))];
+	});
 }
-/** "_" around a word: it stresses, and it may also be of the name. */
-const EDGES = /(?<![\p{L}\p{N}_.-])_+|_+(?![\p{L}\p{N}_-]|\.[\p{L}\p{N}])/gu;
+/** "_" around a word: it stresses, and it may also be of the name. The second part starts only where the row of them does: from each one, a long row would take its square. */
+const EDGES = /(?<![\p{L}\p{N}_.-])_+|(?<!_)_+(?![\p{L}\p{N}_-]|\.[\p{L}\p{N}])/gu;
 /** Each text as one shape, also with its words alone and with its steps taken. */
 function shapes(texts: readonly string[]): string {
 	const said = [...new Set(read(texts).flatMap((one) => [one, ...bare(one)]).map(flat))];
 	return [...said, ...said.filter((one) => one.includes("/.")).map(walked)].join("\n");
 }
-/** Whether a text names something whole: "acme/lib" is not in "acme/library" nor in "acme/lib.js", and it is in "acme/lib.git" and in "_acme/lib_". */
-function names(said: string, one: string): boolean {
+/** Whether a text names something whole: "acme/lib" is not in "acme/library", "acme/lib.js" nor "my_acme/lib", and it is in "acme/lib.git" and in "_acme/lib_". `last`: a folder with nothing of it after. */
+function names(said: string, one: string, last = false): boolean {
 	for (let at = said.indexOf(one); at >= 0; at = said.indexOf(one, at + 1)) {
-		if (!/[\p{L}\p{N}.-]/u.test(said[at - 1] ?? "") && !/^_*(?:\.(?!git(?![\p{L}\p{N}-]))_*)?[\p{L}\p{N}-]/u.test(said.slice(at + one.length, at + one.length + 16))) return true;
+		const after = said.slice(at + one.length, at + one.length + 16);
+		if (/[\p{L}\p{N}.-]_*$/u.test(said.slice(Math.max(0, at - 16), at)) || /^_*(?:\.(?!git(?![\p{L}\p{N}-]))_*)?[\p{L}\p{N}-]/u.test(after)) continue;
+		if (!last || !/^\/[\p{L}\p{N}_.-]/u.test(after)) return true;
 	}
 	return false;
+}
+/** The folder of a file and its name, that may come apart as an owner and its repository do; null for one that is in no folder. */
+function folderAndName(path: string): readonly [folder: string, name: string] | null {
+	const at = path.lastIndexOf("/");
+	return path.indexOf("/") < at ? [path.slice(0, at), path.slice(at + 1)] : null;
 }
 /** Whether a field is that name and no more: a sentence may end after it, Markdown may stress it, and an address may end in ".git". */
 function isName(field: string, one: string): boolean {
@@ -199,7 +214,8 @@ export function withdrawnIn(task: Pick<TaskCheckpoint, "authorizations"> | null,
 	return (
 		files.find((scope) => {
 			const path = flat(scope.slice(FILE.length));
-			return names(said, path) || paths.includes(path);
+			const apart = folderAndName(path);
+			return names(said, path) || paths.includes(path) || (apart !== null && (names(said, apart[0], true) || paths.includes(apart[0])) && names(said, apart[1]));
 		}) ?? null
 	);
 }
@@ -214,19 +230,21 @@ export function withdrawnInAnswer(task: Pick<TaskCheckpoint, "authorizations"> |
 	if (repositories.length + files.length === 0) return null;
 	const texts = written(answer);
 	const said = shapes(texts);
-	const file = files.find((scope) => names(said, flat(scope.slice(FILE.length))));
-	if (file) return file;
 	// Its owner and its name each in a field, also of data written as text: a field ends at whatever a name cannot have, and after "=" or ":"
 	// the first word is a field too.
-	const plain = read(texts).map((one) => unescaped(unescaped(one)));
-	const fields = [
-		...new Set(
-			plain
-				.flatMap((one) => [...one.split(/[^\p{L}\p{N}_.\-/ ]+| {2,}/u), ...[...one.replace(/\s+/g, " ").matchAll(/[=:][ "'`]{0,3}([\w.-]{1,100})/g)].map((match) => match[1]!)])
-				.filter((one) => one.length < 200)
-				.map((one) => flat(one).trim()),
-		),
-	];
+	const pieces = new Set<string>();
+	for (const text of read(texts)) {
+		const one = unescaped(unescaped(text));
+		for (const field of one.split(/[^\p{L}\p{N}_.\-/ ]+| {2,}/u)) if (field.length < 200) pieces.add(field);
+		for (const match of one.replace(/\s+/g, " ").matchAll(/[=:][ "'`]{0,3}([\w.-]{1,100})/g)) pieces.add(match[1]!);
+	}
+	const fields = [...new Set([...pieces].map((one) => flat(one).trim()))];
+	const file = files.find((scope) => {
+		const path = flat(scope.slice(FILE.length));
+		const apart = folderAndName(path);
+		return names(said, path) || (apart !== null && names(said, apart[0], true) && fields.some((field) => isName(field, apart[1])));
+	});
+	if (file) return file;
 	const named = repositories.find((one) => names(said, one) || names(said, one.replace(EDGES, "")) || one.split("/").every((part) => fields.some((field) => isName(field, part))));
 	return named ? `${GITHUB}${named}` : null;
 }

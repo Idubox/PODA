@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import type { ArmarioRecord } from "./armario.js";
 import { readPodaReadSizes, summarizeReadSizes, type PodaReadSize } from "./read-sizes.js";
 import { outcomeOf, type PodaAuditSeverity, type PodaAuditVerdict, type PodaDelegationLabel, type PodaDelegationRecord, type PodaRunOutcome, type PodaShadowChoice } from "./delegations.js";
+import { fileKey } from "./file-key.js";
 import { accountWork } from "./token-accounting.js";
 
 export { readPodaDelegations } from "./delegations.js";
@@ -106,14 +107,6 @@ const SEVERITY_START = new RegExp(
 const LEAD = /^(?:[\s>#|*•·\-–—_`[\]()\uFE0F]|\p{Extended_Pictographic}|\d+[.)](?=\s))*/u;
 const NOTHING = /^(?:\*\*)?\s*(?:none|n\/a|0|nothing|ninguno|ninguna|nada|-)?\s*(?:\*\*)?\s*\.?$/i;
 const LABEL = /^(?:severity|gravedad|severidad)\s*[:=]?\s*/i;
-const HINT_HEAD = new RegExp(
-	`^(?:(?:defecto|hallazgo|problema|fallo)\\s+(?:de\\s+)?)?(?:\\*\\*)?(?:${SEVERITY_WORDS})(?:\\*\\*)?(?:\\s*(?:[:—–|·•]|-(?=\\s))|\\s*\\.(?:\\*\\*)?(?=\\s|$)|\\s*$)`,
-	"iu",
-);
-const HINT_TAIL = new RegExp(`(?:[:—–|·(]|-(?=\\s)|\\b(?:gravedad|severidad|severity)\\s*[:=]?)\\s*(?:\\*\\*)?(?:${SEVERITY_WORDS})(?:\\*\\*)?\\s*[.)]*\\s*$`, "imu");
-const HINT_LABEL = new RegExp(`(?:gravedad|severidad|severity)\\s*[:=]\\s*(?:\\*\\*)?(?:${SEVERITY_WORDS})(?:\\*\\*)?(?![\\p{L}])`, "iu");
-/** As whole words: "follows" and `remediations.ts` name no severity. */
-const HINT_WORD = new RegExp(`(?<![\\p{L}\\d_])(?:${SEVERITY_WORDS}|p[0-3]|gravedad|severidad|severity|prioridad|priority)(?![\\p{L}\\d_])`, "iu");
 
 type AnySeverity = keyof PodaAuditSeverity | "low";
 const severityOfWord = (word: string): AnySeverity => {
@@ -253,203 +246,19 @@ export function countDefects(text: string): number {
 	return defectEntries(text).length;
 }
 
-/** A line that says outright that nothing was found: "No serious problems found.", "Sin hallazgos", "Verdict: no issues". */
-const CLEAN = new RegExp(
-	"^(?:(?:verdict|result|conclusion|veredicto|resultado|conclusión)\\W+)?(?:" +
-		"(?:(?:i |we )?(?:found )?(?:no|zero|0)|(?:i |we )?(?:did not|didn['’]t) (?:find|see) any) (?:(?:new|remaining|serious|significant|critical|high|medium|blocking|actionable|or|and)[ ,/-]+)*(?:problems?|issues?|defects?|findings?|bugs?|errors?)(?: (?:were )?(?:found|identified|detected|remain))?" +
-		"|(?:sin|no (?:hay|encontré|encontramos|detecté|veo|se encontraron|se detectaron)|ningún) (?:nuevos? |ningún )?(?:problemas?|defectos?|hallazgos?|errores|error|incidencias?)(?: (?:nuevos?|graves?|pendientes?|encontrados?))*" +
-		")\\s*(?:\\*\\*)?(?:[.,;:!)]|$)",
-	"iu",
-);
-/** Something that the auditor says it did not look at: then nothing found is not evidence. */
-const UNSEEN = new RegExp(
-	"(?<!\\p{L})(?:unable to|unread|unreviewed|unchecked|untested|skipped|omitted|no (?:pude|pudimos|se pud(?:o|ieron))|sin acceso a|omit(?:í|i|ió|io|imos|id[oa]s?)|me salt[ée]" +
-		// "left b.ts out", "dejé b.ts fuera": a few words may come between leaving and out/outside.
-		"|(?<!\\p{L})(?:left|dej\\p{L}*)(?:\\s+[^\\s,;:!?]+){0,4}\\s+(?:out|fuera)(?!\\p{L})" +
-		// A denial and the verb of looking, with what a language puts between them: "no se ha revisado", "was not fully read". A bare
-		// "cannot" is of the code: "a revoked permission cannot be used".
-		"|(?:not|never|cannot|without|\\p{L}+n['’]t) (?:(?:yet|been|fully|be|being|have|able|to|completely|all|get to|got to|have time to|had time to|finish|finished|manage to|managed to) ){0,4}(?:review|check|verif|read|see|inspect|examin|cover|audit|look|test|run|open|access)\\p{L}*" +
-		"|(?:i|we|(?:could|did|was|were|has|have)) ?(?:not|n['’]t|could not|couldn['’]t|did not|didn['’]t) (?:(?:been|be|fully|able|to) ){0,3}(?:run|execut|test|open|access)\\p{L}*" +
-		"|(?:ran|run|running) out of time|(?:no|without|lack of) time (?:to|for) (?:review|check|verif|read|see|inspect|examin|cover|audit|look|test|run|open|access)\\p{L}*" +
-		"|(?:no|nunca|sin) (?:(?:se|me|lo|la|los|las|he|hemos|ha|han|fue|fueron|están?|haber|podido|poder|puedo|pude|pudimos|llegué a|llegamos a|alcancé a|alcanzamos a|logré|logramos|terminé de|terminamos de|tuve tiempo de|tuvimos tiempo de|tuve tiempo para|tuvimos tiempo para|me dio tiempo a|me dio tiempo de|nos dio tiempo a|nos dio tiempo de|dio tiempo a|dio tiempo de|todavía|aún) ){0,4}(?:le(?:[íi]|er|y[óe])|revis|verifi[cq]|compr(?:ob|ueb)|inspeccion|examin|mir(?:é|ó|ad|amos|ar)|audit|ejecut(?:é|ad|amos|ar)|ver(?:lo|la|los|las)?|prob(?:ar|é|ó|amos|ado))\\p{L}*" +
-		"|(?:qued[oó]|queda(?:n|ron)?|sigu[ei](?:e|en)?|est[aá](?:n)?)\\s+(?:\\p{L}+\\s+){0,3}pendiente(?:s)?|falta(?:n|ba|ron)?\\s+(?:por\\s+)?(?:leer|revisar|verificar|comprobar|inspeccionar|examinar|mirar|auditar|ver|probar)\\p{L}*|pendiente(?:s)?\\s+(?:de\\s+)?(?:leer|revisar|verificar|comprobar|inspeccionar|examinar|mirar|auditar|ver|probar)\\p{L}*)(?!\\p{L})",
-	"iu",
-);
-
-/** A finding the parser did not understand: "Medium issue: …", "high severity bug", "Hallazgo: …", "Hay un problema grave". */
-const FINDING_NOUN = "(?:issues?|problems?|bugs?|defects?|findings?|vulnerabilit(?:y|ies)|risks?|problemas?|defectos?|hallazgos?|fallos?|errores?|vulnerabilidad(?:es)?|riesgos?)";
-const SEVERITY_WORD_ANY = "(?:critical|high|medium|low|cr[ií]tic[oa]s?|alt[oa]s?|medi[oa]s?|baj[oa]s?|leves?|graves?|sever[oa]s?|p[0-3])";
-const UNPARSED_FINDING = new RegExp(
-	`(?<!\\p{L})(?:${SEVERITY_WORD_ANY})(?:\\s+(?:severity|prioridad|gravedad))?\\s+${FINDING_NOUN}(?!\\p{L})` +
-		`|(?<!\\p{L})${FINDING_NOUN}\\s+(?:(?:is|are|es|son|de)\\s+)?(?:${SEVERITY_WORD_ANY}|severity)(?!\\p{L})` +
-		`|^(?:${FINDING_NOUN})\\s*[:—–]` +
-		`|(?<!\\p{L})(?:severity|gravedad|severidad|prioridad|priority)\\s+(?:is|es)\\s+${SEVERITY_WORD_ANY}(?!\\p{L})`,
-	"iu",
-);
-
-/** A line that names a severity like a finding even when the parser did not understand its shape. */
-function unreadFinding(text: string): boolean {
-	if (HINT_LABEL.test(text)) return true;
-	for (const line of text.split(/\r?\n/)) {
-		const parsed = parseSeverityLine(line);
-		if (parsed) {
-			if (parsed.count !== null) {
-				if (parsed.count > 0) return true;
-				continue;
-			}
-			if (parsed.labelled && (parsed.rest === "" || !NOTHING.test(parsed.rest))) return true;
-			if (parsed.separator && !NOTHING.test(parsed.rest)) return true;
-			continue;
-		}
-		const lead = line.replace(LEAD, "").replace(/^\[?p\d\]?\s*/i, "").replace(LABEL, "");
-		const head = HINT_HEAD.exec(lead);
-		if (head) {
-			const rest = lead.slice(head[0].length);
-			if (!NOTHING.test(rest) && !/^\s*\d+\s*\|?\s*$/.test(rest)) return true;
-		}
-		if (HINT_TAIL.test(line)) return true;
-		// A finding shape (severity or priority plus a cited file) that the parser did not understand is still a finding.
-		if (citedFiles(line).length > 0 && HINT_WORD.test(line)) return true;
-		// A finding the parser did not understand, with or without a cited file: "Medium issue: …", "Hallazgo: …".
-		const finding = UNPARSED_FINDING.exec(lead);
-		if (finding) {
-			const before = lead.slice(0, finding.index);
-			const rest = lead.slice(finding.index + finding[0].length).replace(/^[\s:—–|-]+/, "");
-			const negated = /(?<!\p{L})(?:no|sin|ning[uú]n\p{L}*|ninguna|ningunos|ningunas|zero|0|not|without|nunca)(?!\p{L})\s+(?:(?:\p{L}+\s+){0,3}|(?:(?:critical|high|medium|low|serious|cr[ií]tic[oa]s?|alt[oa]s?|medi[oa]s?|baj[oa]s?|graves?|leves?|or|and|nor|o|y|ni)[\s,/]+){0,8})$/iu.test(before);
-			// Empty or a full stop after the finding does not undo it: only an explicit none does.
-			const saysNone = /^(?:none|ninguno|ninguna|nada|n\/a|0)(?![\p{L}\d_])/iu.test(rest);
-			if (!negated && !saysNone) return true;
-		}
-	}
-	return false;
-}
-
-/**
- * A verdict that says outright the work is not fit, that it is only with something else, or that the review did not end: it cannot be
- * clean whatever else it says. A word of approval is taken by its root, so gender and number do not matter.
- */
-const APPROVES = "(?:apt[oa]s?|aprobad[oa]s?|aceptad[oa]s?|aceptables?|publicables?|listos?|fit|ready|acceptable|accepted|approved)";
-const UNFINISHED = "(?:inconclus\\p{L}*|incomplet[oa]s?|parcial(?:es)?|pendientes?|aplazad[oa]s?|a\\s+medias|sin\\s+(?:terminar|acabar|concluir)|incomplete|partial|unfinished|pending|withheld|deferred)";
-const REVIEW_NOUN = "(?:revisi[oó]n|auditor[ií]a|review|audit|veredicto|verdict)";
-/** A denial, with what may stand between it and what it denies. */
-const DENIED = "(?:no|not|cannot|\\p{L}{1,8}n['’]t)\\s+(?:(?:es|est[aá]n?|ha|he|hemos|sido|fue|queda|quedó|se|lo|la|puede|puedo|considera(?:r|rse)?|is|was|be|been|yet|fully|aún|todavía|del\\s+todo)\\s+){0,4}";
-const ENDED = "(?:complet[oa]s?|completad[oa]s?|terminad[oa]s?|acabad[oa]s?|finalizad[oa]s?|concluid[oa]s?|completed?|finish(?:ed)?|concluded|done|over)";
-/** What an approval waits for or leaves out. "With no findings" is neither. */
-const ON_CONDITION = "(?:(?:con|with)(?!\\s+(?:no|cero|zero|0)(?![\\p{L}\\d]))|pero|but|salvo|except|si|if|s[oó]lo|only|cuando|when|once|unless|a\\s+condici[oó]n|siempre\\s+que|provided|pending|pendientes?|subject|sujet[oa]s?|condicionad[oa]s?|condicionalmente)";
-const NEGATIVE_VERDICT = new RegExp(
-	`(?<!\\p{L})(?:${DENIED}(?:${APPROVES}|list[oa]s?|concluyentes?|conclusive|aprobar(?:lo|la|los|las|se)?|apruebo|aprobamos|approve)|unfit|rechazad[oa]s?|rejected|${APPROVES}[\\s,;:(*_—–-]+${ON_CONDITION}` +
-		`|${REVIEW_NOUN}(?:\\s+final)?[\\s:*_—–-]+(?:(?:est[aá]|es|queda|quedó|is|was|remains)\\s+)?(?:${UNFINISHED}|${DENIED}${ENDED})|${UNFINISHED}\\s+${REVIEW_NOUN}` +
-		`|${DENIED}${ENDED}\\s+(?:\\p{L}+\\s+){0,2}${REVIEW_NOUN}|(?:sin|no)\\s+(?:veredicto|verdict))(?!\\p{L})`,
-	"iu",
-);
-
-const ENDS_REVIEW = "(?:complet|termin|acab|finaliz|conclu|finish|end)\\p{L}*";
-/** That nothing was found, or that nothing was touched: these deny nothing of the review itself. */
-const NOTHING_AMISS = new RegExp(
-	`(?<!\\p{L})(?:no|not|sin|without|zero|cero|0|ni|ning[uú]n\\p{L}*|\\p{L}{1,8}n['’]t)\\s+(?:(?!${REVIEW_NOUN}|${ENDS_REVIEW}|(?:que|that|segur[oa]|sure|certain|certeza|acceso|access|tiempo|time|dej\\p{L}*|permit\\p{L}*|let)(?!\\p{L}))\\p{L}+[\\s,/]+){0,6}?` +
-		`(?:${FINDING_NOUN}|incidencias?|incidentes?|incidents?|anomal\\p{L}+|dudas?|doubts?|concerns?|comentarios|comments|observaciones|objeciones|bloqueos?|blockers?|reparos|regresiones|regressions?|reservas?|reservations?|condiciones|conditions?|nada|nothing|anything|(?:modif|cambi|chang|edit|escrib|escrit|toc|toqu|touch|writ|wrote|commit|public|instal)\\p{L}*)(?!\\p{L})`,
-	"giu",
-);
-const DENIES_IT = "(?:no|not|sin|without|never|nunca|cannot|\\p{L}{1,8}n['’]t|falt\\p{L}*|qued\\p{L}*\\s+por)";
-/** A sentence that denies something of the review: "no se completó la auditoría", "review could not be completed". */
-const DENIES_REVIEW = new RegExp(
-	// What comes after "que" or an article is of the code: "la revisión confirma que el error no vuelve".
-	`(?<!\\p{L})(?:${REVIEW_NOUN}(?:[\\s,:*_()-]+(?!(?:que|that|el|la|los|las|the)(?!\\p{L}))\\p{L}+){0,5}?[\\s,:*_()-]+${DENIES_IT}|${REVIEW_NOUN}(?:[\\s,:*_()-]+\\p{L}+){0,12}?[\\s,:*_()-]+${DENIES_IT}(?:\\s+\\p{L}+){0,3}?\\s+${ENDS_REVIEW}|${DENIES_IT}(?:[\\s,:*_()-]+\\p{L}+){0,4}?[\\s,:*_()-]+${REVIEW_NOUN})(?!\\p{L})`,
-	"iu",
-);
-const reviewDenied = (text: string): boolean => text.split(/[.;\r\n]+/).some((sentence) => DENIES_REVIEW.test(sentence.replace(NOTHING_AMISS, "·")));
-
-const CUT_SHORT = "(?:interrump\\p{L}*|interrupted|abort\\p{L}*|cancelad[oa]|cancell?ed|stopped|cut\\s+short|preliminar(?:y|es)?|provisional|a\\s+medio\\s+hacer)";
-const MORE_TO_KNOW = "(?:informaci[oó]n|datos|contexto|evidencias?|information|data|evidence|context)";
-/** It was cut short, saw only a part, asks for more, or ends against the work, said without denying anything. */
-const LEFT_OPEN = new RegExp(
-	`(?<!\\p{L})(?:${REVIEW_NOUN}(?:[\\s:*_-]+\\p{L}+){0,2}?[\\s:*_-]+${CUT_SHORT}|${CUT_SHORT}\\s+${REVIEW_NOUN}|(?:sin|no|without)\\s+(?:tiempo|contexto|time|context)|out\\s+of\\s+(?:time|context|tokens)` +
-		`|(?:s[oó]lo|[uú]nicamente|only|just)\\s+(?:(?:\\p{L}+\\s+){0,2}?(?:half|part|some|mitad|parte|algun[oa]s)|(?:he\\s+)?(?:revis|mir|le[ií]|review|read|check)\\p{L}*)` +
-		`|(?:veredicto|verdict|resultado|result)[\\s:*_-]+(?:fail\\p{L}*|falla\\p{L}*|negativ[oa]|negative)` +
-		`|(?:no|not|n['’]t)\\s+(?:recomiendo|recomendamos|recommend(?:ed)?)(?!\\s+(?:ning[uú]n\\p{L}*|m[aá]s|otros?|cambios|any|further|more|changes))` +
-		`|(?:requier\\p{L}*|necesit\\p{L}*|needs?|requires?|requests?)\\s+(?:(?:m[aá]s|more|further)\\s+)?(?:cambios|arreglos|correcciones|trabajo|changes|work|fixes)|changes\\s+(?:requested|needed|required)` +
-		`|(?:necesit\\p{L}*|falt\\p{L}*|needs?)\\s+(?:m[aá]s|more)\\s+${MORE_TO_KNOW}|(?:insufficient|not\\s+enough)\\s+${MORE_TO_KNOW}|${MORE_TO_KNOW}\\s+insuficientes?|(?:no\\s+(?:tengo|tenemos|hay)|sin)\\s+${MORE_TO_KNOW}\\s+suficientes?` +
-		`|(?:cannot|can['’]t|unable\\s+to|not\\s+able\\s+to|no\\s+(?:puedo|podemos|pude|es\\s+posible))\\s+(?:confirm|guarantee|garantiz|asegur|conclu|determin|establish|afirm)\\p{L}*)(?!\\p{L})` +
-		`|^[^\\p{L}\\n]*(?:bloquead[oa]|blocked)[^\\p{L}\\n]*$`,
-	"imu",
-);
-const COUNTED: Readonly<Record<string, number>> = { un: 1, uno: 1, una: 1, one: 1, dos: 2, two: 2, tres: 3, three: 3, cuatro: 4, four: 4, cinco: 5, five: 5, seis: 6, six: 6, siete: 7, seven: 7, ocho: 8, eight: 8, nueve: 9, nine: 9, diez: 10, ten: 10, once: 11, eleven: 11, doce: 12, twelve: 12 };
-const A_NUMBER = `(\\d{1,4}|${Object.keys(COUNTED).join("|")})`;
-const LOOKED = "(?:revis|review|audit|le[ií]|read|check|mir|inspec|examin|cubr|cover|analiz|analy[sz]|comprob|verific|verifi)\\p{L}*";
-/** "Revisé 3 de 7", "reviewed three of the seven files", "3/7 archivos". Of what the code does, "the parser accepts 3 of 7", it is not. */
-const SHARE = new RegExp(`(?:^[^\\p{L}\\d\\n]*|(?<!\\p{L})${LOOKED}[\\s:*_(-]+(?:(?!(?:que|that)(?!\\p{L}))\\p{L}+[\\s:*_(-]+){0,3}?)${A_NUMBER}\\s*(?:\\/|\\s(?:de|of|out\\s+of)\\s)\\s*(?:(?:los|las|the)\\s+)?${A_NUMBER}(?![\\p{L}\\d])`, "gimu");
-const PERCENT = new RegExp(`(?<!\\p{L})${LOOKED}[\\s:*_(-]+(?:\\p{L}+\\s+){0,3}?\\d{1,2}(?:[.,]\\d+)?\\s*%`, "iu");
-const ONLY_SO_MANY = new RegExp(`(?<!\\p{L})(?:s[oó]lo|[uú]nicamente|only|just)\\s+(?:\\p{L}+\\s+){0,2}?${A_NUMBER}\\s+(?:\\p{L}+\\s+){0,3}?${LOOKED}`, "iu");
-const sawSome = (text: string): boolean => {
-	const value = (word: string): number => COUNTED[word.toLowerCase()] ?? Number(word);
-	return PERCENT.test(text) || ONLY_SO_MANY.test(text) || [...text.matchAll(SHARE)].some((match) => value(match[1]!) < value(match[2]!));
-};
-
-/** That there is nothing to do: "no se requieren cambios", "no changes required". It takes nothing from the verdict. */
-const NOTHING_TO_DO = /(?<!\p{L})(?:no|not|sin|without|\p{L}{1,8}n['’]t)\s+(?:(?:se|hace|hacen|recomiendo|recomendamos|recommend|propongo|further|more|additional|any|m[aá]s|requier\p{L}*|necesit\p{L}*|falta|need\p{L}*|requir\p{L}*|other|otros?|ning[uú]n\p{L}*)\s+){0,4}(?:cambios?|arreglos?|correcci[oó]n(?:es)?|acci[oó]n(?:es)?|changes?|fix(?:es)?|actions?|work)(?:\s+(?:is|are|was|were))?(?:\s+(?:needed|required|requested|necessary|necesari[oa]s?))?(?!\p{L})/giu;
-/** How a review is said to have gone well. Any other state of it is not known to be good. */
-const WENT_WELL = /^(?:complet|termin|acab|finaliz|conclu|finish|end|aprob|approv|pass|pas[oó]|super|cerr|clos|realiz|hech|solicit|request|confirm|encontr|detect|hall|observ|identific|cubri|cover|review|revis|verific|comprob|report|perform|conduct|resultado|result|estado|need|indeed|merec)/iu;
-const A_STATE = "(?:se\\s+(?:ha\\s+|han\\s+)?(\\p{L}+)|(\\p{L}+(?:[ai]d[oa]s?|ó|ed)))";
-// Of this review: "el código registra la auditoría bloqueada" is of the code, so few words may come before.
-const OPENS_WITH = "^[^\\p{L}]*(?:\\p{L}+[^\\p{L}]+){0,3}?";
-const STATE_AFTER = new RegExp(`${OPENS_WITH}${REVIEW_NOUN}[\\s:*_—–-]+(?:(?!(?:de|del|of|que|that|by|por|para|for)(?!\\p{L}))\\p{L}+\\s+){0,2}?${A_STATE}(?!\\p{L})`, "giu");
-const STATE_BEFORE = new RegExp(`${OPENS_WITH}${A_STATE}\\s+(?:(?:la|el|the|esta|este|this|mi|my)\\s+)?${REVIEW_NOUN}(?!\\p{L})`, "giu");
-/** The auditor denying something of their own, besides having found or touched nothing: "no doy el visto bueno", "I would not merge". */
-const I_DENY = new RegExp(
-	"(?<!\\p{L})(?:(?:no|nunca|tampoco|ni)\\s+(?:(?:me|lo|la|los|las|le|les|nos|te|se)\\s+)*(?!(?:s[oó]lo|todo|como|cuando|cambio|mismo|dio|hizo|hubo|pudo|tuvo|vino|puso|quiso|supo|estuvo|dijo|trajo|otro|tanto|uno|cero|(?:encontr|detect|hall|observ|identific|apreci|modifi|cambi|to[cq]|edit|escrib|cre[eé])\\p{L}*)(?!\\p{L}))(?:he|hemos|puedo|pude|tuve|supe|pudimos|\\p{L}+(?:o|oy|é|í|amos|emos|imos))" +
-		"|(?:i|we)(?:['’]\\p{L}+)?\\s+(?:\\p{L}+\\s+){0,2}?(?:not|never|cannot|\\p{L}{1,8}n['’]t)(?!\\s+(?:find|found|identif|detect|spot|notice|chang|modif|touch|edit)))(?!\\p{L})",
-	"iu",
-);
-/** Against delivering it, or that it is not right. Read from the text as it is written. */
-const AGAINST_IT = new RegExp(
-	"(?<!\\p{L})(?:(?:no|not|never|nunca|tampoco|cannot|\\p{L}{1,8}n['’]t)\\s+(?:\\p{L}+\\s+){0,3}?(?:merge|ship|release|deploy|land|publish|publicar\\p{L}*|publi(?:que|ques|quen|quemos|co|camos)|fusion(?:ar|es|en|e)\\p{L}*|integr(?:ar|es|en|e)\\p{L}*|desplegar\\p{L}*|despliegu\\p{L}*|entregar\\p{L}*|entregu\\p{L}*|visto\\s+bueno|luz\\s+verde|green\\s+light|sign\\s*-?off|correct[oa]?s?|funciona\\p{L}*|sirven?|works?|working|safe|segur[oa]s?|sure|certain|certeza|clar[oa]|clear|convencid[oa]|convinced|confident|confianza)" +
-		"|desaconsej\\p{L}*|(?:advise|recommend|recommended|advised|vote)\\s+against|en\\s+contra\\s+de|unsure|uncertain)(?!\\p{L})",
-	"iu",
-);
-/** Doubt, little care or a judgement against it, unless it is denied: "sin dudas", "no tengo reservas". */
-const DOUBTS = /(?<!\p{L})(?:no\s+(?:me|nos)\s+\p{L}+|provisional\p{L}*|a\s+mitad|halfway|half\s+way|otra\s+(?:revisi[oó]n|vuelta|pasada)|another\s+(?:review|look|pass)|second\s+look|dud[ao]s?|dudos[oa]s?|doubts?|doubtful|concerns|reservas|reservations|rechazo|rechazamos|rechazar[ií]\p{L}*|(?:i|we)\s+(?:would\s+)?reject|opongo|oponemos|oppose|opposed|object\s+to|early|prematur\p{L}*|antes\s+de\s+(?:tiempo|(?:complet|termin|acab|conclu|finaliz)\p{L}*)|before\s+(?:complet|finish|conclud|the\s+end)\p{L}*|(?:s[oó]lo|[uú]nicamente|only|just)\s+(?:\p{L}+\s+){1,3}(?:revisar|mirar|leer|comprobar|verificar|auditar|review|check|read|audit)|(?:reviewed|checked|audited|revis[ée]|mir[ée]|le[ií]|comprob[ée])\s+(?:s[oó]lo|[uú]nicamente|only|just)|rehac\p{L}*|redo|mal|wrong|incorrect\p{L}*|rot[oa]s?|broken|rompen?|breaks?|por\s+encima|superficial\p{L}*|skim\p{L}*|convenc\p{L}*|(?:se\s+)?(?:agot|acab)\p{L}*\s+(?:el|la|los)\s+(?:tiempo|contexto|l[ií]mite|tokens?)|(?:time|context|tokens?)\s+ran\s+out|(?:time|token|context)\s+limit|quedan?\s+(?:\p{L}+\s+){0,3}?por|(?:hay|habr[ií]a)\s+que\s+(?:correg|arregl|cambi)\p{L}*|(?:must|should|needs?\s+to)\s+be\s+(?:fixed|changed|corrected|redone)|hold\s+(?:off|the\s+(?:release|merge))|conf[ií]o\s+poco|(?:low|little|poor)\s+confidence|(?:baja|poca|escasa)\s+confianza)(?!\p{L})/iu;
-/** The auditor speaking of what they did, and the acts of a review. Any other thing they say of themselves is not known to be good. */
-const FIRST_PERSON = /(?<!\p{L})(?:i|we|my|our|yo|me|mi|mis|nos|he|hemos|tuve|tengo|pude|puedo|hice|fui|puse|vi|veo|quise|estoy|(?!(?:qu|porqu|caf|as|aqu|ah|all)[éí](?!\p{L}))\p{L}{2,}(?:é|í|amos|emos))(?!\p{L})/iu;
-const REVIEWS = /(?<!\p{L})(?:revis|le[ií]|comprob|comprueb|verifi|ejecut|prob|segu|sigo|contrast|confirm|compil|compar|termin|complet|recorr|anali[cz]|examin|inspec|mir|audit|encontr|detect|traz|trac|review|read|check|ran|run|test|follow|finish|walk|went|found|find|approv|aprueb|modif|toqu|toc|touch|chang)\p{L}*/iu;
-/** A judgement of the work with no subject of the code: "needs another look", "es una primera pasada". Known to be good or not clean. */
-const JUDGES = /^[^\p{L}]*(?:es|son|esto|hay|algo|necesita|conviene|parece|falta|something|needs?|seems?|treat|consider|there|(?:this|it|that)\s+(?:is|needs?|looks?|seems?|feels?|should|must|still|may|might|could))(?!\p{L})/iu;
-const GOOD = /(?<!\p{L})(?:(?:correct|esperad|expect|good|funciona|cumple|match|complet|clean|limpi|aprob|approv)\p{L}*|bien|fine|works?|pasan?|pass(?:es|ed)?|apt[oa]s?|list[oa]s?|ready)(?!\p{L})/iu;
-/** Whether something the auditor says of the review or of the work is not known to be good. What is not understood is not clean. */
-const leavesDoubt = (text: string): boolean => {
-	const states = (rule: RegExp, sentence: string): boolean => [...sentence.matchAll(rule)].some((match) => !WENT_WELL.test(match[1] ?? match[2] ?? ""));
-	return text.split(/[;\r\n]+|(?<![.!?])[.!?]+(?=\s|$)/).some((sentence) => {
-		const said = sentence.replace(NOTHING_AMISS, "·");
-		return AGAINST_IT.test(sentence) || DOUBTS.test(said) || I_DENY.test(said) || (FIRST_PERSON.test(said) && !REVIEWS.test(said) && !GOOD.test(said) && !said.includes("·")) || (JUDGES.test(said) && !GOOD.test(said)) || states(STATE_AFTER, said) || states(STATE_BEFORE, said);
-	});
-};
-
-/** Whether an audit is evidence that the work is right: no problem reported, said so in words, and nothing left unseen. */
-export function saysClean(text: string): boolean {
-	const judged = text.replace(NOTHING_TO_DO, "·");
-	return countDefects(text) === 0 && !reviewDenied(judged) && !LEFT_OPEN.test(judged) && !leavesDoubt(judged) && !sawSome(text) && !unreadFinding(text) && !UNSEEN.test(text) && !NEGATIVE_VERDICT.test(text) && text.split(/\r?\n|(?<=[.!?])[ \t](?=\S)/).some((line) => CLEAN.test(line.replace(LEAD, "")));
-}
-
 /** An audit that says it could not be done, at the start of a line: a review may also speak of blocked audits. */
 const BLOCKED = /^(?:(?:verdict|veredicto)\W+)?(?:the |la )?(?:auditoría|auditoria|revisión|audit|review)(?:\s+(?:está|queda|is|was))?\s+(?:bloqueada|blocked)(?!\p{L})/iu;
 const NO_EVIDENCE = /evidencia suficiente para (?:emitir|dar|concluir)|(?:insufficient|not enough) evidence (?:to|for a) (?:verdict|give|reach|issue|conclude)/iu;
 const saysBlocked = (text: string): boolean => NO_EVIDENCE.test(text) || text.split(/\r?\n/).some((line) => BLOCKED.test(line.replace(LEAD, "")));
 
 /**
- * How an audit of changes ends when it reviewed all of them and found nothing. PODA asks for this line word by word and takes no other:
- * what a reviewer means with words of their own is a guess, and a guess does not verify work.
+ * The whole answer of an audit of changes that reviewed all of them and found nothing. PODA asks for this line word by word and takes no
+ * other, nor this one with more beside it: "the login does not work" and this line may come together, and telling a summary from an
+ * objection is a guess. A guess does not verify work: who asked reads what it says.
  */
 export const AUDIT_COMPLETE = "Audit complete: everything reviewed, no problems found.";
-/** "No other issues found": there was one, whatever shape it was told in. */
-const BESIDES = new RegExp(`(?<!\\p{L})(?:no|not|sin|without|ning[uú]n\\p{L}*|\\p{L}{1,8}n['’]t)\\s+(?:\\p{L}+\\s+){0,2}?(?:other|others|further|additional|more|otr[oa]s?|m[aá]s)\\s+(?:${FINDING_NOUN})(?!\\p{L})`, "iu");
-/** The text without that line, or null when it does not end with it. */
-function declaredComplete(text: string): string | null {
-	const lines = text.trimEnd().split(/\r?\n/);
-	// Markdown may stress it. Quoted, listed or as code it may be what they were asked to say and do not: "I cannot write: > …".
-	// A line with four spaces or a tab before it, or after a fence left open, is code too.
-	const last = (lines.pop() ?? "").trimEnd().replace(/^ {1,3}(?=\S)/, "");
-	if (lines.filter((line) => /^ {0,3}(?:```|~~~)/.test(line)).length % 2 === 1) return null;
-	return ["", "*", "**", "***", "_", "__"].some((mark) => last === `${mark}${AUDIT_COMPLETE}${mark}`) ? lines.join("\n") : null;
-}
+/** Whether an answer is that line and nothing else. Markdown may stress it; quoted, listed or as code it may be what they were asked to say and do not. */
+const declaredComplete = (text: string): boolean => ["", "*", "**", "***", "_", "__"].some((mark) => text.trim() === `${mark}${AUDIT_COMPLETE}${mark}`);
 
 /** Verdicts that say nothing of whether the work is right. */
 const UNPROVEN: ReadonlySet<PodaAuditVerdict> = new Set<PodaAuditVerdict>(["partial", "inconclusive", "blocked"]);
@@ -470,15 +279,13 @@ export const isConclusiveAudit = (
 /**
  * What came of an audit, for the record. `coverage` is how much of the changes PODA gave it, or null when it was not about
  * changes: of those only a block is said, because nothing else can be told. Only `clean` may verify work, and only the line that PODA
- * asked for, at the end, makes it so.
+ * asked for, alone, makes it so.
  */
 export function auditVerdict(text: string, finished: boolean, coverage: "full" | "partial" | "none" | null): PodaAuditVerdict | null {
 	if (countDefects(text) > 0) return coverage === null ? null : "defects";
 	if (saysBlocked(text)) return "blocked";
 	if (coverage === null) return null;
-	const said = declaredComplete(text);
-	// What comes before the line may still take it back.
-	if (!finished || coverage === "none" || said === null || BESIDES.test(said) || !saysClean(`${said}\nNo problems found.`)) return "inconclusive";
+	if (!finished || coverage === "none" || !declaredComplete(text)) return "inconclusive";
 	return coverage === "full" ? "clean" : "partial";
 }
 
@@ -753,12 +560,12 @@ export function unownedProblems(records: readonly PodaDelegationRecord[]): { rea
 export function reviewedRuns(history: readonly PodaDelegationRecord[], parent: string | null | undefined, startedMs: number, shown: readonly string[]): string[] {
 	const screen = screenOf(parent);
 	if (!screen || shown.length === 0) return [];
-	const files = new Set(shown.map(pathKey));
+	const files = new Set(shown.map(normFile));
 	return history.flatMap((record) => {
 		const at = Date.parse(record.at);
 		if (record.kind !== "run" || !record.runId || record.wrote !== true || !record.changed?.length || screenOf(record.parent) !== screen) return [];
 		if (!(at <= startedMs && startedMs - at <= AUDIT_LINK_MS) || !["finished", "incomplete"].includes(outcomeOf(record))) return [];
-		return record.changed.every((path) => files.has(pathKey(path))) ? [record.runId] : [];
+		return record.changed.every((path) => files.has(normFile(path))) ? [record.runId] : [];
 	});
 }
 
@@ -768,6 +575,8 @@ export const judgedByAudit = (record: PodaDelegationRecord): string[] => [...(re
 export interface EvidenceStageOptions {
 	/** Content hashes now, by project-relative path, to tell whether evidence is still current. */
 	readonly currentHashes?: Readonly<Record<string, string>>;
+	/** The project those hashes belong to: they say nothing of records of another project. */
+	readonly project?: string;
 	/** Task events, for test events with scope and revision saved by `idu_do`. */
 	readonly events?: readonly { readonly type: string; readonly at: string; readonly data: Readonly<Record<string, unknown>> }[];
 }
@@ -797,7 +606,7 @@ export const TEST_SCRIPT_RE = /(?:^|[:_.-])tests?(?:$|[:_.-])/i;
 export const isTestName = (name: unknown): name is string => typeof name === "string" && TEST_SCRIPT_RE.test(name);
 const testMissing = (all: readonly string[], covered: ReadonlySet<string>): string[] => all.filter((file) => !covered.has(file));
 /** Files named in a test scope or evidence list, normalized for comparison. */
-export const normFile = (path: string): string => pathKey(path.trim().replace(/\\/g, "/"));
+export const normFile = (path: string): string => fileKey(path);
 
 export function hashOf(map: Readonly<Record<string, string>> | undefined, file: string): string | undefined {
 	if (!map) return undefined;
@@ -838,7 +647,7 @@ export interface TestCheck {
 }
 
 /** The one reader of test evidence: both direct ledger records and task test events, passed and failed. */
-export function testChecksOf(records: readonly PodaDelegationRecord[], events: EvidenceStageOptions["events"] = []): TestCheck[] {
+export function testChecksOf(records: readonly PodaDelegationRecord[], events: EvidenceStageOptions["events"] = [], project?: string): TestCheck[] {
 	const checks: TestCheck[] = [];
 	for (const record of records) {
 		if (record.kind !== "direct" || record.direct !== "test" || typeof record.ok !== "boolean" || !isTestName(record.testName)) continue;
@@ -849,7 +658,7 @@ export function testChecksOf(records: readonly PodaDelegationRecord[], events: E
 		const result = (event.data?.result ?? {}) as Record<string, unknown>;
 		if (typeof result.ok !== "boolean" || !isTestName(result.name)) continue;
 		const at = typeof result.at === "string" ? result.at : event.at;
-		checks.push({ at, ok: result.ok, name: result.name, scope: parseScopeFiles(Array.isArray(result.files) && result.files.length > 0 ? result.files : result.scope, result.name), revision: (result.revision ?? result.hashes) as Readonly<Record<string, string>> | undefined });
+		checks.push({ at, ok: result.ok, name: result.name, scope: parseScopeFiles(Array.isArray(result.files) && result.files.length > 0 ? result.files : result.scope, result.name), revision: (result.revision ?? result.hashes) as Readonly<Record<string, string>> | undefined, ...(project ? { project } : {}) });
 	}
 	return checks.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 }
@@ -917,6 +726,9 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 	const corrected = new Set([...correctedRuns(history)].map((record) => record.runId));
 	/** Records before `project` existed do not say it: only two that do can be told apart. */
 	const sameProject = (a: { readonly project?: string }, b: { readonly project?: string } | undefined): boolean => !a.project || !b?.project || a.project === b.project;
+	/** `currentHashes` are of one project: they only speak of records of that project or of those that do not say which one. */
+	const appliesNow = (...records: readonly ({ readonly project?: string } | undefined)[]): boolean =>
+		!options.project || records.every((record) => !record?.project || record.project === options.project);
 	const lateChange = (file: string, atMs: number, own?: PodaDelegationRecord): PodaDelegationRecord | null => {
 		const want = normFile(file);
 		for (const record of history) {
@@ -931,11 +743,12 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 		}
 		return null;
 	};
-	const current = (file: string, atMs: number, hashes: Readonly<Record<string, string>> | undefined, own?: PodaDelegationRecord): { readonly ok: boolean; readonly expired: boolean } => {
+	const current = (file: string, atMs: number, hashes: Readonly<Record<string, string>> | undefined, own?: PodaDelegationRecord, source?: { readonly project?: string }): { readonly ok: boolean; readonly expired: boolean } => {
 		const stored = hashOf(hashes, file);
-		const now = options.currentHashes ? hashOf(options.currentHashes, file) : undefined;
+		const nowMap = options.currentHashes && appliesNow(own, source) ? options.currentHashes : undefined;
+		const now = nowMap ? hashOf(nowMap, file) : undefined;
 		if (stored !== undefined) {
-			if (options.currentHashes && now !== stored) return { ok: false, expired: true };
+			if (nowMap && now !== stored) return { ok: false, expired: true };
 			if (lateChange(file, atMs, own)) return { ok: false, expired: true };
 			return { ok: true, expired: false };
 		}
@@ -943,7 +756,8 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 		if (lateChange(file, atMs, own)) return { ok: false, expired: true };
 		return { ok: true, expired: false };
 	};
-	const allTests = testChecksOf(history, options.events);
+	// The events are of a task of this project: what they say of a file is not said of the one of another.
+	const allTests = testChecksOf(history, options.events, options.project);
 	const out = new Map<string, RunStageInfo>();
 	for (const run of runs) {
 		const runId = run.runId;
@@ -978,7 +792,7 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 				const fail = activeFailures[index]!;
 				// `test:unit` says nothing of what failed in `test:e2e`.
 				if (fail.name !== test.name || !testScopeIncludes(scope, fail.scope)) continue;
-				const read = { left: run.fileHashes, current: options.currentHashes };
+				const read = { left: run.fileHashes, current: appliesNow(run, test) ? options.currentHashes : undefined };
 				// An unintelligible failure scope is as broad as the whole project.
 				const failScope = fail.scope.includes(UNKNOWN_SCOPE) ? [] : fail.scope;
 				// What failed on the whole project failed with these files as they were: the one that passes has to have seen them too.
@@ -995,7 +809,8 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 			for (const file of test.scope.length === 0 || test.scope.includes(UNKNOWN_SCOPE) ? changed : changed.filter((one) => test.scope.includes(one))) {
 				const testHash = hashOf(test.revision, file);
 				if (testHash === undefined || testHash === "unknown") continue;
-				const now = options.currentHashes ? hashOf(options.currentHashes, file) : undefined;
+				const nowMap = options.currentHashes && appliesNow(run, test) ? options.currentHashes : undefined;
+				const now = nowMap ? hashOf(nowMap, file) : undefined;
 				if (now !== undefined && now !== "unknown") {
 					if (testHash !== now) return false;
 					continue;
@@ -1024,10 +839,10 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 				const testHash = hashOf(test.revision, file);
 				// Without the run's own fingerprint the test can prove the file is tested, never that it verified this run's content.
 				// Nor with one that is the same and does not tell two contents apart.
-				if (left === undefined || (left === testHash && !testHashProves(testHash, left))) return { file, ...current(file, Date.parse(test.at), test.revision, run), unproved: true };
+				if (left === undefined || (left === testHash && !testHashProves(testHash, left))) return { file, ...current(file, Date.parse(test.at), test.revision, run, test), unproved: true };
 				if (!testHashProves(testHash, left)) return { file, ok: false, expired: true, unproved: false };
 				// It ran on another content than the one this run left: it proves that one.
-				return left !== testHash ? { file, ok: false, expired: true, unproved: false } : { file, ...current(file, Date.parse(test.at), test.revision, run), unproved: false };
+				return left !== testHash ? { file, ok: false, expired: true, unproved: false } : { file, ...current(file, Date.parse(test.at), test.revision, run, test), unproved: false };
 			});
 			const bad = checked.filter((item) => !item.ok);
 			if (checked.length > 0 && bad.length === checked.length) continue;
@@ -1080,7 +895,7 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 				// It read another content than the one this run left: it proves that one, not this run.
 				return left !== undefined && hashOf(read, file) !== undefined && left !== hashOf(read, file)
 					? { file, ok: false, expired: true }
-					: { file, ...current(file, since, read, run) };
+					: { file, ...current(file, since, read, run, audit) };
 			});
 			auditGroups += 1;
 			for (const item of checked) {
@@ -1929,6 +1744,8 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 	const repeats = held.filter((record) => record.labels.includes("repeat")).length;
 	const recalls = held.filter((record) => record.labels.includes("recall")).length;
 	const audits = lately.filter((record) => isConclusiveAudit(record) && (record.audited || record.attributed || record.unattributed || record.orchestrator));
+	const auditsWithEvidence = audits.filter((record) => record.evidence !== undefined).length;
+	const auditsWithoutEvidence = audits.length - auditsWithEvidence;
 	const unowned = unownedProblems(audits);
 	const fromOrchestrator = unowned.orchestrator;
 	// Several audits of the same work count the most any one of them found, as for each agent.
@@ -1946,6 +1763,7 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 		`· ${count("rerouted")} pasaron a otro agente porque el elegido no tenía cuota o estaba bloqueado.`,
 		`· ${count("overconsumed")} gastaron ${OVERCONSUMED_RATIO} veces o más de lo usual en su rol (pellizco): se anota, no cuenta contra el agente.`,
 		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found + unattributedFound + fromOrchestrator} problemas${unattributedFound ? `, ${unattributedFound} sin atribuir` : ""}${fromOrchestrator ? `, ${fromOrchestrator} del orquestador` : ""}; ${verified} trabajos quedaron verificados.`,
+		...(audits.length ? [`· ${auditsWithEvidence} auditorías con evidencia registrada y ${auditsWithoutEvidence} anteriores sin ella: las segundas no pueden verificarse a posteriori.`] : []),
 		...(unproven.length ? [`· ${unproven.length} auditorías no prueban nada: ${unproven.length - notStartedAudits} bloqueadas, inconclusas o parciales y ${notStartedAudits} que no se lanzaron porque PODA no podía darles los cambios.`] : []),
 		`· ${corrections.size} veces dijiste que el resultado de un turno estaba mal; ${blamed} se pudieron atribuir a un agente.`,
 	];

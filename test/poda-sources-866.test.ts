@@ -569,10 +569,12 @@ test("A02: a withdrawn source is recognized however it is written, and one with 
 		"owner\tacme\trepo\tlib",
 	]) assert.equal(answered(answer), "github:acme/lib", JSON.stringify(answer));
 	for (const answer of ["acme/library, acme/lib-tools and acme/lib_x", "other/demo README", "acme makes a lib", "", { content: [] }]) assert.equal(answered(answer), null);
-	for (const piece of ["acme/lib", "%2F", "../", "a/", "/", "\\", "\\n", " ", " /", "\n", "=", "_", ".", "&", "a,", "\u001b[", "<", "<a", "*", "\\u005c", "_a"]) {
+	for (const piece of ["acme/lib", "%ff ", "](", "][", "&amp;", "%2F", "../", "a/", "/", "\\", "\\n", " ", " /", "\n", "=", "_", ".", "&", "a,", "\u001b[", "<", "<a", "*", "\\u005c", "_a"]) {
 		const started = performance.now();
-		asked({ q: `${piece.repeat(Math.ceil(200_000 / piece.length))}x` });
-		answered(`${piece.repeat(Math.ceil(200_000 / piece.length))}x`);
+		for (const before of ["", "a"]) {
+			asked({ q: `${before}${piece.repeat(Math.ceil(200_000 / piece.length))}x` });
+			answered(`${before}${piece.repeat(Math.ceil(200_000 / piece.length))}x`);
+		}
 		assert.ok(performance.now() - started < 2_000, piece);
 	}
 });
@@ -586,6 +588,8 @@ test("A02: any name of a repository is recognized in every usual shape, and none
 		(o, r) => `${o} /\n        ${r}`, (o, r) => `${o}\\/${r}`, (o, r) => `${o}&#x2F;${r}`, (o, r) => JSON.stringify({ text: `See\n${o}/${r}\nend` }), (o, r) => JSON.stringify(JSON.stringify({ text: `See\n${o}/${r}\nend` })), (o, r) => `"\\u003e${o}/${r}\\u003c"`, (o, r) => `\u001b[32m${o}/${r}\u001b[0m`,
 		(o, r) => `- ${o}/**${r}**`, (o, r) => `- **${o}**/${r}`, (o, r) => `${o}/_${r}_`, (o, r) => `_${o}_/${r}`, (o, r) => `${o}/\`${r}\``, (o, r) => `${o}/[${r}](https://example.com)`, (o, r) => `<a href="/x">${o}</a> / <strong>${r}</strong>`, (o, r) => JSON.stringify({ text: `- ${o}/**${r}**` }),
 		(o, r) => `OWNER  REPO  STARS\n${o}   ${r}   12`, (o, r) => `owner:      ${o}\nrepo:       ${r}`, (o, r) => `owner:   ${o}   repo:   ${r}`, (o, r) => JSON.stringify(JSON.stringify({ owner: o, repo: r }, null, 2)), (o, r) => JSON.stringify({ text: `owner=${o}\nrepo=${r}` }),
+		(o, r) => `[${o}](https://example.com)/${r}`, (o, r) => `[${o}](https://example.com/orgs/42) / **${r}**`, (o, r) => `[${o}][org]/${r}`, (o, r) => `${o}/<mark>${r}</mark>`, (o, r) => `${o} / <a class="${"c".repeat(400)}" href="/p/42">${r}</a>`,
+		(o, r) => `${o}&#047;${r}`, (o, r) => `&lt;b&gt;${o}&lt;/b&gt;/${r}`, (o, r) => JSON.stringify({ text: `p1\f${o}/${r}\b` }),
 	];
 	const repos = ["lib", "_lib", "lib_", "lib.js", ".github", "my-lib", "l"];
 	for (const repo of repos) {
@@ -610,6 +614,38 @@ test("A02: a withdrawn file is recognized in JSON inside a text, whatever letter
 		}
 		for (const other of [`${path}.bak`, path.replace(".txt", "2.txt"), path.replace(".txt", "")]) assert.equal(withdrawnInAnswer(off, JSON.stringify({ text: `Found:\n${other}` })), null, other);
 	}
+});
+
+test("A02: a withdrawn file or repository is recognized as documents show it, and what only ends like it is another", () => {
+	const off = (scope: string) => ({ authorizations: [{ ...granted(scope), revokedAt: "2026-12-02T00:00:00.000Z" }] });
+	const both = (scope: string, said: unknown) => [withdrawnInAnswer(off(scope), said), withdrawnIn(off(scope), { q: said }, folderStub)];
+	for (const [path, shown] of [["C:\\notas\\nuevo.txt", (one: string) => `C:\\notas\\${one}`], ["/home/ana/notas/nuevo.txt", (one: string) => `/home/ana/notas/${one}`]] as const) {
+		const scope = fileScope(path);
+		const folder = path.replace(/[\\/]nuevo\.txt$/, "");
+		for (const said of [shown("**nuevo.txt**"), shown("<b>nuevo.txt</b>"), shown("<mark>nuevo</mark>.txt"), shown("`nuevo.txt`"), shown("nuevo\\.txt"), path.replace(/\\/g, "&#92;"), { directory: folder, file: "nuevo.txt" }, `| ${folder} | nuevo.txt |`, JSON.stringify({ folder, name: "nuevo.txt" })]) assert.deepEqual(both(scope, said), [scope, scope], JSON.stringify(said));
+		// Another folder, inside or beside it, with a file of the same name.
+		for (const said of [{ directory: `${folder}/sub`, file: "nuevo.txt" }, { directory: `${folder}2`, file: "nuevo.txt" }, { directory: folder, file: "otro.txt" }]) assert.deepEqual(both(scope, said), [null, null], JSON.stringify(said));
+	}
+	for (const [repo, said] of [["acme/my_lib", "See acme/my\\_lib in docs"], ["acme/my-lib", "See acme/my\\-lib in docs"], ["acme/lib.js", "See acme/lib\\.js in docs"], ["acme/my-lib", "acme/my-<mark>lib</mark>"], ["acme/my-lib", "acme/my-**lib**"], ["acme/mylib", "acme/<em>my</em>lib"]] as const) assert.deepEqual(both(`github:${repo}`, said), [`github:${repo}`, `github:${repo}`], said);
+	for (const [repo, said] of [["acme/lib", "https://github.com/corp_acme/lib"], ["user/test", "src/auth_user/test/login.ts"], ["user/test", { query: "current_user unit_test" }]] as const) assert.deepEqual(both(`github:${repo}`, said), [null, null], JSON.stringify(said));
+});
+
+test("A02: while the task cannot be read, no server is asked and no agent is started", async (t) => {
+	const box = scene(t, { trabajo: ALIAS }, { user: `Investiga ${ENGRAM}` });
+	box.user("No uses Engram");
+	const read = box.tasks.getTask.bind(box.tasks);
+	let started = 0;
+	const port = { ...box.options.port, send: () => (started++, { cancel: () => {}, done: Promise.resolve({ ok: true, text: "listo", slot: "explore-1", harness: "pi", model: "m", sessionId: null, durationMs: 10, tokens: null, notes: [], runId: "IDU-L-1" }) }) };
+	const options: DelegateToolOptions = { ...box.options, port: port as never };
+	const ask = async (request: object) => (await callDelegateTool(request, options)).content[0]!.text;
+	Object.assign(box.tasks, { getTask: () => null });
+	assert.match(await ask({ armario: { server: "trabajo", tool: "leer", arguments: { id: 42 } } }), /cannot read now which sources/);
+	assert.match(await ask({ need: "Mira otra cosa del proyecto", agent: "explore-1" }), /^No agent was started: PODA cannot read this task now/);
+	assert.deepEqual([box.sent(), started], [[], 0]);
+	Object.assign(box.tasks, { getTask: read });
+	await ask({ need: "Mira otra cosa del proyecto", agent: "explore-1" });
+	assert.equal(started, 1, "read again, it starts");
+	await stopAllRuns(options);
 });
 
 test("A02: a memory may keep what was read of a withdrawn source: its answer is held back too", async () => {

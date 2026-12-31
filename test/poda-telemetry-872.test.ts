@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { WaitClock } from "../src/poda/terminal/agent-runs.js";
 import type { PodaDelegationRecord, PodaTurnRecord } from "../src/poda/terminal/delegations.js";
-import { attributeDefects, AUDIT_COMPLETE, auditVerdict as verdictAlone, countDefects, learningSummary, runStages, saysClean } from "../src/poda/terminal/learning.js";
+import { attributeDefects, AUDIT_COMPLETE, auditVerdict as verdictAlone, countDefects, learningSummary, runStages } from "../src/poda/terminal/learning.js";
 import { turnComparison, turnGroups } from "../src/poda/terminal/turn-compare.js";
 import { turnTotals, TurnUsageReader } from "../src/poda/terminal/turn-usage.js";
 
-/** Of a report that ends with the line of PODA: the rest of it may still take that back. */
+/** Of a report that ends with the line of PODA: whatever else it says, that line is not alone. */
 const auditVerdict = (text: string, finished: boolean, coverage: Parameters<typeof verdictAlone>[2]) => verdictAlone(`${text}\n${AUDIT_COMPLETE}`, finished, coverage);
 const NOW = Date.parse("2026-12-29T12:00:00.000Z");
 const at = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
@@ -33,7 +33,6 @@ test("872: real audit lines separated by a middle dot are counted, attributed, a
 		"4. **Baja · `src/a.ts:20` · leve.** Un nombre sin usar.",
 	].join("\n");
 	assert.equal(countDefects(text), 3, "Baja is still left out by design");
-	assert.equal(saysClean(text), false);
 	assert.equal(auditVerdict(text, true, "full"), "defects");
 	const first = work("work-1", { at: at(40), changed: ["src/a.ts"] });
 	const other = work("work-3", { at: at(40), changed: ["src/b.ts"] });
@@ -46,7 +45,7 @@ test("872: real audit lines separated by a middle dot are counted, attributed, a
 	assert.deepEqual([ambiguous.attributed, ambiguous.unattributed], [{}, 1]);
 });
 
-test("872: an audit whose findings the parser did not understand never verifies work, while 'none' stays clean", () => {
+test("872: an audit whose findings the parser did not understand never verifies work, and 'none' is no finding", () => {
 	const clean = "No problems found.";
 	for (const finding of [
 		"`src/a.ts:10` fuga de recursos — Alta",
@@ -56,15 +55,13 @@ test("872: an audit whose findings the parser did not understand never verifies 
 		"Severidad: crítica: fuga de recursos",
 	]) {
 		const text = `${finding}\n${clean}`;
-		assert.equal(saysClean(text), false, text);
 		assert.notEqual(auditVerdict(text, true, "full"), "clean", text);
 	}
 	assert.equal(countDefects("| Crítica | `src/a.ts:1` | fuga |"), 1);
-	assert.equal(saysClean("- High: none.\n## Critical (0)\nNo problems found."), true);
-	assert.equal(auditVerdict("- High: none.\n## Critical (0)\nNo problems found.", true, "full"), "clean");
+	assert.equal(countDefects("- High: none.\n## Critical (0)\nNo problems found."), 0);
 });
 
-test("audit-1: severity with content or a positive count is never clean, while none and zero stay clean", () => {
+test("audit-1: severity with content or a positive count is never clean, and none and zero are no findings", () => {
 	const clean = "No problems found.";
 	for (const finding of [
 		"[High] a.ts fails",
@@ -75,11 +72,9 @@ test("audit-1: severity with content or a positive count is never clean, while n
 		"**Resultado general: no apto para publicar.**",
 	]) {
 		const text = `${finding}\n${clean}`;
-		assert.equal(saysClean(text), false, text);
 		assert.notEqual(auditVerdict(text, true, "full"), "clean", text);
 	}
-	assert.equal(saysClean("- High: none.\n## Critical (0)\n| High | 0 |\nNo problems found."), true);
-	assert.equal(auditVerdict("- High: none.\n## Critical (0)\n| High | 0 |\nNo problems found.", true, "full"), "clean");
+	assert.equal(countDefects("- High: none.\n## Critical (0)\n| High | 0 |\nNo problems found."), 0);
 });
 
 test("872: /aprendizaje recognizes tested, audited and verified work, and rejects counterexamples", () => {
@@ -195,27 +190,16 @@ test("audit-2: explicit unread files prevent a clean verdict", () => {
 		"No issues found.\nThe tests were not run",
 		"Bug in src/auth.ts:42: permits auth bypass.\nNo other issues found.",
 	]) {
-		assert.equal(saysClean(text), false, text);
 		assert.notEqual(auditVerdict(text, true, "full"), "clean", text);
 	}
-	// What an audit says of the code is not what it left unseen, and a severity is a whole word.
-	for (const text of [
-		"Verified that a revoked grant cannot be reused.\nNo issues found.",
-		"Checked src/session-policy.ts: follows the specification.\nNo issues found.",
-		"El trabajo de src/remediations.ts es correcto.\nSin hallazgos.",
-		"[P2] none\nNo issues found.",
-	]) assert.equal(auditVerdict(text, true, "full"), "clean", text);
 });
 
 test("audit-2: priority findings are findings and unread finding shapes are never clean", () => {
 	const priority = "[P1] a.ts:1 broken\nNo other issues found.";
 	assert.equal(countDefects(priority), 1);
-	assert.equal(saysClean(priority), false);
 	assert.equal(auditVerdict(priority, true, "full"), "defects");
 	const lowPriority = "[P3] a.ts:1 typo\nNo problems found.";
-	assert.equal(saysClean(lowPriority), false, lowPriority);
 	assert.notEqual(auditVerdict(lowPriority, true, "full"), "clean", lowPriority);
 	const odd = "Prioridad: P2 — a.ts:1 broken\nNo problems found.";
-	assert.equal(saysClean(odd), false, odd);
 	assert.notEqual(auditVerdict(odd, true, "full"), "clean", odd);
 });

@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -204,6 +204,7 @@ test("integrity: three processes writing at once lose no event and repeat no num
 	const sb = sandbox(t);
 	const store = sb.open();
 	const id = store.startTask({ brief: "Tarea de varios procesos" }).task!.id;
+	// With the wait of a real task: while the lock passes from one to another, nobody gives up.
 	const code = `
 		const { filePodaTaskStore } = await import(${JSON.stringify(new URL("../src/poda/terminal/task-recovery.js", import.meta.url).href)});
 		const store = filePodaTaskStore(${JSON.stringify(sb.workDir)}, { root: ${JSON.stringify(sb.memRoot)} });
@@ -217,6 +218,60 @@ test("integrity: three processes writing at once lose no event and repeat no num
 	})));
 	assert.deepEqual(lost, [0, 0, 0]);
 	assert.deepEqual(seqs(store, id), Array.from({ length: 76 }, (_, i) => i + 1));
+});
+
+test("integrity: a lock that passes from one to another is waited for, and one that the same owner keeps is not", async (t) => {
+	const sb = sandbox(t);
+	const store = sb.open();
+	const id = store.startTask({ brief: "Tarea con cola" }).task!.id;
+	const lock = join(store.dir, "tasks.lock");
+	// Another process that is alive holds it for 2.5 s: as several owners in turns, or as only one.
+	const holding = async (turnMs: number, work: () => void): Promise<void> => {
+		const code = `
+			const { renameSync, rmSync, writeFileSync } = await import("node:fs");
+			const lock = ${JSON.stringify(lock)};
+			let turn = 0;
+			const take = () => { writeFileSync(lock, process.pid + ":owner-" + turn++); };
+			take();
+			const timer = setInterval(take, ${turnMs});
+			process.stdout.write("held");
+			setTimeout(() => { clearInterval(timer); rmSync(lock, { force: true, maxRetries: 20, retryDelay: 20 }); }, 2500);`;
+		const child = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+		const ended = new Promise((done) => child.once("exit", done));
+		await new Promise((held) => child.stdout.once("data", held));
+		work();
+		await ended;
+	};
+	await holding(300, () => assert.equal(store.appendEvent(id, "instruction", { text: "en cola" }).ok, true));
+	await holding(60_000, () => {
+		const stuck = store.appendEvent(id, "instruction", { text: "atascado" });
+		assert.deepEqual([stuck.ok, stuck.error, stuck.logged], [false, "task store lock busy", false]);
+	});
+	assert.deepEqual(store.getTask(id)!.instructions, ["en cola"]);
+	// Nor does one take its own while it is still at work.
+	let inner: { readonly ok: boolean } | null = null;
+	const nested: PodaTaskStore = sb.open({
+		lockWaitMs: 50,
+		appendFile: (path, content) => {
+			inner ??= nested.appendEvent(id, "instruction", { text: "dentro" });
+			appendFileSync(path, content);
+		},
+	});
+	assert.equal(nested.appendEvent(id, "instruction", { text: "fuera" }).ok, true);
+	assert.equal((inner as { readonly ok: boolean } | null)?.ok, false);
+	assert.deepEqual(store.getTask(id)!.instructions, ["en cola", "fuera"]);
+	// One that could not be let go is taken again by the next one here.
+	let refuse = true;
+	const kept = sb.open({
+		lockWaitMs: 300,
+		renameFile: (from, to) => {
+			if (refuse && to.includes(".release.")) throw Object.assign(new Error("held"), { code: "EPERM" });
+			renameSync(from, to);
+		},
+	});
+	assert.equal(kept.appendEvent(id, "instruction", { text: "sin soltar" }).ok, true);
+	refuse = false;
+	assert.equal(kept.appendEvent(id, "instruction", { text: "la siguiente" }).ok, true);
 });
 
 test("constraints: revoking one leaves the ones that only contain its text, and says so in the packet", (t) => {

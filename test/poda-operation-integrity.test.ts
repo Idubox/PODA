@@ -510,4 +510,15 @@ test("m: a clean audit verifies the task only when its evidence covers the task'
 	const verifiedEvents = store.readEvents(task.id).filter((event) => event.type === "verified");
 	assert.equal(verifiedEvents.length, 1);
 	assert.deepEqual([...(verifiedEvents[0]!.data.files as string[])].sort(), ["a.ts", "b.ts"]);
+	// What a writer that failed left is not known: a clean audit of the rest does not verify the task.
+	assert.equal(store.appendEvent(task.id, "op_update", { op: { id: "roto", label: "work-1: x", kind: "agent", state: "failed", writes: true, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() } }).ok, true);
+	await callDelegateTool({ need: "audita otra vez los cambios de IDU-work-1-1", agent: "audit-1", files: ["a.ts", "b.ts"] }, options);
+	const count = (type: string): number => store.readEvents(task.id).filter((event) => (event.type as string) === type).length;
+	assert.equal(count("verified"), 1);
+	assert.equal(store.readEvents(task.id).filter((event) => (event.type as string) === "audit").at(-1)!.data.unknownChanges, true);
+	// Nor is there anything to verify of a task that changed nothing, however clean the audit of what was there.
+	const other = seeded(dir, folder(t));
+	await callDelegateTool({ need: "audita los cambios de IDU-work-1-1 una vez más", agent: "audit-1", files: ["a.ts", "b.ts"] }, { ...options, taskId: other.task.id, taskStore: other.store });
+	assert.equal(records.at(-1)!.clean, true);
+	assert.notEqual(other.store.getTask(other.task.id)!.evidence, "verified");
 });
