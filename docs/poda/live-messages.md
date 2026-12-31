@@ -324,3 +324,35 @@ todo Claude pasó por el endpoint falso local. No se probó la ejecución real d
 (sólo sus ayudas/esquemas/OpenAPI), ni otros sistemas operativos, ni cargas concurrentes de varias
 pestañas. Las etiquetas **Documentado** y **Supuesto** de la tabla indican exactamente hasta dónde llega
 cada afirmación.
+
+---
+
+## Incidente real en Antigravity (2026-12-27) y corrección
+
+### Reconstrucción forense comprobada
+- **Turno**: `T+0 s` (`T+0 s`) → `step_index: 803` (`T+402 s`, fin ~`T+420 s`), pantalla `bbbbbbbb`, turno 1. Sin reinicio ni caída intermedia (`step_index: 739`–`803` continuo).
+- **Supuesto «reinicio del servidor»**: `orchestrator.ts` abre un proceso `agy-acp-bridge.js` + `agy acp --stdio` nuevo **por cada turno** y ejecuta `session/load`; `agy acp` emite `[Notice] All your subagents and background tasks have been stopped due to server restart` al inicio de **todos** los turnos (`T+0 s`, `T+538 s`, `T+1296 s`). Esa notificación **no** fue la causa de `entrega sin confirmar`.
+- **Ambos recibos correspondían a los mensajes originales** (verificado en `transcript.jsonl`):
+  - Mensaje 1 (pregunta sobre agente para Dracula/Borg): tomado en `step_index: 771` (`T+141 s`–`T+151 s`), con su recibo, devuelto al modelo en `step_index: 772` (`T+151 s`).
+  - Mensaje 2 (una ampliación del encargo): tomado en `step_index: 777` (`T+182 s`–`T+201 s`), con su recibo, devuelto al modelo en `step_index: 778` (`T+201 s`).
+  - **No recuperable**: el milisegundo exacto en que el usuario pulsó Enter o en que se escribió el `.json`, porque `PodaTurnOutbox.withdraw()` borra el directorio `inbox-<pid>-<hex>` al final del turno.
+- **Causa raíz comprobada (ocurre en cada turno de Antigravity, sin necesidad de reinicio)**:
+  1. `src/poda/terminal/agy-acp-bridge.ts` solo emitía `{ type: "assistant", message: { content: [{ type: "tool_use", name, input }] } }` hacia stdout y **descartaba** `update.rawOutput` / `update.content` y la respuesta del proxy MCP local (`mcpServer`). `orchestrator.ts` alimenta `live.outbox.heard(line)` exclusivamente con stdout del bridge, de modo que `PodaTurnOutbox` **nunca** veía los recibos y `withdraw()` pasaba siempre ambos mensajes a `doubtful` → `tellUnconfirmed()`.
+  2. Además, `conversation.ts:sendMessage()` retornaba antes de persistir el mensaje en `task-recovery.ts`, por lo que una corrección o prohibición enviada a mitad de turno (p. ej. «no hagas commit») podía perderse ante una caída o agotamiento de cuota.
+
+### Solución implementada y garantías honestas
+- **`agy-acp-bridge.ts`**: `extractReceiptTokens()` extrae únicamente tokens hex de 32 chars dentro de `[receipt for PODA, nothing to do with it: ...]`.
+  - Emite `{ type: "poda_mcp_receipt", stage: "mcp_returned", source: "idu-pi", receipts }` cuando `idu_do` responde por loopback MCP, registrando los tokens en `issuedReceipts`.
+  - Emite `{ type: "poda_mcp_receipt", stage: "cli_received", source: "agy-acp", receipts }` **antes** de `if (callId && seenTools.has(callId)) return;` cuando `tool_call_update` termina con `status: "completed"` y el eco coincide con `issuedReceipts` (anti-falsificación: ningún otro MCP o archivo puede forjar un recibo `cli_received`).
+- **`user-inbox.ts`**: diferencia estrictamente `mcp_returned` (estado intermedio en `mcpReturned`/`mcpNews`; nunca pasa a `delivered` y al cerrar turno pasa a `doubtful` sin reenvío automático) de `cli_received` (equivalente al `tool_result` de Claude/OpenCode/Codex). Una línea `poda_mcp_receipt` malformada no prueba nada.
+- **`render.ts`**: añade el estado visual `mcp_returned` (`↗ tomado por idu_do: devuelto a la CLI, sin eco confirmado aún`), aclara `delivered` (`✓ entregado (recibido por la CLI; no garantiza acción del modelo)`) y enlaza `/resumen` en `unconfirmed`.
+- **`conversation.ts` + `task-recovery.ts`**: persiste cada mensaje en vivo en el log de la tarea (`live_msg`, redactado y con `receiptHash` SHA-256 truncado, nunca el token HMAC crudo) **antes** de depender de la respuesta del modelo; conserva `recentOutboxes` (últimos 5 turnos con mensajes sin confirmar) para reconciliar recibos tardíos en pantalla y en disco sin regresar nunca un `cli_received` a `uncertain`; muestra la sección `MENSAJES EN VIVO / PENDIENTES` en `/resumen` → *Revisar*; y reinyecta los mensajes `queued`/`dispatching`/`mcp_returned`/`uncertain` (y sus restricciones críticas) en `buildRecoveryPacket()` para cambios de proveedor.
+- **Incertidumbre real restante (cerrada en parte en la prueba en vivo AZUL-742 / PATO VERDE)**:
+  - En una prueba real en `agy acp 1.6.4` (`2026-12-27`, `T+2702 s`–`T+2737 s`), dos mensajes enviados durante `idu_do(action="test")` (`23.93 s`) recorrieron `queued` (`T+2712.12 s`, `T+2717.166 s`) → `mcp_returned` (`T+2737.244 s`, `T+2737.248 s`) → `cli_received` (`T+2737.256 s`, `T+2737.261 s`, `8–13 ms` después) con `receiptHash` SHA-256 sin guardar los tokens crudos.
+  - `agy-acp-bridge.ts` ahora añade el campo diagnóstico `fields: ["rawOutput" | "content"]` al emitir `cli_received` para identificar en futuras pruebas qué propiedad exacta transportó el recibo.
+  - En transporte simulado con `dist/src/poda/terminal/agy-acp-bridge.js` (`test/poda-continuity-phaseb.test.ts`) se comprobaron respuestas pequeñas, `100 KB`, `1 MB`, truncadas (no confirman), sin `rawOutput`, sin `content`, sin ambos y recibo tardío.
+- **Latencia en herramientas largas (5 / 10 / 15 min)**:
+  - `idu_do(action="wait")`: observa el inbox con `PodaUserInbox.watch()` (`LOOK_EVERY_MS = 200 ms`) y despierta inmediatamente (verificado `< 1.5 s` durante una espera simulada de `15 min`).
+  - `idu_do(action="test")` (`manos.ts`, tope `10 min`): **no** observa el inbox; un mensaje normal o una corrección textual espera a que el script termine (`25 s` y `20 s` en la prueba real), salvo que el usuario pulse `Ctrl+C` (`conversation.cancel()`, que aborta la señal, deja la tarea `interrupted`, recuperable, y detiene agentes del turno) o use `/detener <slot>` para parar un agente concreto.
+  - El nivel de privacidad `critico` (`conversation.ts:2335`) se aplica localmente al instante al enviar el mensaje, sin esperar al modelo. Las correcciones/revocaciones textuales libres se guardan en `queued` de inmediato, pero hoy **no** detienen procesos ambiguos ni usan clasificadores LLM.
+- **Verificación aislada**: `test/poda-live-receipts-recovery.test.ts` (7 tests) y `test/poda-continuity-phaseb.test.ts` (5 tests).

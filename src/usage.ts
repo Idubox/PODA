@@ -27,6 +27,7 @@ const ALIASES: Record<keyof TokenUsage, string[]> = {
 		"reasoningTokens",
 		"thinking_tokens",
 		"thinkingTokens",
+		"thoughtTokens",
 		"reasoning_output_tokens",
 		"reasoning",
 	],
@@ -38,8 +39,9 @@ const ALIASES: Record<keyof TokenUsage, string[]> = {
 		"cache_read_input_tokens",
 		"cacheRead",
 		"cached",
+		"cachedReadTokens",
 	],
-	cacheWriteTokens: ["cache_write_tokens", "cacheWriteTokens", "cache_creation_input_tokens", "cacheWrite"],
+	cacheWriteTokens: ["cache_write_tokens", "cacheWriteTokens", "cache_creation_input_tokens", "cacheWrite", "cachedWriteTokens"],
 	totalTokens: ["total_tokens", "totalTokens", "totalTokensUsed", "total"],
 };
 

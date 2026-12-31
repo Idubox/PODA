@@ -252,7 +252,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 `;
 
 /** Only what a program needs to start on this system: no key, no account and no setting of the user's. */
-function plainEnv(home: string, tmp: string): NodeJS.ProcessEnv {
+export function plainEnv(home: string, tmp: string): NodeJS.ProcessEnv {
 	const keep = /^(?:path|pathext|systemroot|systemdrive|windir|comspec|programfiles.*|programw6432|commonprogram.*|programdata|number_of_processors|processor_.*|os|lang|lc_.*|shell|term)$/i;
 	const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => keep.test(name)));
 	return {
@@ -284,7 +284,7 @@ interface RunOutput {
 	readonly stopped: boolean | null;
 }
 
-function launch(command: string, args: readonly string[], options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly stopWhen?: () => boolean }): Promise<RunOutput> {
+export function launch(command: string, args: readonly string[], options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly stopWhen?: () => boolean }): Promise<RunOutput> {
 	return new Promise((done) => {
 		let stdout = "";
 		let stderr = "";

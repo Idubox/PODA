@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { getIduHome } from "./config.js";
 import type { IduProfile, RunRecord, StructuredErrorClass } from "./types.js";
 import { withHomeLockIfPossible } from "./home-lock.js";
+import { runSucceeded } from "./session-policy.js";
 
 export const ACCOUNT_BREAKER_BACKOFF_MS = [
 	15 * 60 * 1000, // 15m
@@ -24,7 +25,7 @@ export const ACCOUNT_LIMIT_CLASSES: ReadonlySet<string> = new Set(["QUOTA_EXHAUS
  * Failures that may be the provider's or the model's, and may be a broken CLI's: one of them alone neither quarantines a
  * version nor clears it.
  */
-export const INCONCLUSIVE_CLASSES: ReadonlySet<string> = new Set(["MODEL_NOT_IN_PLAN", "PROVIDER_UNAVAILABLE"]);
+export const INCONCLUSIVE_CLASSES: ReadonlySet<string> = new Set(["MODEL_NOT_IN_PLAN", "PROVIDER_UNAVAILABLE", "RATE_LIMITED", "CONTEXT_LENGTH_EXCEEDED"]);
 
 export interface AccountBreakerEntry {
 	id: string;
@@ -724,9 +725,10 @@ export function recordRunOutcomeForRemediations(
 	const iduHome = opts?.iduHome ?? getIduHome();
 	const nowMs = opts?.nowMs ?? Date.now();
 	const actions: PostRunRemediationOutcome["actions"] = [];
+	const succeeded = runSucceeded(record);
 
 	// 1a. A model the provider says is not there for this account: that model waits, on every CLI; the rest of the account works.
-	if (record.status !== "completed" && record.errorClass === "MODEL_NOT_IN_PLAN" && record.profile && namesModelProblem(record.error)) {
+	if (!succeeded && record.errorClass === "MODEL_NOT_IN_PLAN" && record.profile && namesModelProblem(record.error)) {
 		const accountKey = resolveModelKey(record.profile);
 		const entry = openAccountBreaker({
 			accountKey,
@@ -740,7 +742,7 @@ export function recordRunOutcomeForRemediations(
 
 	// 1b. Account-wide breaker strictly on QUOTA_EXHAUSTED / AUTH_EXPIRED (never on model-specific 403)
 	if (
-		record.status !== "completed" &&
+		!succeeded &&
 		(record.errorClass === "QUOTA_EXHAUSTED" || record.errorClass === "AUTH_EXPIRED")
 	) {
 		const accountKey = resolveAccountKey(record.profile);
@@ -761,7 +763,7 @@ export function recordRunOutcomeForRemediations(
 	}
 
 	// 2a. Auto-release prior harness quarantine when an upgraded binary SHA completes cleanly
-	if (record.status === "completed" && record.profile?.harness && record.cliBinarySha256) {
+	if (succeeded && record.profile?.harness && record.cliBinarySha256) {
 		const normHarness = record.profile.harness.trim().toLowerCase();
 		const { doc } = loadRemediations({ iduHome, nowMs });
 		const hasOlderQuarantine = Object.values(doc.versionQuarantines).some(
@@ -784,7 +786,7 @@ export function recordRunOutcomeForRemediations(
 
 	// 2b. Protocol anomaly quarantine over n >= 3 runs of the same (harness, cliVersion) in last 24h
 	if (
-		record.status !== "completed" &&
+		!succeeded &&
 		record.failureOrigin === "cli_protocol" &&
 		record.profile?.harness &&
 		record.cliVersion
@@ -802,7 +804,7 @@ export function recordRunOutcomeForRemediations(
 				(r.cliVersion || "").trim() === cliVersion,
 		);
 		const protocolFailures = matching.filter(
-			(r) => r.status !== "completed" && r.failureOrigin === "cli_protocol",
+			(r) => !runSucceeded(r) && r.failureOrigin === "cli_protocol",
 		).length;
 
 		const q = maybeQuarantineVersionByProtocolRate({
@@ -836,7 +838,7 @@ export function recordRunOutcomeForRemediations(
 		for (const r of recent14d) {
 			if (r.request?.profile !== profileName) continue;
 			if (r.activeRuleSetHash === null) continue;
-			if (r.status !== "completed" && r.status !== "timeout") continue;
+			if (!runSucceeded(r) && r.status !== "timeout") continue;
 			const dur =
 				typeof r.elapsedMs === "number" && r.elapsedMs > 0
 					? r.elapsedMs

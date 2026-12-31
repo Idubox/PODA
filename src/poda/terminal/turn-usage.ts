@@ -5,6 +5,7 @@
  * measured outside PODA, so it never assumes `idu_do` is the only tool. What the stream does not say is null,
  * never zero; token categories are normalized by `token-accounting.ts`.
  */
+import { createHash } from "node:crypto";
 import type { UsageReport } from "../../types.js";
 import { extractUsage } from "../../usage.js";
 import { outcomeOf, type PodaDelegationRecord, type PodaRunOutcome, type PodaStoppedBy } from "./delegations.js";
@@ -80,6 +81,8 @@ export interface TurnUsage {
 	readonly wallMs: number | null;
 	/** Tool calls by normalized name; `idu_do` calls are keyed by action (`idu_do:wait`), never by arguments. */
 	readonly calls: Readonly<Record<string, number>>;
+	/** What it read again with `idu_do` look. Absent when no result of one was seen; only the stream of Claude has them. */
+	readonly looks?: TurnLooks;
 	readonly waiting: TurnUsageWaiting | null;
 	readonly subagentRequests: number | null;
 	readonly subagentTokens: TokenAccount | null;
@@ -98,6 +101,61 @@ export interface TurnUsage {
 	readonly accumulated?: boolean;
 	/** Claude only: what its session spent so far. Kept with the turn, apart from its usage, for the next one to compare with. */
 	readonly session?: TurnSessionTotal;
+}
+
+/**
+ * What the orchestrator read again with `idu_do` look in one turn. Only counts: neither the path nor the text is kept. `again` is the
+ * only one that may be redundant: the same request gave the same text, with no compaction between.
+ */
+export interface TurnLooks {
+	/** First time that the turn reads that file or folder. */
+	readonly first: number;
+	/** Another range or search of one already read. It may overlap with what was seen. */
+	readonly other: number;
+	/** The same request, whose text had changed. */
+	readonly changed: number;
+	/** The same request and text, after a compaction took it out of the context. */
+	readonly compacted: number;
+	readonly again: number;
+	/** Characters given again by `again`. */
+	readonly againChars: number;
+}
+
+/** Tells the looks of a turn apart as their results go by. It holds hashes, only while the turn lasts. */
+class LookTally {
+	private readonly asked = new Map<string, string>();
+	private readonly seen = new Map<string, Map<string, { readonly hash: string; readonly compactions: number }>>();
+	private readonly counts = { first: 0, other: 0, changed: 0, compacted: 0, again: 0, againChars: 0 };
+
+	public ask(id: string, input: unknown): void {
+		const raw = parseArguments(input);
+		if (isRecord(raw) && typeof raw.look === "string") this.asked.set(id, raw.look.trim().replace(/\\/g, "/"));
+	}
+
+	public answer(id: string, content: unknown, failed: boolean, compactions: number): void {
+		const spec = this.asked.get(id);
+		if (spec === undefined || !this.asked.delete(id) || failed) return;
+		const said = Array.isArray(content) ? content.map((block) => (isRecord(block) && typeof block.text === "string" ? block.text : "")).join("") : typeof content === "string" ? content : "";
+		if (!said) return;
+		// The size of the file is in the heading: a change in another part of it does not make these lines others.
+		const hash = createHash("sha256").update(said.replace(/ · \d+ B/, "")).digest("hex").slice(0, 16);
+		const path = spec.replace(/\?.*$/s, "").replace(/(?<=.):\d+(?:-\d+)?$/, "");
+		const parts = this.seen.get(path) ?? new Map<string, { readonly hash: string; readonly compactions: number }>();
+		const before = parts.get(spec);
+		if (!before) this.counts[parts.size === 0 ? "first" : "other"] += 1;
+		else if (before.hash !== hash) this.counts.changed += 1;
+		else if (before.compactions !== compactions) this.counts.compacted += 1;
+		else {
+			this.counts.again += 1;
+			this.counts.againChars += said.length;
+		}
+		parts.set(spec, { hash, compactions });
+		this.seen.set(path, parts);
+	}
+
+	public get total(): TurnLooks | null {
+		return this.seen.size > 0 ? { ...this.counts } : null;
+	}
 }
 
 export interface TurnUsageOptions {
@@ -255,6 +313,7 @@ export class TurnUsageReader {
 	private readonly seenCallIds = new Set<string>();
 	private readonly seenFallback = new Set<string>();
 	private readonly compactKeys = new Set<string>();
+	private readonly looks = new LookTally();
 	private pendingOpenCalls: CallInfo[] = [];
 	private lastPiRequest: RequestEntry | null = null;
 	private lastCommandRequest: RequestEntry | null = null;
@@ -374,6 +433,7 @@ export class TurnUsageReader {
 			else this.seenFallback.add(key);
 		}
 		if (duplicate) return null;
+		if (info.key === "idu_do:look" && options.blockId) this.looks.ask(options.blockId, input);
 		this.calls[info.key] = (this.calls[info.key] ?? 0) + 1;
 		if (options.request) options.request.calls.push(info);
 		return info;
@@ -399,6 +459,8 @@ export class TurnUsageReader {
 				for (const block of content) {
 					if (isRecord(block) && (block.type === "tool_result" || block.type === "toolResult") && typeof block.tool_use_id === "string") {
 						this.closeTiming(block.tool_use_id, at);
+						// What a subagent of the CLI reads is another reader's, not a repeat of the orchestrator.
+						if (!event.parent_tool_use_id) this.looks.answer(block.tool_use_id, block.content, block.is_error === true, this.compactKeys.size);
 					}
 				}
 			}
@@ -738,6 +800,7 @@ export class TurnUsageReader {
 			apiDurationMs: this.apiDurationMs,
 			wallMs,
 			calls,
+			...(this.looks.total ? { looks: this.looks.total } : {}),
 			waiting: this.waiting(),
 			subagentRequests: this.cli === "claude" ? this.sub.length : null,
 			subagentTokens,

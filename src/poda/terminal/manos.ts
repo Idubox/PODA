@@ -19,6 +19,7 @@ import { cleanupRunTmp, prepareRunTmp } from "../../run-tmp.js";
 import { redactSecretsInText, scanFileContent } from "../../security-scan.js";
 import type { PodaDelegationLedger } from "./delegations.js";
 import { killChildTreeAsync } from "./process-kill.js";
+import { hashTaskContent } from "./task-recovery.js";
 
 export const MANOS_ENV = "PODA_DO_MANOS";
 export const MANOS_TEST_TIMEOUT_MS = 10 * 60 * 1000;
@@ -50,15 +51,38 @@ export interface PodaDirectOptions {
 	readonly testing?: { count: number };
 }
 
+export type ManosOutcome = "done" | "rejected" | "failed" | "cancelled" | "uncertain";
+
+export interface ManosEffect {
+	readonly file: string;
+	readonly before: string;
+	readonly after: string;
+}
+
+/** Called after validation and before the effect: a reason stops the action with no effect. */
+export type ManosBeforeEffect = (effect: ManosEffect | null) => string | null;
+
 export interface ManosReply {
 	readonly text: string;
 	readonly isError: boolean;
+	readonly outcome: ManosOutcome;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isEmpty = (value: unknown): boolean => value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
-const fail = (text: string): ManosReply => ({ text, isError: true });
-const okay = (text: string): ManosReply => ({ text, isError: false });
+const fail = (text: string, outcome: "rejected" | "failed" | "cancelled" | "uncertain" = "rejected"): ManosReply => ({ text, isError: true, outcome });
+const okay = (text: string): ManosReply => ({ text, isError: false, outcome: "done" });
+
+/** Whether the target matches the expected bytes; null means it could not be read. */
+function targetMatches(target: string, expected: Buffer | null): boolean | null {
+	if (expected === null) return !existsSync(target);
+	try {
+		if (!existsSync(target)) return false;
+		return readFileSync(target).equals(expected);
+	} catch {
+		return null;
+	}
+}
 const keyOf = (workingDir: string): string => {
 	let full = resolve(workingDir);
 	try {
@@ -387,7 +411,8 @@ const LOCKFILES: ReadonlySet<string> = new Set([
 	"pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb",
 	"cargo.lock", "poetry.lock", "pipfile.lock", "composer.lock", "gemfile.lock",
 ]);
-const KEY_FILE = /^(?:id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|crt|cer|der)|\.npmrc|\.pypirc|\.netrc|\.git-credentials|auth\.json|keys\.json|credentials?(?:\.[a-z0-9]+)?|secrets?(?:\.[a-z0-9]+)?)$/i;
+/** Names of files that hold keys or credentials: neither edited, nor read outside the project. */
+export const KEY_FILE = /^(?:id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|crt|cer|der|ppk|kdbx|gpg)|\.npmrc|\.pypirc|\.netrc|\.git-credentials|auth\.json|keys\.json|credentials?(?:\.[a-z0-9]+)?|secrets?(?:\.[a-z0-9]+)?)$/i;
 
 function realTargetPath(target: string): string {
 	const missing: string[] = [];
@@ -716,7 +741,7 @@ function editFields(input: Record<string, unknown>, edit: unknown): { file: stri
 	return { file, old, new: replacement };
 }
 
-async function directEdit(input: Record<string, unknown>, options: PodaDirectOptions): Promise<ManosReply> {
+async function directEdit(input: Record<string, unknown>, options: PodaDirectOptions, beforeEffect?: ManosBeforeEffect): Promise<ManosReply> {
 	const fields = editFields(input, input.edit);
 	if (typeof fields === "string") return fail(fields);
 	const { file, old, new: replacement } = fields;
@@ -740,15 +765,18 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 	if (old === "") {
 		if (existsSync(target)) return fail(`${rel} already exists: use \`old\` text to edit it.`);
 		const parent = dirname(target);
+		afterRaw = Buffer.from(replacement, "utf8");
+		options.beforeEditWrite?.(target);
+		// Durable start before the last check, so no slow write sits between the check and the rename. Its folder is an effect too.
+		const refusal = beforeEffect?.({ file: rel, before: hashTaskContent(null), after: hashTaskContent(afterRaw) });
+		if (refusal !== null && refusal !== undefined) return fail(refusal);
 		try {
 			mkdirSync(parent, { recursive: true });
 		} catch (err) {
 			return fail(`Could not create the folder for ${rel}: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		if (!containedPath(options.workingDir, relative(resolve(options.workingDir), parent))) return fail("The parent folder leaves the project.");
-		options.beforeEditWrite?.(target);
 		if (existsSync(target)) return fail(`${rel} changed while it was being edited: not written.`);
-		afterRaw = Buffer.from(replacement, "utf8");
 	} else {
 		if (!existsSync(target)) return fail(`${rel} does not exist.`);
 		let stat;
@@ -777,6 +805,9 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 		textBefore = body.slice(0, at);
 		afterRaw = Buffer.concat([...(bom ? [bom] : []), Buffer.from(newBody, "utf8")]);
 		options.beforeEditWrite?.(target);
+		// Durable start before the last check, so no slow write sits between the check and the rename.
+		const refusal = beforeEffect?.({ file: rel, before: hashTaskContent(beforeRaw), after: hashTaskContent(afterRaw) });
+		if (refusal !== null && refusal !== undefined) return fail(refusal);
 		let now: Buffer;
 		try {
 			now = readFileSync(target);
@@ -789,7 +820,16 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 	try {
 		atomicWrite(target, afterRaw, options.beforeRename);
 	} catch (err) {
-		return fail(`Could not write ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+		const reason = err instanceof Error ? err.message : String(err);
+		const warning = basename(rel).toLowerCase() === "package.json" ? "\nNote: package.json changed; /pruebas approvals of its scripts may need approving again." : "";
+		if (targetMatches(target, beforeRaw) === true) return fail(`Could not write ${rel}: ${reason}`, "failed");
+		if (targetMatches(target, afterRaw) === true) {
+			// The write threw after replacing the file: the edit did happen and undo must know it.
+			state.history.push({ target, rel, before: beforeRaw, after: afterRaw });
+			recordDirect(options, { direct: "edit", ok: true, file: rel, ...(state.dirty.get(rel) ? { dirty: true } : {}) });
+			return okay(`${editedLine(rel, textBefore, old, replacement)}${warning}`);
+		}
+		return fail(`Could not write ${rel}: ${reason}. The file could not be read or is neither as before nor as expected: read ${rel} before continuing.`, "uncertain");
 	}
 	state.history.push({ target, rel, before: beforeRaw, after: afterRaw });
 	recordDirect(options, { direct: "edit", ok: true, file: rel, ...(state.dirty.get(rel) ? { dirty: true } : {}) });
@@ -797,7 +837,7 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 	return okay(`${editedLine(rel, textBefore, old, replacement)}${warning}`);
 }
 
-function directUndo(options: PodaDirectOptions): ManosReply {
+function directUndo(options: PodaDirectOptions, beforeEffect?: ManosBeforeEffect): ManosReply {
 	const state = stateOf(options);
 	const last = state.history[state.history.length - 1];
 	if (!last) return fail("There is no direct edit of this turn to undo.");
@@ -815,11 +855,27 @@ function directUndo(options: PodaDirectOptions): ManosReply {
 		return fail(`Cannot undo ${last.rel}: it could not be read.`);
 	}
 	if (!current.equals(last.after)) return fail(`Cannot undo ${last.rel}: it changed after the direct edit.`);
+	const refusal = beforeEffect?.({
+		file: last.rel,
+		before: hashTaskContent(current),
+		after: hashTaskContent(last.before),
+	});
+	if (refusal !== null && refusal !== undefined) return fail(refusal);
+	// Recording the start may wait for the lock of the task log: whoever wrote meanwhile is not overwritten.
+	if (targetMatches(target, current) !== true) return fail(`Cannot undo ${last.rel}: it changed after the direct edit.`);
 	try {
 		if (last.before === null) unlinkSync(target);
 		else atomicWrite(target, last.before, options.beforeRename);
 	} catch (err) {
-		return fail(`Could not undo ${last.rel}: ${err instanceof Error ? err.message : String(err)}`);
+		const reason = err instanceof Error ? err.message : String(err);
+		if (targetMatches(target, current) === true) return fail(`Could not undo ${last.rel}: ${reason}`, "failed");
+		if (targetMatches(target, last.before) === true) {
+			// The unlink or write threw after changing the file: the undo did happen.
+			state.history.pop();
+			recordDirect(options, { direct: "undo", ok: true, file: last.rel });
+			return okay(`undid the direct edit of ${last.rel}${last.before === null ? " (file removed)" : ""}`);
+		}
+		return fail(`Could not undo ${last.rel}: ${reason}. The file could not be read or is neither as before nor as expected: read ${last.rel} before continuing.`, "uncertain");
 	}
 	state.history.pop();
 	recordDirect(options, { direct: "undo", ok: true, file: last.rel });
@@ -862,13 +918,136 @@ function testCommand(workingDir: string, name: string, files: readonly string[])
 function pickOutput(text: string, failed: boolean): string {
 	const clean = redactSecretsInText(text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""));
 	const all = clean.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line !== "");
-	// A test that passed is not what failed, whatever its name says.
-	const failures = failed ? all.filter((line) => !/^\s*(?:✔|ok \d)/.test(line) && /(?:error|fail|exception|assert|expected|received|not ok|timed? ?out|✗|✖)/i.test(line)) : [];
+	if (!failed) return all.slice(-40).join("\n");
+	// A test that passed is not what failed, whatever its name says. Keep the lines after a failure too: the diff lives there.
+	const keep = new Set<number>();
+	for (let i = 0; i < all.length; i++) {
+		const line = all[i]!;
+		if (/^\s*(?:✔|ok \d)/.test(line)) continue;
+		if (!/(?:error|fail|exception|assert|expected|received|not ok|timed? ?out|✗|✖)/i.test(line)) continue;
+		keep.add(i);
+		for (let j = i + 1; j < all.length && j <= i + 10; j++) {
+			const next = all[j]!;
+			if (/^\s*(?:✔|ok \d)/.test(next) || /^\s*ℹ (?:tests|pass|fail|suites|cancelled|skipped|todo|duration_ms)/.test(next)) break;
+			keep.add(j);
+		}
+	}
+	const failures = [...keep].sort((a, b) => a - b).map((index) => all[index]!);
 	const chosen = (failures.length > 0 ? failures : all).slice(-40);
 	return chosen.join("\n");
 }
 
-async function runApprovedTest(input: Record<string, unknown>, options: PodaDirectOptions, signal?: AbortSignal): Promise<ManosReply> {
+interface TestMarker {
+	readonly type?: string;
+	readonly phase?: string;
+	readonly reason?: string;
+	readonly lastFinished?: string | null;
+	readonly lastFinishedFile?: string | null;
+	readonly unfinished?: readonly string[];
+	readonly counts?: { readonly pass?: number; readonly fail?: number; readonly skipped?: number };
+	readonly failed?: readonly { readonly name?: string; readonly error?: string }[];
+}
+const TEST_PHASES = new Set(["compilación", "pruebas", "cierre"]);
+function testMarkersOf(text: string): TestMarker[] {
+	const markers: TestMarker[] = [];
+	for (const line of text.split(/\r?\n/)) {
+		const at = line.indexOf("[poda-test] ");
+		if (at < 0) continue;
+		try {
+			const parsed = JSON.parse(line.slice(at + "[poda-test] ".length)) as unknown;
+			if (isRecord(parsed)) markers.push(parsed as TestMarker);
+		} catch {
+			// A cut marker is not a marker.
+		}
+	}
+	return markers;
+}
+const lastMarker = (markers: readonly TestMarker[], test: (marker: TestMarker) => boolean): TestMarker | null => {
+	for (let i = markers.length - 1; i >= 0; i--) if (test(markers[i]!)) return markers[i]!;
+	return null;
+};
+/** Last test line of the usual reporters, for a run killed before its own summary. */
+function lastTestLine(text: string): string | null {
+	let last: string | null = null;
+	for (const line of text.split(/\r?\n/)) {
+		const match = /^\s*(?:✔|✖|﹣|ok \d+ -|not ok \d+ -)\s+(.+?)(?:\s+\(\d+(?:\.\d+)?m?s\))?\s*$/.exec(line);
+		if (match) last = match[1]!.replace(/\s+#\s.*$/, "").trim();
+	}
+	return last;
+}
+/** `node --test` summary when the script does not use PODA's launcher markers. */
+function summaryPassCount(text: string): number | null {
+	let tests: number | null = null;
+	let pass: number | null = null;
+	for (const line of text.split(/\r?\n/)) {
+		const match = /^\s*(?:ℹ|#)\s+(tests|pass)\s+(\d+)\s*$/.exec(line);
+		if (!match) continue;
+		if (match[1] === "tests") tests = Number(match[2]);
+		else pass = Number(match[2]);
+	}
+	return pass ?? tests;
+}
+const CODE_FILE_PATH_RE = /\.(?:[cm]?[jt]sx?|py|pyw|go|rs|java|kts?|scala|cs|c|h|cc|cpp|cxx|hpp|hh|sh|bash|zsh|ps1|psm1|bat|cmd|rb|php|swift|dart|lua|r|sql|vue|svelte|astro|groovy|pl|ex|exs|erl|clj|fs|fsx|vb|asm|s|sol|zig|nim|d|m|mm)$/i;
+const looksLikeCodeFile = (name: string): boolean => {
+	const clean = name.replace(/\\\\/g, "\\").replace(/\\/g, "/").trim();
+	return !/\s/.test(clean) && CODE_FILE_PATH_RE.test(clean);
+};
+
+/** Effective folders that a script enters with `cd <folder>` before running its command. */
+function scriptFolders(script: string, workingDir: string): string[] {
+	const folders: string[] = [];
+	const queue: string[] = [resolve(workingDir)];
+	for (const match of script.matchAll(/(?:^|[;&|]\s*|\n\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/g)) {
+		const target = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+		if (!target || target === "-" || /\$/.test(target)) continue;
+		const next = resolve(queue.at(-1) ?? workingDir, target);
+		folders.push(next);
+		queue.push(next);
+	}
+	return folders;
+}
+
+/**
+ * Node reports a file without tests as one passed test whose name is the path of the file. It is known by that file being there
+ * and being one that Node runs, whatever its name; the ending only serves for a script that runs in another folder.
+ */
+function onlyFilePasses(text: string, workingDir: string, context: { readonly script?: string; readonly files?: readonly string[] } = {}): boolean {
+	const dirs = [resolve(workingDir), ...scriptFolders(context.script ?? "", workingDir)];
+	const passed = (context.files ?? []).map((file) => file.replace(/\\/g, "/"));
+	const ranFile = (name: string): boolean => {
+		// TAP writes each backslash twice.
+		const path = name.replace(/\\\\/g, "\\");
+		// With spaces it may be what a test says of itself, "accepts x.test.ts": then the file has to be there.
+		if (!/\s/.test(path) && /\.test\.[cm]?[jt]s$/i.test(path)) return true;
+		if (!/(?:\.[cm]?[jt]sx?|(?:^|[\\/])[^.\\/]+)$/i.test(path)) return false;
+		const normalized = path.replace(/\\/g, "/");
+		const candidates: string[] = [];
+		if (isAbsolute(path)) candidates.push(path);
+		else {
+			for (const dir of dirs) candidates.push(resolve(dir, path));
+			for (const file of passed) {
+				if (file === normalized || file.endsWith(`/${normalized}`) || normalized.endsWith(`/${file}`)) candidates.push(resolve(workingDir, file));
+			}
+		}
+		for (const candidate of new Set(candidates)) {
+			try {
+				if (statSync(candidate).isFile()) return true;
+			} catch {
+				// Try the next folder where the script may have run.
+			}
+		}
+		return false;
+	};
+	const names = [...text.matchAll(/^\s*(?:✔|ok \d+\s*-)\s+(.+?)(?:\s+\(\d+(?:\.\d+)?\s*m?s\))?\s*$/gm)]
+		.map((match) => match[1]!.replace(/\s+#\s.*$/, "").trim())
+		.filter(Boolean);
+	if (names.length === 0) return false;
+	if (names.every(ranFile)) return true;
+	// Where the script ran cannot be known: a list made only of code file paths is the synthetic pass of a file with no tests.
+	return names.every((name) => ranFile(name) || looksLikeCodeFile(name));
+}
+
+async function runApprovedTest(input: Record<string, unknown>, options: PodaDirectOptions, signal?: AbortSignal, beforeEffect?: ManosBeforeEffect): Promise<ManosReply> {
 	const extra = Object.keys(input).filter((key) => key !== "action" && key !== "run" && key !== "files" && !isEmpty(input[key]));
 	if (extra.length > 0) return fail(`\`test\` takes only \`run\` and \`files\`: ${extra.join(", ")} not expected.`);
 	const name = typeof input.run === "string" ? input.run.trim() : "";
@@ -893,6 +1072,8 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 	if ("error" in only) return fail(only.error);
 	const resolved = testCommand(options.workingDir, name, only.files);
 	if ("error" in resolved) return fail(`Could not run script "${name}": ${resolved.error}`);
+	const refusal = beforeEffect?.(null);
+	if (refusal !== null && refusal !== undefined) return fail(refusal);
 
 	const runId = `IDU-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-poda-test-${randomBytes(4).toString("hex")}`;
 	const prepared = prepareRunTmp(runId);
@@ -901,11 +1082,16 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 	const startedAt = Date.now();
 	let stdout = "";
 	let stderr = "";
+	let markerText = "";
 	const cleanEnv: NodeJS.ProcessEnv = {};
 	for (const [key, value] of Object.entries(process.env)) {
 		const upper = key.toUpperCase();
 		if (upper.startsWith("PODA_")) continue;
-		if (upper.startsWith("IDU_") && upper !== "IDU_HOME") continue;
+		// A test launched by `node --test` is its own run, not a nested test of the caller.
+		if (upper === "NODE_TEST_CONTEXT") continue;
+		// The runner's own limit may be lowered by a test, and it needs to know which folder of PATH is the engram shim to take it
+		// out before the tests see it; the rest of IDU_* belongs to the agent.
+		if (upper.startsWith("IDU_") && upper !== "IDU_HOME" && upper !== "IDU_TEST_RUN_LIMIT_MS" && upper !== "IDU_ENGRAM_SHIM_DIR") continue;
 		cleanEnv[key] = value;
 	}
 	const childEnv = buildWorkerSpawnEnv({ harness: "poda-test", args: [], env: {} }, cleanEnv, undefined, undefined, prepared.dir);
@@ -953,12 +1139,14 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 		}, 1_000);
 		retryTimer.unref?.();
 	};
-	let outcome: { code: number | null; timedOut: boolean; aborted: boolean; error?: string; treeStopped: boolean } | null = null;
+	type TestOutcome = { code: number | null; timedOut: boolean; aborted: boolean; error?: string; treeStopped: boolean; startFailed: boolean };
+	let outcome: TestOutcome | null = null;
 	try {
-		outcome = await new Promise<{ code: number | null; timedOut: boolean; aborted: boolean; error?: string; treeStopped: boolean }>((done) => {
+		outcome = await new Promise<TestOutcome>((done) => {
 			let settled = false;
 			let timedOut = false;
 			let aborted = false;
+			let startFailed = false;
 			let fallback: NodeJS.Timeout | null = null;
 			let retry: NodeJS.Timeout | null = null;
 			let treeStopped = true;
@@ -970,7 +1158,7 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 				if (fallback) clearTimeout(fallback);
 				if (retry) clearTimeout(retry);
 				signal?.removeEventListener("abort", onAbort);
-				done({ ...result, timedOut, aborted, treeStopped });
+				done({ ...result, timedOut, aborted, treeStopped, startFailed });
 			};
 			const child = (() => {
 				try {
@@ -982,7 +1170,8 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 						detached: process.platform !== "win32",
 					});
 				} catch (err) {
-					done({ code: null, timedOut: false, aborted: false, error: err instanceof Error ? err.message : String(err), treeStopped: true });
+					startFailed = true;
+					done({ code: null, timedOut: false, aborted: false, error: err instanceof Error ? err.message : String(err), treeStopped: true, startFailed });
 					return null;
 				}
 			})();
@@ -992,6 +1181,8 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 				const text = String(chunk);
 				if (which === "out") stdout = (stdout + text).slice(-MAX_CAPTURE);
 				else stderr = (stderr + text).slice(-MAX_CAPTURE);
+				// Markers are tiny and may fall out of the tail of a long output; keep them apart.
+				for (const match of text.matchAll(/\[poda-test\] \{[^\r\n]*\}/g)) markerText = (markerText + match[0] + "\n").slice(-20_000);
 			};
 			const kill = (): void => {
 				treeStopped = false;
@@ -1035,7 +1226,10 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 			else signal?.addEventListener("abort", onAbort, { once: true });
 			child.stdout?.on("data", (chunk: Buffer) => append("out", chunk));
 			child.stderr?.on("data", (chunk: Buffer) => append("err", chunk));
-			child.once("error", (err) => finish({ code: null, error: err.message }));
+			child.once("error", (err) => {
+				startFailed = true;
+				finish({ code: null, error: err.message });
+			});
 			child.once("close", (code) => {
 				stopState.closed = true;
 				if (watching) checkRelease();
@@ -1067,7 +1261,59 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 	if (result.treeStopped) cleanupRunTmp(runId);
 	const durationMs = Date.now() - startedAt;
 	const passed = !result.timedOut && !result.aborted && !result.error && result.code === 0;
-	const status = result.timedOut ? "timed out" : result.aborted ? "cancelled" : passed ? "passed" : "failed";
+	const replyOutcome: ManosOutcome = result.startFailed
+		? "rejected"
+		: !result.treeStopped
+			? "uncertain"
+			: result.timedOut
+				? "failed"
+				: result.aborted
+					? "cancelled"
+					: result.error || result.code !== 0
+						? "failed"
+						: "done";
+	const combined = `${stdout}${stderr}`;
+	const markers = testMarkersOf(`${markerText}\n${combined}`);
+	const cut = lastMarker(markers, (marker) => marker.type === "cut");
+	const resultMarker = lastMarker(markers, (marker) => marker.type === "result");
+	const launcherError = lastMarker(markers, (marker) => marker.type === "launcher-error");
+	const phaseMarker = lastMarker(markers, (marker) => marker.type === "phase" && TEST_PHASES.has(String(marker.phase)));
+	const testPhaseSeen = Boolean(
+		markers.some((marker) => ["start", "phase", "result", "cut"].includes(String(marker.type))) || /^\s*(?:✔|✖|ℹ tests \d+)/m.test(combined),
+	);
+	const timedOutTest = /test timed out after|timed out after \d+\s*ms|Error: test timed out/i.test(combined) || markers.some((marker) => marker.failed?.some((one) => /timed out after/i.test(one.error ?? "")));
+	const assertionSeen = /AssertionError|ERR_ASSERTION|not ok \d+|^\s*✖|ℹ fail [1-9]|failing tests:/m.test(combined) || Boolean((cut ?? resultMarker)?.failed?.length);
+	const compileSignature = /error TS\d+:|Cannot find (?:module|file)|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|No compiled tests|No such test|No \*\.test\.js|no such file or directory|ENOENT|is not recognized as an internal or external command|command not found/i.test(combined);
+	/** Every test was left out: the run did not fail, and it proves nothing either. */
+	const passCount = resultMarker?.counts ? (resultMarker.counts.pass ?? 0) : summaryPassCount(combined);
+	const nothingRan = passed && ((passCount !== null && passCount <= 0) || (resultMarker?.counts === undefined && onlyFilePasses(combined, options.workingDir, { script: script.script, files: only.files })));
+	const accepted = passed && !nothingRan;
+	let category: string;
+	if (accepted) category = "correcto";
+	else if (result.aborted) category = "cancelado por el usuario";
+	else if (result.timedOut) category = "plazo propio de Manos";
+	else if (cut) category = "corte del lanzador por plazo";
+	else if (timedOutTest) category = "plazo de una prueba (--test-timeout)";
+	else if (result.startFailed || launcherError || compileSignature || (result.code !== 0 && !testPhaseSeen && combined.trim() === "")) category = "fallo del lanzador";
+	else if (assertionSeen) category = "fallo de aserción";
+	else category = "salida con error";
+	const status = accepted ? "passed" : result.aborted ? "cancelled" : result.timedOut || category === "plazo de una prueba (--test-timeout)" ? "timed out" : "failed";
+	const markerPhase = phaseMarker?.phase && TEST_PHASES.has(phaseMarker.phase) ? phaseMarker.phase : null;
+	const cutPhase = cut?.phase && TEST_PHASES.has(cut.phase) ? cut.phase : null;
+	const phase = accepted
+		? markerPhase ?? "cierre"
+		: category === "corte del lanzador por plazo"
+			? cutPhase ?? markerPhase ?? "pruebas"
+			: category === "fallo del lanzador"
+				? compileSignature && !testPhaseSeen
+					? "compilación"
+					: markerPhase ?? (testPhaseSeen ? "pruebas" : "compilación")
+				: category === "fallo de aserción" || category === "plazo de una prueba (--test-timeout)"
+					? "pruebas"
+					: markerPhase ?? "pruebas";
+	const sourceMarker = cut ?? resultMarker;
+	const lastFinished = sourceMarker?.lastFinished ?? lastTestLine(combined);
+	const unfinished = sourceMarker?.unfinished ?? [];
 	const seconds = (durationMs / 1000).toFixed(2);
 	const detail = result.error ? ` · ${result.error}` : result.code !== null ? ` · exit ${result.code}` : "";
 	const stopNote = result.timedOut
@@ -1075,22 +1321,39 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 		: !result.treeStopped
 			? " · stop not confirmed; it may still be running"
 			: detail;
-	const header = `test ${name}${only.files.length ? ` (only ${only.files.join(", ")})` : ""}: ${status} · ${seconds} s (${durationMs} ms)${stopNote}`;
-	const output = pickOutput(`${stdout}${stderr}`, !passed);
+	const header = redactSecretsInText(
+		`test ${name}${only.files.length ? ` (only ${only.files.join(", ")})` : ""}: ${status} · categoría: ${category} · ${seconds} s (${durationMs} ms) · fase: ${phase}` +
+			`${lastFinished ? ` · última prueba terminada: ${lastFinished}` : ""}${unfinished.length ? ` · archivos sin terminar: ${unfinished.join(", ")}` : ""}${nothingRan ? " · ninguna prueba llegó a ejecutarse: no prueba nada" : ""}${stopNote}`,
+	);
+	// `node --test` prints the assertion at the end; if the run was cut, the marker still has it.
+	const markerFailures = markers.flatMap((marker) => marker.failed ?? []).filter((one) => one.error);
+	const preserved = markerFailures
+		.filter((one) => {
+			const first = String(one.error).trim().split(/\r?\n/)[0] ?? "";
+			return first === "" || !combined.includes(first);
+		})
+		.map((one) => `✖ ${one.name ?? "prueba"}\n${String(one.error).split(/\r?\n/).slice(0, 12).map((line) => `  ${line}`).join("\n")}`);
+	const output = pickOutput(`${combined}${preserved.length ? `\n${preserved.join("\n")}` : ""}`, !accepted);
 	const full = output ? `${header}\n${output}` : header;
 	const text = full.length > MANOS_TEST_MAX_CHARS ? full.slice(0, MANOS_TEST_MAX_CHARS) : full;
-	recordDirect(options, { direct: "test", ok: passed, testName: name, durationMs });
-	return { text, isError: !passed };
+	recordDirect(options, { direct: "test", ok: accepted, testName: name, durationMs });
+	return { text, isError: !accepted, outcome: nothingRan ? "failed" : replyOutcome };
 }
 
-export async function runManosAction(action: string, input: Record<string, unknown>, options: PodaDirectOptions, signal?: AbortSignal): Promise<ManosReply> {
+export async function runManosAction(
+	action: string,
+	input: Record<string, unknown>,
+	options: PodaDirectOptions,
+	signal?: AbortSignal,
+	beforeEffect?: ManosBeforeEffect,
+): Promise<ManosReply> {
 	if (!manosEnabled(options)) return fail(NO_PERMISSION);
-	if (action === "edit") return directEdit(input, options);
+	if (action === "edit") return directEdit(input, options, beforeEffect);
 	if (action === "undo") {
 		const extra = Object.keys(input).filter((key) => key !== "action" && !isEmpty(input[key]));
 		if (extra.length > 0) return fail(`\`undo\` takes nothing else: ${extra.join(", ")} not expected.`);
-		return directUndo(options);
+		return directUndo(options, beforeEffect);
 	}
-	if (action === "test") return runApprovedTest(input, options, signal);
+	if (action === "test") return runApprovedTest(input, options, signal, beforeEffect);
 	return fail("`action` must be edit, undo or test.");
 }

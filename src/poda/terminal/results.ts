@@ -5,7 +5,7 @@
 import type { ArmarioRecord } from "./armario.js";
 import { costParts, once, sharedPriceBook, turnAccount, type PriceBook } from "./costs.js";
 import { outcomeOf, type PodaDelegationRecord } from "./delegations.js";
-import { agentStandings, DAY_MS, defectsByRun, measureVersion, median, MIN_START_FAILURES_TO_SAY, ranSlotOf, shortTokens, spentBy, verifiedRuns } from "./learning.js";
+import { agentStandings, DAY_MS, defectsByRun, isConclusiveAudit, measureVersion, median, MIN_START_FAILURES_TO_SAY, ranSlotOf, shortTokens, spentBy, unownedProblems, verifiedRuns } from "./learning.js";
 import { accountInput, accountWork } from "./token-accounting.js";
 import { workSplit } from "./turn-usage.js";
 
@@ -112,7 +112,8 @@ const usdEs = (value: number, mark: string): string => `${mark}$${value.toFixed(
 
 interface TurnView {
 	readonly work: number | null;
-	readonly cache: number | null;
+	readonly cacheRead: number | null;
+	readonly cacheWrite: number | null;
 	readonly start: number | null;
 	readonly waitShare: number | null;
 	/** Orchestrator's own waiting time for agents, when the turn measured it. */
@@ -142,7 +143,6 @@ function turnViewOf(record: PodaDelegationRecord, cost: number | null): TurnView
 	const account = usage.account;
 	const all = turnAccount(record.turn);
 	const work = all ? accountWork(all) : null;
-	const cache = all ? all.cacheRead : null;
 	const start = usage.start?.total ?? null;
 	let waitShare: number | null = null;
 	if (account && usage.waiting) {
@@ -151,7 +151,7 @@ function turnViewOf(record: PodaDelegationRecord, cost: number | null): TurnView
 		if (input !== null && waited !== null && input > 0) waitShare = waited / input;
 	}
 	const waitMs = typeof usage.times?.waitingMs === "number" && Number.isFinite(usage.times.waitingMs) && usage.times.waitingMs >= 0 ? usage.times.waitingMs : null;
-	return { work, cache, start, waitShare, waitMs, cost };
+	return { work, cacheRead: all?.cacheRead ?? null, cacheWrite: all?.cacheWrite ?? null, start, waitShare, waitMs, cost };
 }
 
 function turnAverage(views: readonly TurnView[], key: keyof TurnView): number | null {
@@ -275,18 +275,14 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 	const turnsOf = (records: readonly PodaDelegationRecord[]): PodaDelegationRecord[] => once(records).filter((record) => record.kind === "turn" && record.turn !== undefined);
 	const currentTurns = turnsOf(current);
 	const { views: currentViews, mark } = turnViewsOf(currentTurns, history, book);
-	const measuredTurns = currentViews.filter((view) => view.work !== null || view.cache !== null || view.start !== null || view.waitShare !== null || view.waitMs !== null || view.cost !== null);
+	const measuredTurns = currentViews.filter((view) => view.work !== null || view.cacheRead !== null || view.cacheWrite !== null || view.start !== null || view.waitShare !== null || view.waitMs !== null || view.cost !== null);
 	const orchestrator: string[] = [];
 	if (measuredTurns.length > 0) {
 		const { views: previousViews, mark: prevMark } = turnViewsOf(turnsOf(previous), history, book);
-		const work = turnAverage(measuredTurns, "work");
-		const cache = turnAverage(measuredTurns, "cache");
 		const start = turnAverage(measuredTurns, "start");
 		const wait = turnAverage(measuredTurns, "waitShare");
 		const waitMs = turnAverage(measuredTurns, "waitMs");
 		const cost = turnAverage(measuredTurns, "cost");
-		const prevWork = turnAverage(previousViews, "work");
-		const prevCache = turnAverage(previousViews, "cache");
 		const prevStart = turnAverage(previousViews, "start");
 		const prevWait = turnAverage(previousViews, "waitShare");
 		const prevWaitMs = turnAverage(previousViews, "waitMs");
@@ -294,11 +290,12 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 		const count = currentTurns.length;
 		const of = (key: keyof TurnView): string => inTurns(measuredTurns, key, count);
 		const parts: string[] = [`${count} ${count === 1 ? "turno" : "turnos"}`];
-		if (work !== null && cache !== null) {
-			const before = prevWork !== null && prevCache !== null ? `${shortTurnTokens(Math.round(prevWork))} tokens y ${shortTurnTokens(Math.round(prevCache))} de caché` : "pocos datos";
-			parts.push(`${shortTurnTokens(Math.round(work))} tokens de trabajo y ${shortTurnTokens(Math.round(cache))} de caché por turno${of("work")} (${before})`);
-		} else {
-			parts.push("pocos datos");
+		// Each average is over the turns that have that figure, and says how many they are.
+		for (const [key, name] of [["work", "tokens de trabajo"], ["cacheRead", "de caché leída"], ["cacheWrite", "de caché escrita"]] as const) {
+			const average = turnAverage(measuredTurns, key);
+			const before = turnAverage(previousViews, key);
+			if (average !== null) parts.push(`${shortTurnTokens(Math.round(average))} ${name} por turno${of(key)} (${before !== null ? shortTurnTokens(Math.round(before)) : "pocos datos"})`);
+			else if (key === "work") parts.push("tokens de trabajo: pocos datos");
 		}
 		if (start !== null) parts.push(`arranca con ${shortTurnTokens(Math.round(start))}${of("start")} (${prevStart !== null ? shortTurnTokens(Math.round(prevStart)) : "pocos datos"})`);
 		else parts.push("arranca con pocos datos");
@@ -312,8 +309,15 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 
 	// Reparto: who did the work of the last 7 days. Looks come from the turn records' own calls.
 	const calls: Record<string, number> = {};
+	let looksMeasured = 0;
+	let looksAgain = 0;
 	for (const record of current) {
 		if (record.kind !== "turn" || !record.turn?.usage?.calls) continue;
+		const looks = record.turn.usage.looks;
+		if (looks) {
+			looksMeasured += looks.first + looks.other + looks.changed + looks.compacted + looks.again;
+			looksAgain += looks.again;
+		}
 		for (const [key, count] of Object.entries(record.turn.usage.calls)) {
 			if (typeof count === "number" && Number.isFinite(count)) calls[key] = (calls[key] ?? 0) + count;
 		}
@@ -325,8 +329,10 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 		reparto.push("pocos datos");
 	} else {
 		reparto.push(split.looks > 0 ? `${split.direct} ${split.direct === 1 ? "directo" : "directos"} (${split.looks} ${split.looks === 1 ? "mirada" : "miradas"})` : `${split.direct} ${split.direct === 1 ? "directo" : "directos"}`);
-		reparto.push(`${split.avoidedByMemory} ${split.avoidedByMemory === 1 ? "evitado por memoria" : "evitados por memoria"}`);
-		reparto.push(`${split.avoidedByRepeat} ${split.avoidedByRepeat === 1 ? "evitado por repetición" : "evitados por repetición"}`);
+		// Only those whose result was seen are measured, so it says out of how many.
+		if (looksMeasured >= MIN_CASES) reparto.push(`${looksAgain} de ${looksMeasured} miradas medidas repitieron lo mismo sin cambios`);
+		reparto.push(`${split.avoidedByMemory} ${split.avoidedByMemory === 1 ? "agente evitado por memoria" : "agentes evitados por memoria"}`);
+		reparto.push(`${split.avoidedByRepeat} ${split.avoidedByRepeat === 1 ? "agente evitado por repetición" : "agentes evitados por repetición"}`);
 		if (split.recallNotEnough > 0) reparto.push(`${split.recallNotEnough} ${split.recallNotEnough === 1 ? "recuerdo no bastó" : "recuerdos no bastaron"}`);
 		reparto.push(`${split.delegated} ${split.delegated === 1 ? "delegado" : "delegados"}`);
 		reparto.push(`${split.notStarted} ${split.notStarted === 1 ? "no arrancó" : "no arrancaron"}`);
@@ -350,24 +356,34 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 
 	// Calidad: only audits that name the work reviewed count as reviewed jobs; problems without an owner or of the
 	// orchestrator are counted as problems but do not invent a reviewed job.
-	const audits = current.filter((record) => record.audited || record.attributed || record.unattributed || record.orchestrator);
+	const audits = current.filter((record) => (record.verdict === undefined || isConclusiveAudit(record)) && (record.audited || record.attributed || record.unattributed || record.orchestrator));
 	const windowDefects = defectsByRun(audits);
 	const found = [...windowDefects.values()].reduce((sum, value) => sum + value, 0);
-	const unattributed = audits.reduce((sum, record) => sum + (record.unattributed ?? 0), 0);
-	const fromOrchestrator = audits.reduce((sum, record) => sum + (record.orchestrator ?? 0), 0);
+	const unowned = unownedProblems(audits);
+	const unattributed = unowned.unattributed;
+	const fromOrchestrator = unowned.orchestrator;
 	const problems = found + unattributed + fromOrchestrator;
 	const verified = verifiedRuns(history);
 	const reviewedIds = new Set<string>();
+	const cleanAudits = new Set<string>();
 	for (const record of audits) {
-		if (record.audited) reviewedIds.add(record.audited);
-		for (const [runId, count] of Object.entries(record.attributed ?? {})) if (count > 0) reviewedIds.add(runId);
+		const saidClean = record.verdict === "clean" || (record.verdict === undefined && record.clean === true);
+		if (record.audited) {
+			reviewedIds.add(record.audited);
+			if (saidClean) cleanAudits.add(record.audited);
+		}
+		for (const [runId, count] of Object.entries(record.attributed ?? {})) {
+			if (count <= 0) continue;
+			reviewedIds.add(runId);
+			if (saidClean) cleanAudits.add(runId);
+		}
 	}
 	const reviewed = reviewedIds.size;
 	let clean = 0;
 	let withProblems = 0;
 	for (const id of reviewedIds) {
 		if ((windowDefects.get(id) ?? 0) > 0) withProblems += 1;
-		else if (verified.has(id)) clean += 1;
+		else if (cleanAudits.has(id) && verified.has(id)) clean += 1;
 	}
 	const withoutVerdict = reviewed - clean - withProblems;
 	const workedTurns = new Set(history.filter((record) => record.kind === "run" && record.parent && outcomeOf(record) !== "not_started").map((record) => record.parent!));

@@ -178,10 +178,16 @@ export function gitBashTmpMatches(runTmpDir: string, env: NodeJS.ProcessEnv = pr
 	const candidates = [env.IDU_GIT_BASH, "bash", "C:/Program Files/Git/bin/bash.exe", "C:/Program Files/Git/usr/bin/bash.exe"].filter(
 		(value): value is string => typeof value === "string" && value.trim() !== "",
 	);
-	for (const bash of candidates) {
-		const result = spawnSync(bash, ["-c", "cygpath -w /tmp"], { env: childEnv, encoding: "utf8", timeout: 5_000, windowsHide: true });
-		const out = (result.stdout ?? "").trim();
-		if (result.status === 0 && out) return normalizedPath(out) === normalizedPath(runTmpDir);
+	const absent = new Set<string>();
+	// On a busy machine Git Bash sometimes does not start: nobody answering is asked once more, an answer is final.
+	for (let tries = 0; tries < 2; tries++) {
+		for (const bash of candidates) {
+			if (absent.has(bash)) continue;
+			const result = spawnSync(bash, ["-c", "cygpath -w /tmp"], { env: childEnv, encoding: "utf8", timeout: 5_000, windowsHide: true });
+			const out = (result.stdout ?? "").trim();
+			if (result.status === 0 && out) return normalizedPath(out) === normalizedPath(runTmpDir);
+			if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") absent.add(bash);
+		}
 	}
 	return false;
 }

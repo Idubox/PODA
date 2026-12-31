@@ -58,6 +58,21 @@ Cambiar de CLI abre otra conversación. Cambiar solo el modelo o el esfuerzo la 
 
 Para algo largo, pide que las decisiones queden en un documento del proyecto: la memoria guarda los últimos intercambios, no todo.
 
+## Consultar algo de fuera del proyecto
+
+Pídelo en tu mensaje y vale para esa tarea:
+
+- **Un repositorio público de GitHub:** «investiga https://github.com/…». Después puedes nombrarlo sin la dirección.
+- **Un archivo de tu equipo:** «lee C:\…\tarea.md», con la ruta completa. Solo ese archivo y solo para leer.
+
+Lo que aparece dentro de un texto pegado no da permiso. Si pegas el mensaje entero, PODA te pregunta antes de enviarlo.
+
+`/fuentes` enseña lo que puede leer la tarea; `/fuentes permitir …` y `/fuentes quitar …` lo cambian. Claves, bases de datos y carpetas privadas no se leen
+aunque lo pidas. Una tarea nueva empieza sin permisos.
+
+Tras retirar una fuente, PODA tampoco la pide ni la entrega a través de tus servidores MCP, se llamen como se llamen, aunque un agente ya esté trabajando.
+No puede impedir lo que una CLI haga con sus propias herramientas de red. Si una pregunta menciona un repositorio y no está claro que quieras leerlo, PODA pregunta.
+
 ## Mientras trabaja
 
 | Quiero | Comando |

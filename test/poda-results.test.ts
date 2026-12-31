@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ArmarioRecord } from "../src/poda/terminal/armario.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
+import { learningSummary } from "../src/poda/terminal/learning.js";
 import { resultsSummary } from "../src/poda/terminal/results.js";
 import { tokenAccount } from "../src/poda/terminal/token-accounting.js";
 
@@ -33,6 +34,9 @@ function run(slot: string, fields: Partial<PodaDelegationRecord> = {}): PodaDele
 		...fields,
 	};
 }
+
+/** What an audit of the work of `work-2` was given to read. */
+const READ_W2 = { files: ["src/w2.ts"], coverage: "full", hashes: { "src/w2.ts": "w2" } } as const;
 
 function direct(action: string, fields: Record<string, unknown> = {}): PodaDelegationRecord {
 	return { v: 1, at: ago(10), kind: "direct", parent: "poda-terminal:t:1", asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], direct: action, ...fields } as unknown as PodaDelegationRecord;
@@ -146,7 +150,7 @@ test("results: only direct edit counts, undo takes one back without going below 
 	const text = flat(out);
 	assert.doesNotMatch(text, /cambios? hechos? por el orquestador sin agente/);
 	// 3 edits + 3 undos + armario + test; predict and hit are not work.
-	assert.match(text, /Reparto 8 directos · 0 evitados por memoria · 0 evitados por repetición · 0 delegados · 0 no arrancaron/);
+	assert.match(text, /Reparto 8 directos · 0 agentes evitados por memoria · 0 agentes evitados por repetición · 0 delegados · 0 no arrancaron/);
 	assert.match(text, /de 3 archivos que PODA sugirió se usó 1/);
 	assertWidth(out);
 });
@@ -155,12 +159,12 @@ test("results: duplicated audits of the same work count once, and quality comes 
 	const parent = "poda-terminal:t:7";
 	const history = [
 		run("work-1", { at: ago(40), parent, runId: "IDU-w1", wrote: true }),
-		run("work-2", { at: ago(41), parent: "poda-terminal:t:8", runId: "IDU-w2", wrote: true }),
+		run("work-2", { at: ago(41), parent: "poda-terminal:t:8", runId: "IDU-w2", wrote: true, changed: ["src/w2.ts"], fileHashes: { "src/w2.ts": "w2" } }),
 		run("work-3", { at: ago(42), parent: "poda-terminal:t:9", runId: "IDU-w3", wrote: true }),
 		run("audit-1", { at: ago(30), audited: "IDU-w1", defects: 3, runId: "IDU-a1" }),
 		run("audit-1", { at: ago(29), audited: "IDU-w1", defects: 2, runId: "IDU-a2" }),
-		run("audit-1", { at: ago(28), audited: "IDU-w2", clean: true, runId: "IDU-a3" }),
-		run("audit-1", { at: ago(27), audited: "IDU-w2", clean: true, runId: "IDU-a4" }),
+		run("audit-1", { at: ago(28), audited: "IDU-w2", clean: true, evidence: READ_W2, runId: "IDU-a3" }),
+		run("audit-1", { at: ago(27), audited: "IDU-w2", clean: true, evidence: READ_W2, runId: "IDU-a4" }),
 		run("audit-1", { at: ago(26), audited: "IDU-w3", defects: 1, runId: "IDU-a5" }),
 		{ v: 1 as const, at: ago(25), kind: "correction" as const, parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: ["corrected"] as const },
 	];
@@ -172,10 +176,10 @@ test("results: duplicated audits of the same work count once, and quality comes 
 test("results: quality counts reviewed work only when named, and says sin veredicto instead of hiding a job without verdict", () => {
 	const history = [
 		run("work-1", { at: ago(40), runId: "IDU-w1", wrote: true }),
-		run("work-2", { at: ago(41), runId: "IDU-w2", wrote: true }),
+		run("work-2", { at: ago(41), runId: "IDU-w2", wrote: true, changed: ["src/w2.ts"], fileHashes: { "src/w2.ts": "w2" } }),
 		run("work-3", { at: ago(42), runId: "IDU-w3", wrote: true }),
 		run("audit-1", { at: ago(30), audited: "IDU-w1", runId: "IDU-a1" }),
-		run("audit-1", { at: ago(29), audited: "IDU-w2", clean: true, runId: "IDU-a2" }),
+		run("audit-1", { at: ago(29), audited: "IDU-w2", clean: true, evidence: READ_W2, runId: "IDU-a2" }),
 		run("audit-1", { at: ago(28), audited: "IDU-w3", defects: 2, runId: "IDU-a3" }),
 		run("audit-1", { at: ago(27), unattributed: 1, orchestrator: 2, runId: "IDU-a4" }),
 	];
@@ -196,6 +200,59 @@ test("results: quality counts reviewed work only when named, and says sin veredi
 	];
 	const noProblems = flat(resultsSummary(withoutVerdict, [], NOW));
 	assert.match(noProblems, /Calidad pocos datos: 0 de 1 trabajo revisado sin problemas · 1 sin veredicto · 0 problemas encontrados/);
+
+	// A clean audit of a job whose changes nobody knows does not prove it.
+	const unknownChanges = [
+		run("work-1", { at: ago(40), runId: "IDU-w1", wrote: true }),
+		run("audit-1", { at: ago(30), audited: "IDU-w1", clean: true, runId: "IDU-a1" }),
+	];
+	assert.match(flat(resultsSummary(unknownChanges, [], NOW)), /0 de 1 trabajo revisado sin problemas · 1 sin veredicto/);
+});
+
+test("audit-1: an inconclusive audit plus a good test is not reviewed without problems", () => {
+	const history = [
+		run("work-1", { at: ago(60), runId: "IDU-w1", wrote: true, changed: ["src/a.ts"], fileHashes: { "src/a.ts": "h1" } }),
+		direct("test", { at: ago(50), ok: true, testName: "test", testScope: ["src/a.ts"], testRevision: { "src/a.ts": "h1" } }),
+		run("audit-1", { at: ago(40), runId: "IDU-a1", audited: "IDU-w1", defects: 0, verdict: "inconclusive" }),
+	];
+	assert.match(flat(resultsSummary(history, [], NOW)), /Calidad pocos datos: 0 de 0 trabajos revisados sin problemas/);
+});
+
+test("audit-1: /resultados and /aprendizaje agree on cases 7 to 12", () => {
+	const work = (id: string, minutes: number, fields: Partial<PodaDelegationRecord> = {}) =>
+		run("work-1", { at: ago(minutes), runId: id, wrote: true, changed: ["src/a.ts"], fileHashes: { "src/a.ts": "h1" }, ...fields });
+	const pass = (minutes: number, fields: Record<string, unknown> = {}) =>
+		direct("test", { at: ago(minutes), ok: true, testName: "test", testScope: ["src/a.ts"], testRevision: { "src/a.ts": "h1" }, ...fields });
+	const cleanAudit = (id: string, minutes: number, runId: string) =>
+		run("audit-1", { at: ago(minutes), runId: id, wrote: false, changed: [], clean: true, verdict: "clean", audited: runId, reviewed: [runId], evidence: { files: ["src/a.ts"], coverage: "full", hashes: { "src/a.ts": "h1" } } });
+	const both = (history: PodaDelegationRecord[]) => ({ l: flat(learningSummary(history, NOW)), r: flat(resultsSummary(history, [], NOW)) });
+
+	// 7. A current failed test blocks verification by test and by clean audit.
+	const failed = both([work("IDU-7", 60), pass(50), pass(40, { ok: false }), cleanAudit("IDU-a7", 30, "IDU-7")]);
+	assert.match(failed.l, /; 0 trabajos quedaron verificados/);
+	assert.match(failed.r, /0 de 1 trabajo revisado sin problemas · 1 sin veredicto · 0 problemas encontrados/);
+	// 8. Partial then full coverage is full, not partial.
+	const full = both([work("IDU-8", 60, { changed: ["src/a.ts", "test/a.test.ts"], fileHashes: { "src/a.ts": "h1", "test/a.test.ts": "h2" } }), pass(50, { testScope: ["test/a.test.ts"], testRevision: { "test/a.test.ts": "h2" } }), pass(40, { testScope: [], testRevision: { "src/a.ts": "h1", "test/a.test.ts": "h2" } }), cleanAudit("IDU-a8", 30, "IDU-8")]);
+	assert.match(full.l, /; 1 trabajos quedaron verificados/);
+	assert.match(full.r, /1 de 1 trabajo revisado sin problemas/);
+	// 9. A later defect audit is not erased by an earlier test.
+	const defects = both([work("IDU-9", 60), pass(50), run("audit-1", { at: ago(40), runId: "IDU-a9", wrote: false, changed: [], audited: "IDU-9", defects: 1, attributed: { "IDU-9": 1 }, attributedDefectKeys: { "IDU-9": ["k"] }, defectKeys: ["k"] })]);
+	assert.match(defects.l, /; 0 trabajos quedaron verificados/);
+	assert.match(defects.l, /encontraron 1 problemas/);
+	assert.match(defects.r, /0 de 1 trabajo revisado sin problemas · 1 problema encontrado/);
+	// 10. A missing fingerprint does not prove; 11. asked "test" without testName is not a test.
+	for (const history of [
+		[work("IDU-10", 60, { fileHashes: undefined }), pass(50, { testRevision: { "src/a.ts": "missing" } })],
+		[work("IDU-11", 60), pass(50, { testName: undefined, asked: "test" })],
+	]) {
+		const seen = both(history);
+		assert.match(seen.l, /; 0 trabajos quedaron verificados/);
+		assert.match(seen.r, /Calidad pocos datos: 0 de 0 trabajos revisados sin problemas/);
+	}
+	// 12. An inconclusive audit is not a review, even when a test verifies the work.
+	const inconclusive = both([work("IDU-12", 60), pass(50), run("audit-1", { at: ago(40), runId: "IDU-a12", wrote: false, changed: [], audited: "IDU-12", defects: 0, verdict: "inconclusive" })]);
+	assert.match(inconclusive.l, /· 0 auditorías revisaron/);
+	assert.match(inconclusive.r, /Calidad pocos datos: 0 de 0 trabajos revisados sin problemas/);
 });
 
 test("results: mixed accounting versions and CLIs are not averaged together", () => {
@@ -231,7 +288,7 @@ test("results: Reparto says who did the work, including direct actions, looks, h
 		run("explore-2", { at: ago(14), parent, needHash: "no", outcome: "not_started", ok: false, tokens: null, runId: null }),
 	];
 	const out = resultsSummary(history, [], NOW);
-	assert.match(flat(out), /Reparto 2 directos · 1 evitado por memoria · 1 evitado por repetición · 1 recuerdo no bastó · 1 delegado · 1 no arrancó/);
+	assert.match(flat(out), /Reparto 2 directos · 1 agente evitado por memoria · 1 agente evitado por repetición · 1 recuerdo no bastó · 1 delegado · 1 no arrancó/);
 	assertWidth(out);
 });
 
@@ -268,10 +325,10 @@ test("results: every line fits 100 columns and the whole view stays around ten l
 		run("explore-1", { at: ago(66), outcome: "not_started", ok: false, tokens: null, runId: null }),
 		run("work-3", { at: ago(67), outcome: "unknown", tokens: null, durationMs: 1000 }),
 		run("work-1", { at: ago(40), parent, runId: "IDU-long-w1", wrote: true }),
-		run("work-2", { at: ago(41), runId: "IDU-long-w2", wrote: true }),
+		run("work-2", { at: ago(41), runId: "IDU-long-w2", wrote: true, changed: ["src/w2.ts"], fileHashes: { "src/w2.ts": "w2" } }),
 		run("work-3", { at: ago(42), runId: "IDU-long-w3", wrote: true }),
 		run("audit-1", { at: ago(30), audited: "IDU-long-w1", defects: 4, unattributed: 2, orchestrator: 1 }),
-		run("audit-1", { at: ago(29), audited: "IDU-long-w2", clean: true }),
+		run("audit-1", { at: ago(29), audited: "IDU-long-w2", clean: true, evidence: READ_W2 }),
 		run("audit-1", { at: ago(28), audited: "IDU-long-w3", defects: 2 }),
 		direct("edit", { at: ago(20) }),
 		direct("edit", { at: ago(19) }),
@@ -289,8 +346,18 @@ test("results: every line fits 100 columns and the whole view stays around ten l
 	assert.ok(out.split("\n").length <= 11, `view has ${out.split("\n").length} lines`);
 	assert.match(flat(out), /Eficiencia 106k tokens por trabajo terminado \(pocos datos\) · mediana 4 min \(pocos datos\)/);
 	assert.doesNotMatch(flat(out), /cambios? hechos? por el orquestador sin agente/);
-	assert.match(flat(out), /Reparto 3 directos · 0 evitados por memoria · 0 evitados por repetición · 12 delegados · 2 no arrancaron/);
+	assert.match(flat(out), /Reparto 3 directos · 0 agentes evitados por memoria · 0 agentes evitados por repetición · 12 delegados · 2 no arrancaron/);
 	assert.match(flat(out), /Eficacia 82 % terminó: 9 de 11 \(pocos datos\) · 1 a medias · 1 falló · 2 no arrancaron · 1 sin saberse/);
 	assert.match(flat(out), /Calidad 3 trabajos revisados, 1 sin problemas · 9 problemas encontrados · 0 correcciones tuyas/);
 	assert.match(flat(out), /Mochila de 5 herramientas entregadas se usó 1 \(20 %\) · 1 se pidió aparte · de 3 archivos que PODA sugirió se usó 1/);
+});
+
+test("audit-2: a legacy audit without verdict or clean does not make tested work clean", () => {
+	const work = run("work-1", { at: ago(60), runId: "IDU-w1", wrote: true, changed: ["src/a.ts"], fileHashes: { "src/a.ts": "h1" } });
+	const pass = direct("test", { at: ago(50), ok: true, testName: "test", testScope: ["src/a.ts"], testRevision: { "src/a.ts": "h1" } });
+	const audit = run("audit-1", { at: ago(40), runId: "IDU-a1", audited: "IDU-w1", defects: 0 });
+	const out = flat(resultsSummary([work, pass, audit], [], NOW));
+	assert.match(out, /Calidad pocos datos: 0 de 1 trabajo revisado sin problemas · 1 sin veredicto/);
+	const learned = flat(learningSummary([work, pass, audit], NOW));
+	assert.doesNotMatch(learned, /1 auditorías revisaron trabajo de agentes y encontraron 0 problemas/);
 });

@@ -31,7 +31,7 @@ import { closeLeftoverServers } from "./leftover-servers.js";
 import { isProcessAlive, sampleProcessRssBytes } from "./process-utils.js";
 import { killChildTreeAsync, probeRunDescendants } from "./poda/terminal/process-kill.js";
 import { cleanupRunTmp, prepareRunTmp, sweepStaleRunTmp } from "./run-tmp.js";
-import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
+import { shouldCountTurn, canonicalHarnessName, runSucceeded } from "./session-policy.js";
 import { higherTier } from "./data-tiers.js";
 import { getSessionKey, extractNativeSessionId } from "./session-ids.js";
 import { describeOutcome, extractSummaryOutcome } from "./summary.js";
@@ -286,7 +286,7 @@ function usageBefore(spec: RunnerSpec): (RunRecord["usage"] | undefined)[] {
 	try {
 		const runs = loadSessionTree()[getSessionKey(spec.workingDir, spec.sessionId)]?.runs ?? [];
 		const records = runs.filter((id) => id !== spec.runId).map((id) => JSON.parse(readFileSync(join(dirname(spec.sessionPath), `${id}.json`), "utf8")) as RunRecord);
-		const counted = records.filter((run) => run.usage?.captured || run.status === "completed").map((run) => run.usage);
+		const counted = records.filter((run) => run.usage?.captured || runSucceeded(run)).map((run) => run.usage);
 		return counted.length > 0 ? counted : [undefined];
 	} catch {
 		return [undefined];

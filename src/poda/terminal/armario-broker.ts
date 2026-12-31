@@ -13,6 +13,7 @@ import { redactSecretsDeep, redactSecretsInText, scanFileContent } from "../../s
 import { resolveWorkerMcpLaunch, type WorkerMcpLaunch } from "../../worker-capsule.js";
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { killProcessTreeAsync } from "./process-kill.js";
+import type { SourceGuard } from "./task-sources.js";
 import { checkedMochilaServerLaunch, mochilaItemFor } from "./mochila.js";
 
 export const ARMARIO_SERVER = "poda";
@@ -98,6 +99,17 @@ export interface ArmarioBrokerSpec {
 	readonly suggested: readonly string[];
 	/** A read-only agent: tools that say they write are refused. */
 	readonly readOnly: boolean;
+	/** The task it works for, where PODA keeps it: what the user withdraws from it counts from the next call, although the agent was already at work. */
+	readonly task?: { readonly id: string; readonly root: string };
+}
+
+/** The guard of an agent that works for a task, loaded only then. */
+export async function armarioSourceGuard(spec: Pick<ArmarioBrokerSpec, "task" | "workingDir">): Promise<SourceGuard | undefined> {
+	if (!spec.task) return undefined;
+	const { id, root } = spec.task;
+	const [{ filePodaTaskStore }, { sourceGuard }] = await Promise.all([import("./task-recovery.js"), import("./task-sources.js")]);
+	const store = filePodaTaskStore(spec.workingDir, { root });
+	return sourceGuard(() => store.getTask(id), spec.workingDir, true);
 }
 
 /** One request the agent made, as the log keeps it. */
@@ -200,6 +212,7 @@ export function armarioBrokerArgs(scriptPath: string, spec: ArmarioBrokerSpec): 
 		"--servers", spec.servers.join(","),
 		"--suggest", spec.suggested.join(","),
 		...(spec.readOnly ? ["--read-only"] : []),
+		...(spec.task ? ["--task", spec.task.id, "--task-root", spec.task.root] : []),
 	];
 }
 
@@ -502,6 +515,7 @@ export class ArmarioBroker {
 		private readonly spec: ArmarioBrokerSpec,
 		// Memoria is PODA's own: started from PODA, never from the user's configuration.
 		private readonly launchOf: (server: string) => WorkerMcpLaunch | null = (server) => (server.toLowerCase() === MEMORIA_SERVER ? memoriaLaunch(spec.workingDir) : resolveWorkerMcpLaunch(spec.harness, server, { homeDir: spec.homeDir })),
+		private readonly guard?: SourceGuard,
 	) {}
 
 	private skills(): ArmarioSkill[] {
@@ -651,6 +665,8 @@ export class ArmarioBroker {
 				const name = this.server(input.server.trim());
 				if (!name) return textResult(`The armario has no server "${input.server}". Call it without arguments to see what there is.`, true);
 				const toolName = typeof input.tool === "string" ? input.tool.trim() : "";
+				const withdrawn = toolName ? this.guard?.(name, input.arguments) : null;
+				if (withdrawn) return textResult(withdrawn, true);
 				const child = await this.child(name);
 				const tools = child.tools ?? [];
 				// Only what worked is written: a refused or failed request must not teach the decider to hand that server over.
@@ -664,14 +680,23 @@ export class ArmarioBroker {
 				if (this.spec.readOnly && !this.readable(name, tool))
 					return textResult(`${name}.${toolName} does not say it only reads, and this agent only reads.`, true);
 				const toolArgs = typeof input.arguments === "object" && input.arguments !== null && !Array.isArray(input.arguments) ? input.arguments : {};
+				// The server may have taken long to start: what was withdrawn meanwhile is not asked for.
+				const since = this.guard?.(name, input.arguments);
+				if (since) return textResult(since, true);
 				const result = (await child.request("tools/call", { name: toolName, arguments: toolArgs }, TOOL_CALL_TIMEOUT_MS)) as ToolResult;
+				// Withdrawn while it was being asked, or reached by a name that the call did not say.
+				const late = this.guard?.(name, input.arguments, result ?? "");
+				if (late) return textResult(late, true);
 				// A tool that answered with an error did not do what was asked: it teaches nothing.
 				if (result?.isError !== true) this.log({ kind: "server", name, tool: toolName });
 				return result;
 			}
 			return textResult(this.catalog());
 		} catch (err) {
-			return textResult(`The armario could not do it: ${err instanceof Error ? err.message : String(err)}`, true);
+			const said = err instanceof Error ? err.message : String(err);
+			// An error of the server is an answer of it too.
+			const withdrawn = typeof input.server === "string" ? this.guard?.(input.server.trim(), input.arguments, said) : null;
+			return textResult(withdrawn ?? `${ARMARIO_FAILED}: ${said}`, true);
 		}
 	}
 
@@ -743,5 +768,11 @@ export function runArmarioBroker(io: { readonly input: NodeJS.ReadableStream; re
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	const spec = parseArmarioBrokerArgs(process.argv.slice(2));
-	void runArmarioBroker({ input: process.stdin, output: process.stdout, broker: new ArmarioBroker(spec) }).then(() => process.exit(0));
+	// Its guard is loaded before the first request is read: without it, an agent of a task gets no armario.
+	void armarioSourceGuard(spec)
+		.then((guard) => runArmarioBroker({ input: process.stdin, output: process.stdout, broker: new ArmarioBroker(spec, undefined, guard) }))
+		.then(
+			() => process.exit(0),
+			() => process.exit(1),
+		);
 }

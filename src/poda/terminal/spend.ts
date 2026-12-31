@@ -15,7 +15,7 @@ import { canonicalHarnessName } from "../../session-policy.js";
 import { quotaSource } from "../../slot-availability.js";
 import type { QuotaSnapshot } from "../../types.js";
 import { outcomeOf, type PodaDelegationRecord } from "./delegations.js";
-import { limitAccountOf, quotaReadingOf, readAccountQuota, RESET_TOLERANCE_MS, SAMPLE_MAX_AGE_MS, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
+import { limitAccountOf, quotaReadingOf, readAccountQuota, renewedBetween, SAMPLE_MAX_AGE_MS, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
 
 /** `subscription` and `plan` are paid by the period, `api` by use. Null: nobody said it. */
 export type PodaBilling = "plan" | "api" | "subscription";
@@ -162,7 +162,7 @@ const WORK_KINDS: ReadonlySet<string> = new Set(["run", "turn", "aux"]);
 type Step = { readonly amount: number | null; readonly unit: QuotaUse["unit"]; readonly step: number; readonly why?: QuotaUse["why"] };
 
 /** How much one window, or the balance, went down between two readings; null amount when they cannot be compared. */
-function stepBetween(name: string, before: PodaQuotaReading | null, after: PodaQuotaReading | null): Step {
+export function stepBetween(name: string, before: PodaQuotaReading | null, after: PodaQuotaReading | null): Step {
 	if (name === BALANCE) {
 		const unit = (after?.balance ?? before?.balance)?.unit ?? "usd";
 		const b = before?.balance;
@@ -179,14 +179,7 @@ function stepBetween(name: string, before: PodaQuotaReading | null, after: PodaQ
 	if (typeof b !== "number" || typeof a !== "number") return { amount: null, unit: "percent", step: 1, why: "no_reading" };
 	// Several providers give whole points only: two whole figures do not prove anything finer.
 	const step = Number.isInteger(b) && Number.isInteger(a) ? 1 : 0.01;
-	const renewsBefore = Date.parse(before!.resets?.[name] ?? "");
-	const renewsAfter = Date.parse(after!.resets?.[name] ?? "");
-	const readAt = Date.parse(after!.at);
-	if (Number.isFinite(renewsBefore)) {
-		if (renewsBefore <= readAt) return { amount: null, unit: "percent", step, why: "renewed" };
-		// The renewal of a window nobody has used yet slides with the clock: a real one moves by the length of the window.
-		if (Number.isFinite(renewsAfter) && Math.abs(renewsAfter - renewsBefore) > readAt - Date.parse(before!.at) + RESET_TOLERANCE_MS) return { amount: null, unit: "percent", step, why: "renewed" };
-	}
+	if (renewedBetween({ at: before!.at, resetsAt: before!.resets?.[name] }, { at: after!.at, resetsAt: after!.resets?.[name] })) return { amount: null, unit: "percent", step, why: "renewed" };
 	const down = Math.round((b - a) * 100) / 100;
 	return down < 0 ? { amount: null, unit: "percent", step, why: "went_up" } : { amount: down, unit: "percent", step };
 }

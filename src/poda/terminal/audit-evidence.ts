@@ -5,13 +5,15 @@
  * and hands it over with the request. When there is nothing it can hand over, it says so and nobody is started.
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { safeGitEnv } from "../../git-safe.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import type { PodaDelegationRecord } from "./delegations.js";
-import { screenOf } from "./learning.js";
+import { AUDIT_COMPLETE, screenOf } from "./learning.js";
 import { containedPath, forbiddenReason } from "./manos.js";
+import { hashTaskContent } from "./task-recovery.js";
 
 /**
  * What the request and its evidence may take. The CLIs get their task as an argument, and Windows takes 32,767 characters for the
@@ -39,6 +41,12 @@ export type AuditEvidence =
 			readonly coverage: "full" | "partial" | "none";
 			/** The files whose changes it was given. */
 			readonly files?: readonly string[];
+			/** Those of `files` that were only named, to be read whole: nothing shows that they were, so they prove nothing. */
+			readonly named?: readonly string[];
+			/** Content fingerprint of each file shown, taken when the audit was prepared. */
+			readonly hashes?: Readonly<Record<string, string>>;
+			/** Digest of the evidence text, to tell two reviews apart. */
+			readonly digest?: string;
 			/** One line for the orchestrator. */
 			readonly note: string;
 	  };
@@ -60,6 +68,18 @@ interface Change {
 	readonly path: string;
 	/** Its part of the diff. Null for a file git does not track yet, read only if it is going to be shown. */
 	readonly chunk: string | null;
+	/** Of a file as it is on disk: its mark before git read it. Git reads it more than once, so its diff alone does not say that nobody wrote it meanwhile. */
+	readonly mark?: string | null;
+}
+
+/** What tells a file from itself written again. */
+function markOf(dir: string, path: string): string | null {
+	try {
+		const info = statSync(resolve(dir, path), { bigint: true });
+		return `${info.ino}:${info.size}:${info.mtimeNs}`;
+	} catch {
+		return null;
+	}
 }
 
 interface Source {
@@ -91,20 +111,22 @@ function gitIn(dir: string): Git {
 
 const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--relative", "--submodule=short", "--ignore-submodules=dirty"];
 
-/** The changes of git between two points, one by file, or null when its answer cannot be split with certainty. */
-function changesBetween(git: Git, ends: readonly string[], heading = ""): Change[] | null {
+/** The changes of git between two points, one by file, or null when its answer cannot be split with certainty. `disk`: the second is the files of that folder as they are. */
+function changesBetween(git: Git, ends: readonly string[], { heading = "", disk }: { readonly heading?: string; readonly disk?: string } = {}): Change[] | null {
 	const listed = git(...DIFF, "--name-status", "-z", ...ends, "--");
-	const whole = git(...DIFF, ...ends, "--");
-	if (listed === null || whole === null) return null;
+	if (listed === null) return null;
 	const paths = listed.split("\0").filter(Boolean).filter((_, index) => index % 2 === 1);
+	const marks = disk === undefined ? null : paths.map((path) => markOf(disk, path));
+	const whole = git(...DIFF, ...ends, "--");
+	if (whole === null) return null;
 	// Every line of a file starts with a space, + or -: only a new file of the diff can start like this.
 	const chunks = whole.split(/\n(?=diff --git )/).filter((chunk) => chunk.startsWith("diff --git "));
 	if (chunks.length !== paths.length) return null;
-	return paths.map((path, index) => ({ path: path.replace(/\\/g, "/"), chunk: `${heading}${chunks[index]!.trimEnd()}` }));
+	return paths.map((path, index) => ({ path: path.replace(/\\/g, "/"), chunk: `${heading}${chunks[index]!.trimEnd()}`, ...(marks ? { mark: marks[index]! } : {}) }));
 }
 
 /** What the request asks to review: the range or the commits it names, or else what is not committed yet. */
-function sourceOf(git: Git, need: string): Source | { readonly error: string } {
+function sourceOf(git: Git, dir: string, need: string): Source | { readonly error: string } {
 	if (git("rev-parse", "--is-inside-work-tree")?.trim() !== "true") return { error: "this folder is not a git repository, or git did not answer" };
 	const unreadable = { error: "git did not give the changes in a form that can be split by file (a merge with conflicts, or too many changes)" };
 	const commit = (ref: string): string | null => git("rev-parse", "--verify", "--quiet", `${ref}^{commit}`)?.trim() || null;
@@ -133,14 +155,14 @@ function sourceOf(git: Git, need: string): Source | { readonly error: string } {
 	if (commits.length > 0) {
 		const changes: Change[] = [];
 		for (const sha of commits) {
-			const some = changesBetween(git, [commit(`${sha}^1`) ?? EMPTY_TREE, sha], commits.length > 1 ? `commit ${short(sha)}\n` : "");
+			const some = changesBetween(git, [commit(`${sha}^1`) ?? EMPTY_TREE, sha], { heading: commits.length > 1 ? `commit ${short(sha)}\n` : "" });
 			if (!some) return unreadable;
 			changes.push(...some);
 		}
 		return { what: `commit ${commits.map(short).join(", ")}`, committed: true, changes };
 	}
 	const head = commit("HEAD");
-	const tracked = changesBetween(git, [head ?? EMPTY_TREE]);
+	const tracked = changesBetween(git, [head ?? EMPTY_TREE], { disk: dir });
 	const untracked = git("ls-files", "--others", "--exclude-standard", "-z");
 	if (!tracked || untracked === null) return unreadable;
 	return { what: head ? `uncommitted changes against ${short(head)}` : "everything here, with nothing committed yet", committed: false, changes: [...tracked, ...untracked.split("\0").filter(Boolean).map((path) => ({ path, chunk: null }))] };
@@ -234,7 +256,7 @@ export function auditEvidence(params: {
 		return { kind: "ready", text: `[PODA has no changes to show for this request: ${reason}. Review the files named below as they are now.]`, coverage: "none", note: `the auditor got no changes, only the files named: ${reason}` };
 	};
 	const git = gitIn(workingDir);
-	const source = sourceOf(git, params.need);
+	const source = sourceOf(git, workingDir, params.need);
 	if ("error" in source) return without(source.error, "Name a commit or a range of this repository, or give in `files` what to review.");
 	if (source.changes.length === 0) return without(source.committed ? `${source.what} changes no file of this folder` : "there are no uncommitted changes", "Name the commit or range to review, or give `files`.");
 
@@ -281,14 +303,19 @@ export function auditEvidence(params: {
 		lost.push(`the rest of the diff of ${only.path} (too long)`);
 	}
 	// New files come last: one that does not fit can be read whole, and all of it is the change.
+	/** The fingerprint of each one shown, of the same bytes. */
+	const written = new Map<string, string>();
 	for (const { path, chunk } of chosen) {
 		if (chunk !== null) continue;
 		const raw = newFileChunk(workingDir, path);
-		const text = raw === null || raw === "binary" || raw === "long" ? raw : redactSecretsInText(raw);
+		const text = raw === null || typeof raw === "string" ? raw : redactSecretsInText(raw.text);
 		if (text === "binary") lost.push(`${path} (binary)`);
 		else if (text === null) lost.push(`${path} (unreadable)`);
 		else if (text === "long" || total + sizeOf(text) + path.length + 12 > room) readWhole.push(path);
-		else show(path, text);
+		else {
+			show(path, text);
+			if (raw && typeof raw !== "string") written.set(path, raw.hash);
+		}
 	}
 	if (shown.length + readWhole.length === 0) return without(`none of the changes can be shown as text: ${names(lost)}`, "Review those yourself.");
 
@@ -303,7 +330,8 @@ export function auditEvidence(params: {
 		...(readWhole.length ? [`New files, not shown because of their length. Read them whole: ${readWhole.join(", ")}`] : []),
 		...(others.length ? [`Also changed, but not part of this review: ${names(others)}`] : []),
 		...(lost.length ? [`Not shown: ${names(lost)}`] : []),
-		'If you find no problem, say "No problems found." If you cannot review these changes, say "Audit blocked" and why.',
+		`If you reviewed all of them, found no problem and would deliver them as they are, end your answer with this line alone, word by word, not quoted and with nothing after it: ${AUDIT_COMPLETE}`,
+		'PODA takes no other words for a clean audit. If you left something unread or unfinished, or have a doubt or an objection, do not write that line: say "Audit incomplete" and why. If you cannot review these changes, say "Audit blocked" and why.',
 		START,
 		...shown.map(({ text }) => text),
 		END,
@@ -315,11 +343,48 @@ export function auditEvidence(params: {
 		...(others.length ? [`left out, name them in \`files\` to include them: ${names(others)}`] : []),
 		...(lost.length ? [`not shown to it: ${names(lost)}`] : []),
 	].join("; ");
-	return { kind: "ready", text: lines.join("\n"), coverage: lost.length ? "partial" : "full", files: [...shown.map(({ path }) => path), ...readWhole], note };
+	const evidenceFiles = [...shown.map(({ path }) => path), ...readWhole];
+	const text = lines.join("\n");
+	// Only of what it was given. That it read the ones only named is its word: they may count as audited, never as verified.
+	// And of the very content it was given: a file that is no longer that (written meanwhile, changed since the commit it reviews, or
+	// written again where that one deleted it) has none.
+	const hashes: Record<string, string> = {};
+	for (const change of chosen) {
+		const { path, chunk } = change;
+		const hash = chunk === null ? written.get(path) : shown.some((one) => one.path === path) ? hashOfResult(workingDir, change) : null;
+		if (hash) hashes[path] = hash;
+	}
+	return {
+		kind: "ready",
+		text,
+		// With nothing given, only named, there is no telling that anything was reviewed.
+		coverage: lost.length || shown.length === 0 ? "partial" : "full",
+		files: evidenceFiles,
+		...(readWhole.length ? { named: readWhole } : {}),
+		hashes,
+		digest: createHash("sha256").update(text).digest("hex").slice(0, 16),
+		note,
+	};
 }
 
-/** A new file as the diff would show it, or why it cannot be shown. */
-function newFileChunk(workingDir: string, path: string): string | "binary" | "long" | null {
+/** The fingerprint of a file when its content is the one its diff ends at, by the name that git gives to that content; null when it is another. */
+function hashOfResult(workingDir: string, { path, chunk, mark }: Change): string | null {
+	const name = /^index [0-9a-f]+\.\.([0-9a-f]{7,64})(?: |$)/m.exec((chunk ?? "").split("\n@@ ", 1)[0]!)?.[1];
+	if (!name || mark === null) return null;
+	try {
+		const bytes = readFileSync(resolve(workingDir, path));
+		if (mark !== undefined && markOf(workingDir, path) !== mark) return null;
+		// Git may keep it with other line endings than the disk.
+		const kept = [bytes, Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1")];
+		const same = kept.some((one) => createHash("sha1").update(`blob ${one.length}\0`).update(one).digest("hex").startsWith(name));
+		return same ? hashTaskContent(bytes) : null;
+	} catch {
+		return null;
+	}
+}
+
+/** A new file as the diff would show it, with the fingerprint of what was read, or why it cannot be shown. */
+function newFileChunk(workingDir: string, path: string): { readonly text: string; readonly hash: string } | "binary" | "long" | null {
 	try {
 		const target = resolve(workingDir, path);
 		const info = statSync(target);
@@ -328,7 +393,7 @@ function newFileChunk(workingDir: string, path: string): string | "binary" | "lo
 		const bytes = readFileSync(target);
 		if (bytes.subarray(0, 8_000).includes(0)) return "binary";
 		const lines = bytes.toString("utf8").replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
-		return `new file ${path}\n${lines.map((line) => `+${line}`).join("\n")}`;
+		return { text: `new file ${path}\n${lines.map((line) => `+${line}`).join("\n")}`, hash: hashTaskContent(bytes) };
 	} catch {
 		return null;
 	}
