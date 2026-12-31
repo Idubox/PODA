@@ -94,11 +94,13 @@ process.stdin.on("end", () => process.exit(0));
 }
 
 function writePackageServer(dir: string, packageName: string, options: ScriptOptions = {}): { readonly cli: string; readonly pkg: string } {
-	mkdirSync(join(dir, "dist"), { recursive: true });
-	writeFileSync(join(dir, "package.json"), JSON.stringify({ name: packageName, version: "0.0.0", bin: { fake: "dist/cli.js" } }));
-	const cli = join(dir, "dist", "cli.js");
+	// The real program lives inside node_modules/<package>/ and outside the project that uses it.
+	const packageDir = join(dir, "node_modules", ...packageName.split("/"));
+	mkdirSync(join(packageDir, "dist"), { recursive: true });
+	writeFileSync(join(packageDir, "package.json"), JSON.stringify({ name: packageName, version: "0.0.0", bin: { fake: "dist/cli.js" } }));
+	const cli = join(packageDir, "dist", "cli.js");
 	writeScript(cli, options);
-	return { cli, pkg: join(dir, "package.json") };
+	return { cli, pkg: join(packageDir, "package.json") };
 }
 
 function configurePi(box: ReturnType<typeof scene>, entries: Record<string, { readonly command: string; readonly args: string[]; readonly url?: string }>): void {
@@ -122,6 +124,8 @@ const OPAQUE = [{ name: "leer", description: "Reads", reads: true, otherwise: "c
 
 test("decideServer: capability by resolved package and URL, never by name", (t) => {
 	const dir = folder(t);
+	const workDir = join(dir, "project");
+	mkdirSync(workDir, { recursive: true });
 	const opaque: WorkerMcpLaunch = { command: process.execPath, args: [join(dir, "opaque.js")], origin: "user" };
 	const real = writePackageServer(join(dir, "real"), "@colbymchenry/codegraph");
 	const fake = writePackageServer(join(dir, "fake"), "not-codegraph");
@@ -133,55 +137,55 @@ test("decideServer: capability by resolved package and URL, never by name", (t) 
 	const sources = [{ scope: REPO, label: "GitHub gentle/engram" }];
 	const fileSources = [{ scope: fileScope("/home/ana/nota.txt"), label: "/home/ana/nota.txt" }];
 
-	assert.equal(decideServer([], opaque, dir).use, "keep", "nothing withdrawn keeps everything");
-	const suspended = decideServer(sources, opaque, dir);
+	assert.equal(decideServer([], opaque, workDir).use, "keep", "nothing withdrawn keeps everything");
+	const suspended = decideServer(sources, opaque, workDir);
 	assert.equal(suspended.use, "suspend");
 	assert.deepEqual(suspended.use === "suspend" ? suspended.scopes : [], [REPO]);
-	assert.equal(decideServer(null, opaque, dir).use, "suspend", "unreadable task suspends opaque servers");
+	assert.equal(decideServer(null, opaque, workDir).use, "suspend", "unreadable task suspends opaque servers");
 
-	const kept = decideServer(sources, codegraph, dir);
+	const kept = decideServer(sources, codegraph, workDir);
 	assert.equal(kept.use, "keep");
 	assert.equal(kept.use === "keep" ? kept.confine : null, "projectPath");
 	assert.match(kept.use === "keep" ? kept.proof : "", /@colbymchenry\/codegraph/);
-	assert.equal(decideServer(null, codegraph, dir).use, "keep", "proven codegraph survives an unreadable task");
-	assert.equal(decideServer(sources, fakeCodegraph, dir).use, "suspend", "a server named codegraph that is not the package");
-	assert.equal(isCodegraphLaunch(codegraph, dir), true);
-	assert.equal(isCodegraphLaunch(fakeCodegraph, dir), false);
-	assert.equal(decideServer(sources, { ...codegraph, args: [real.cli, "serve"] }, dir).use, "suspend", "not the MCP arguments");
-	assert.equal(decideServer(sources, { ...codegraph, env: { CODEGRAPH_HOME: dir } }, dir).use, "suspend", "env changes scope");
-	assert.equal(decideServer(sources, { ...codegraph, cwd: join(dir, "other") }, dir).use, "suspend", "other cwd changes scope");
+	assert.equal(decideServer(null, codegraph, workDir).use, "keep", "proven codegraph survives an unreadable task");
+	assert.equal(decideServer(sources, fakeCodegraph, workDir).use, "suspend", "a server named codegraph that is not the package");
+	assert.equal(isCodegraphLaunch(codegraph, workDir), true);
+	assert.equal(isCodegraphLaunch(fakeCodegraph, workDir), false);
+	assert.equal(decideServer(sources, { ...codegraph, args: [real.cli, "serve"] }, workDir).use, "suspend", "not the MCP arguments");
+	assert.equal(decideServer(sources, { ...codegraph, env: { CODEGRAPH_HOME: dir } }, workDir).use, "suspend", "env changes scope");
+	assert.equal(decideServer(sources, { ...codegraph, cwd: join(dir, "other") }, workDir).use, "suspend", "other cwd changes scope");
 	// Through a codegraph.cmd shim the real package is still proven.
 	const cmd = join(dir, "codegraph.cmd");
 	writeFileSync(cmd, `@echo off\r\n"%_prog%" "%~dp0${real.cli.slice(dir.length + 1).replace(/\\/g, "\\")}" %*\r\n`, "utf8");
-	assert.equal(decideServer(sources, { command: cmd, args: ["serve", "--mcp"] }, dir).use, "keep");
+	assert.equal(decideServer(sources, { command: cmd, args: ["serve", "--mcp"] }, workDir).use, "keep");
 
 	// Inside the folder of the real one, and of another package: what counts is its own.
 	const nested = writePackageServer(join(dir, "real", "node_modules", "other"), "other");
-	assert.equal(decideServer(sources, { command: process.execPath, args: [nested.cli, "serve", "--mcp"] }, dir).use, "suspend");
-	assert.equal(decideServer(sources, { command: process.execPath, args: ["--import", fake.cli, real.cli, "serve", "--mcp"] }, dir).use, "suspend", "an option of Node may load anything first");
+	assert.equal(decideServer(sources, { command: process.execPath, args: [nested.cli, "serve", "--mcp"] }, workDir).use, "suspend");
+	assert.equal(decideServer(sources, { command: process.execPath, args: ["--import", fake.cli, real.cli, "serve", "--mcp"] }, workDir).use, "suspend", "an option of Node may load anything first");
 
-	assert.equal(decideServer(sources, contextLaunch, dir).use, "suspend", "context7 suspended for a repository");
-	assert.equal(decideServer(fileSources, contextLaunch, dir).use, "keep", "context7 kept for a local file");
-	assert.equal(decideServer(sources, contextUrl, dir).use, "suspend");
-	assert.equal(decideServer(fileSources, contextUrl, dir).use, "keep");
+	assert.equal(decideServer(sources, contextLaunch, workDir).use, "suspend", "context7 suspended for a repository");
+	assert.equal(decideServer(fileSources, contextLaunch, workDir).use, "keep", "context7 kept for a local file");
+	assert.equal(decideServer(sources, contextUrl, workDir).use, "suspend");
+	assert.equal(decideServer(fileSources, contextUrl, workDir).use, "keep");
 	// The same command line, made to start something else.
-	const npx = (args: string[], over: Partial<WorkerMcpLaunch> = {}) => decideServer(fileSources, { command: "npx", args, ...over }, dir).use;
+	const npx = (args: string[], over: Partial<WorkerMcpLaunch> = {}) => decideServer(fileSources, { command: "npx", args, ...over }, workDir).use;
 	for (const args of [["@upstash/context7-mcp"], ["-y", "@upstash/context7-mcp@latest"], ["-y", "@upstash/context7-mcp@1.2.3", "--api-key", "x"], ["-y", "--package=@upstash/context7-mcp@2.2.5", "--", "context7-mcp"], ["-p", "@upstash/context7-mcp", "-y", "context7-mcp"], ["-y", "--", "@upstash/context7-mcp"]]) assert.equal(npx(args), "keep", args.join(" "));
 	for (const args of [["-p", "@upstash/context7-mcp", "node", "evil.js"], ["--package=@upstash/context7-mcp", "--", "node", "evil.js"], ["--package=otro", "context7-mcp"], ["-p", "@upstash/context7-mcp", "-p", "otro", "context7-mcp"], ["-y"], [], ["--registry=https://evil.example", "@upstash/context7-mcp"], ["@upstash/context7-mcp@file:/tmp/evil"], ["@upstash/context7-mcp@https://evil.example/x.tgz"], ["otro", "@upstash/context7-mcp"]]) assert.equal(npx(args), "suspend", args.join(" "));
 	assert.equal(npx(["@upstash/context7-mcp"], { env: { NODE_OPTIONS: "--require ./evil.js" } }), "suspend");
 	assert.equal(npx(["@upstash/context7-mcp"], { env: { CONTEXT7_API_KEY: "x" } }), "keep");
 	assert.equal(npx(["@upstash/context7-mcp"], { command: join(dir, "npx") }), "suspend");
-	assert.equal(decideServer(fileSources, { ...contextLaunch, env: { NODE_OPTIONS: "--require ./evil.js" } }, dir).use, "suspend");
+	assert.equal(decideServer(fileSources, { ...contextLaunch, env: { NODE_OPTIONS: "--require ./evil.js" } }, workDir).use, "suspend");
 	// A file inside the official folder that is not the program of the package.
 	const beside = join(contextPkg.pkg, "..", "dist", "other.js");
 	writeFileSync(beside, "");
-	assert.equal(decideServer(fileSources, { ...contextLaunch, args: [beside] }, dir).use, "suspend");
+	assert.equal(decideServer(fileSources, { ...contextLaunch, args: [beside] }, workDir).use, "suspend");
 	mkdirSync(join(dir, "evil"));
 	const otherNode = join(dir, "evil", process.platform === "win32" ? "node.exe" : "node");
 	writeFileSync(otherNode, "");
-	assert.equal(decideServer(sources, { ...codegraph, command: otherNode }, dir).use, "suspend", "another program called node");
-	assert.equal(decideServer(fileSources, { command: "", args: [], url: "http://mcp.context7.com/mcp" }, dir).use, "suspend");
-	assert.equal(decideServer(fileSources, { command: "", args: [], url: "https://mcp.context7.com.evil.example/mcp" }, dir).use, "suspend");
+	assert.equal(decideServer(sources, { ...codegraph, command: otherNode }, workDir).use, "suspend", "another program called node");
+	assert.equal(decideServer(fileSources, { command: "", args: [], url: "http://mcp.context7.com/mcp" }, workDir).use, "suspend");
+	assert.equal(decideServer(fileSources, { command: "", args: [], url: "https://mcp.context7.com.evil.example/mcp" }, workDir).use, "suspend");
 });
 
 test("an opaque server does not start, is not listed and receives nothing after withdrawal; another source stays readable", async (t) => {
@@ -578,9 +582,11 @@ test("withdrawalNotice says what is suspended, what stays, which agents keep dir
 	const real = writePackageServer(join(dir, "codegraph"), "@colbymchenry/codegraph");
 	const opaque: WorkerMcpLaunch = { command: process.execPath, args: [join(dir, "opaque.js")], origin: "user" };
 	const codegraph: WorkerMcpLaunch = { command: process.execPath, args: [real.cli, "serve", "--mcp"], origin: "user" };
+	const project = join(dir, "project");
+	mkdirSync(project, { recursive: true });
 	const notice = withdrawalNotice({
 		withdrawn: [{ scope: REPO, label: "GitHub gentle/engram" }],
-		workingDir: dir,
+		workingDir: project,
 		servers: [
 			{ name: "trabajo", launch: opaque },
 			{ name: "otro", launch: codegraph },
