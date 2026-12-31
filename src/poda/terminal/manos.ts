@@ -1259,14 +1259,17 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 				kill();
 			}, timeoutMs);
 			timer.unref?.();
-			if (signal?.aborted) onAbort();
-			else signal?.addEventListener("abort", onAbort, { once: true });
 			child.stdout?.on("data", (chunk: Buffer) => append("out", chunk));
 			child.stderr?.on("data", (chunk: Buffer) => append("err", chunk));
+			// Its output may outlive this call: an error in it with nobody listening would end PODA.
+			for (const output of [child.stdout, child.stderr]) output?.on("error", () => undefined);
 			child.on("error", (err) => {
 				// Once it has started, this says that an order to end it failed: neither that it did not start nor that it is over.
 				if (child.pid !== undefined) return;
+				// Nothing was started, so nothing is left, also when it was cancelled at that very moment; and `close` never comes.
 				startFailed = true;
+				treeStopped = true;
+				stopState.confirmed = stopState.closed = true;
 				finish({ code: null, error: err.message });
 			});
 			child.once("exit", (code) => {
@@ -1286,6 +1289,8 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 					});
 				} else finish({ code });
 			});
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
 		});
 	} catch (err) {
 		releaseTesting();

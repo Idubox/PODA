@@ -277,6 +277,9 @@ test("the file the user asked for is read, that one only, and as it is now; anot
 	// Another file under the same name.
 	renameSync(file, join(downloads, "vieja.md"));
 	assert.match((await box.say({ look: file })).text, /ya no está donde estaba/);
+	// By another way to the same place, as the short names of Windows are, it is still the one that they asked for.
+	symlinkSync(downloads, join(root, "atajo"), "junction");
+	assert.match((await box.say({ look: join(root, "atajo", "tarea.md") })).text, /ya no está donde estaba/);
 	writeFileSync(file, "suplantado");
 	const replaced = await box.say({ look: file });
 	assert.match(replaced.text, /hay ahora otro archivo, no el que autorizó/);

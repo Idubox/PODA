@@ -125,7 +125,11 @@ interface Source {
 	readonly changes: readonly Change[];
 }
 
-type Git = (...args: string[]) => string | null;
+interface Git {
+	(...args: string[]): string | null;
+	/** One of its questions ran out of time: that one has no answer, which is not a "no". */
+	late?: boolean;
+}
 
 const names = (list: readonly string[]): string => `${list.slice(0, MAX_NAMES).join(", ")}${list.length > MAX_NAMES ? ` (+${list.length - MAX_NAMES})` : ""}`;
 /** Its length inside a Windows command line, where quotes and backslashes may be escaped. */
@@ -133,16 +137,18 @@ const sizeOf = (text: string): number => text.length + (text.match(/["\\]/g)?.le
 const pathKey = (path: string): string => (process.platform === "win32" ? path.toLowerCase() : path);
 
 /** Git for reading only: no program, hook, filter or download of the project, and no answer rather than half of one. */
-function gitIn(dir: string): Git {
+function gitIn(dir: string, timeout: number): Git {
 	const env = safeGitEnv(dir);
-	return (...args) => {
+	const git: Git = (...args) => {
 		try {
-			const ran = spawnSync("git", ["-C", dir, "-c", "core.quotepath=false", ...args], { env, encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BYTES, windowsHide: true });
+			const ran = spawnSync("git", ["-C", dir, "-c", "core.quotepath=false", ...args], { env, encoding: "utf8", timeout, maxBuffer: GIT_MAX_BYTES, windowsHide: true });
+			if ((ran.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") git.late = true;
 			return ran.status === 0 && !ran.error ? (ran.stdout ?? "") : null;
 		} catch {
 			return null;
 		}
 	};
+	return git;
 }
 
 const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--relative", "--submodule=short", "--ignore-submodules=dirty", "--full-index", "--src-prefix=a/", "--dst-prefix=b/"];
@@ -289,6 +295,8 @@ export function auditEvidence(params: {
 	/** What the request takes of the room, with its context. */
 	readonly used?: number;
 	readonly room?: number;
+	/** How long git may take to answer each question. */
+	readonly gitTimeoutMs?: number;
 }): AuditEvidence {
 	const { workingDir } = params;
 	const relPath = (path: string): string => relative(resolve(workingDir), path).replace(/\\/g, "/");
@@ -301,8 +309,10 @@ export function auditEvidence(params: {
 		if (files.length === 0) return { kind: "blocked", reason: `${reason}. ${whatToDo}` };
 		return { kind: "ready", text: `[PODA has no changes to show for this request: ${reason}. Review the files named below as they are now.]`, coverage: "none", note: `the auditor got no changes, only the files named: ${reason}` };
 	};
-	const git = gitIn(workingDir);
+	const git = gitIn(workingDir, params.gitTimeoutMs ?? GIT_TIMEOUT_MS);
 	const source = sourceOf(git, workingDir, params.need);
+	// Without one answer a commit seems not to be there, or to be the first one: what was read may be other changes than the ones asked for.
+	if (git.late) return without(`git did not answer within ${(params.gitTimeoutMs ?? GIT_TIMEOUT_MS) / 1000} s, so it is not known which changes these are`, "Ask again when the machine is less busy, or give the files in `files` to review them as they are now.");
 	if ("error" in source) return without(source.error, "Name a commit or a range of this repository, or give the files in `files` to review them as they are now.");
 	if (source.changes.length === 0) return without(source.committed ? `${source.what} changes no file of this folder` : "there are no uncommitted changes", "Name the commit or range to review, or give the files in `files` to review them as they are now.");
 
@@ -316,7 +326,9 @@ export function auditEvidence(params: {
 	const saidRefused = (paths: readonly string[]): string[] => paths.map((path) => `${path} (${refused.get(path)})`);
 	if (allowed.length === 0) return without(`the only changes are in files PODA does not hand over: ${names(saidRefused([...refused.keys()]))}`, "Review those yourself.");
 
-	const owners = source.committed ? null : ownersOf(git, source.changes.map(({ path }) => path), params.history, params.parent);
+	const recorded = source.committed ? null : ownersOf(git, source.changes.map(({ path }) => path), params.history, params.parent);
+	// Without the dates of the commits, what was recorded before one of them would pass for work of now.
+	const owners = git.late ? null : recorded;
 	const isNamed = (path: string): boolean => files.some((file) => file === "" || pathKey(path) === pathKey(file) || pathKey(path).startsWith(`${pathKey(file)}/`));
 	const byName = source.changes.some(({ path }) => isNamed(path));
 	/** What is reviewed: the changed files the request names; without them, those of this task, or all when nobody knows whose they are. */

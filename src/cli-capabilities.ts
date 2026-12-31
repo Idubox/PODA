@@ -6,7 +6,7 @@
  * of what PODA asks of it, and is reused while neither changes. Only a proven hole in the isolation stops a CLI; a count that cannot
  * be trusted any more is only left unknown.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -303,7 +303,17 @@ interface RunOutput {
 	readonly readError: string | null;
 }
 
-export function launch(command: string, args: readonly string[], options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly stopWhen?: () => boolean }): Promise<RunOutput> {
+export interface LaunchOptions {
+	readonly cwd: string;
+	readonly env: NodeJS.ProcessEnv;
+	readonly stopWhen?: () => boolean;
+	/** Ends the process and what hangs from it, and resolves when it is done with it. */
+	readonly stop?: (child: ChildProcess) => Promise<unknown>;
+	/** For how long after that its end is waited for. */
+	readonly graceMs?: number;
+}
+
+export function launch(command: string, args: readonly string[], options: LaunchOptions): Promise<RunOutput> {
 	return new Promise((done) => {
 		let stdout = "";
 		let stderr = "";
@@ -319,16 +329,16 @@ export function launch(command: string, args: readonly string[], options: { read
 			clearInterval(watch);
 			done({ stdout, stderr, exitCode, timedOut, stopped: asked ? !child.pid || !isProcessAlive(child.pid) : null, readError });
 		};
+		// On a busy machine the stop itself takes longer than that: judged before it ends, a good CLI would pass for one that cannot be stopped.
+		const stop = (): void => void (options.stop ?? killChildTreeAsync)(child).catch(() => undefined).then(() => setTimeout(() => end(null), options.graceMs ?? 5_000).unref());
 		const limit = setTimeout(() => {
 			timedOut = true;
-			void killChildTreeAsync(child);
-			setTimeout(() => end(null), 5_000).unref();
+			stop();
 		}, RUN_LIMIT_MS);
 		const watch = setInterval(() => {
 			if (asked || !options.stopWhen?.()) return;
 			asked = true;
-			void killChildTreeAsync(child);
-			setTimeout(() => end(null), 5_000).unref();
+			stop();
 		}, 50);
 		child.stdout?.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));
 		child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));

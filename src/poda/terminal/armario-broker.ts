@@ -283,11 +283,13 @@ export class McpChild {
 		});
 		this.proc.stdout?.setEncoding("utf8");
 		this.proc.stdout?.on("data", (chunk: string) => this.read(chunk));
+		this.proc.stdout?.on("error", (err) => this.fail(`its output failed: ${err.message}`));
 		this.proc.stdin?.on("error", (err) => this.fail(`its input failed: ${err.message}`));
 		this.gone = new Promise((resolve) => {
 			this.proc.on("error", (err) => {
 				this.fail(err.message);
-				resolve();
+				// Once it has started, this only says that an order to end it failed.
+				if (this.proc.pid === undefined) resolve();
 			});
 			this.proc.on("exit", (code) => {
 				this.fail(`it ended (code ${code ?? "?"})`);

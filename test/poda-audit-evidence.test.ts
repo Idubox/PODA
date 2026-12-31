@@ -141,6 +141,22 @@ test("audit evidence: a commit or a range named in the request is what is review
 	assert.match(blocked(evidence(dir, { need: `audita los cambios HEAD..rama-que-no-esta` })), /range .* is not in this repository/);
 });
 
+test("audit evidence: a git that takes too long is said so, and not taken for a commit that is not there or for other changes", (t) => {
+	const { dir, write, commit } = repo(t, { "a.ts": "uno\n" });
+	write("a.ts", "dos\n");
+	const second = commit("dos");
+	write("a.ts", "sin commit\n");
+	for (const need of [`audita el commit ${second}`, `audita los cambios HEAD~1..${second}`, "audita el último commit", "audita los cambios"]) {
+		const reason = blocked(evidence(dir, { need, gitTimeoutMs: 1 }));
+		assert.match(reason, /git did not answer within/, need);
+		assert.doesNotMatch(reason, /not in this repository|not a git repository/, need);
+	}
+	// With files it goes on with them, and says why it has no changes.
+	const named = ready(evidence(dir, { need: `audita el commit ${second}`, files: [join(dir, "a.ts")], gitTimeoutMs: 1 }));
+	assert.equal(named.coverage, "none");
+	assert.match(named.note, /git did not answer/);
+});
+
 test("audit evidence: what deletes a file says nothing of another one written there later", (t) => {
 	const { dir, git, write, commit } = repo(t, { "a.ts": "uno\n", "b.ts": "uno\n", "c.ts": "uno\n" });
 	git("rm", "-q", "a.ts");

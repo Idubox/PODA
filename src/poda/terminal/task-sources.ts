@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { KEY_FILE } from "./manos.js";
 import { githubTarget } from "./routing-policy.js";
 import { sourceGuard, sourceLabel, withdrawnSourcesOf, type SourceGuard } from "./source-isolation.js";
@@ -23,7 +23,7 @@ const FILE = "file:";
 /** Databases, key stores and the like: they stay private although the user names one. */
 const PRIVATE_FILE = /(?:\.(?:db3?|sqlite\d?|mdb|accdb|kdbx?|ppk|ovpn|rdp|pst|ost|gpg|asc|wallet)(?:-(?:wal|shm|journal))?|^(?:passwords?|contrase(?:ñ|n)as?|claves)(?:\.\w+)?)$/i;
 
-export type ExternalFile = { readonly real: string; readonly mark: string } | { readonly refused: "missing" | "not_a_file" | "private" };
+export type ExternalFile = { readonly real: string; readonly mark: string } | { readonly refused: "missing" | "not_a_file" | "private"; readonly place?: string };
 
 const sameName = (a: string, b: string): boolean => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
 const within = (folder: string, path: string): boolean => {
@@ -66,7 +66,17 @@ export function externalFile(written: string): ExternalFile {
 		const stat = statSync(real, { bigint: true });
 		return stat.isFile() ? { real, mark: markOf(stat) } : { refused: "not_a_file" };
 	} catch {
-		return { refused: "missing" };
+		return { refused: "missing", place: placeOf(path) };
+	}
+}
+
+/** Where a path leads, also when its file is not there any more: a short name of Windows or a link among its folders is followed all the same. */
+function placeOf(path: string): string {
+	try {
+		return realpathSync.native(path);
+	} catch {
+		const parent = dirname(path);
+		return parent === path ? path : join(placeOf(parent), basename(path));
 	}
 }
 

@@ -781,6 +781,15 @@ test("872 C: stop, turn close and a cancelled call stop the long test: said to b
 	await checkStop(thirdOptions, say(cancelled));
 });
 
+/** Another test's process born as the tree ends leaves the stop in doubt while it lives. These tests look at something else, so they wait for it. */
+async function stopForSure(child: Parameters<typeof killChildTreeAsync>[0]): Promise<boolean> {
+	for (const until = Date.now() + 40_000; Date.now() < until; ) {
+		if (await killChildTreeAsync(child)) return true;
+		await new Promise((resolve) => setTimeout(resolve, 200));
+	}
+	return false;
+}
+
 test("872 C: a stop that takes long to answer is waited for, and not said to be unconfirmed", async (t) => {
 	const { dir } = testProject(t);
 	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { longer: "node -e \"setTimeout(()=>{},60000)\"" } }));
@@ -795,7 +804,7 @@ test("872 C: a stop that takes long to answer is waited for, and not said to be 
 		// As on a machine at full load, where the command that ends the tree takes seconds to start.
 		stopTree: async (child) => {
 			await new Promise((resolve) => setTimeout(resolve, 8_300));
-			return killChildTreeAsync(child);
+			return stopForSure(child);
 		},
 	}, controller.signal);
 	setTimeout(() => controller.abort(), 80);
@@ -822,7 +831,7 @@ test("872 C: an order to end the test that fails is not a test that did not star
 			// As Node says that Windows did not let it end a process: twice, since it may be asked for again.
 			for (let n = 0; n < 2; n++) child.emit("error", Object.assign(new Error("kill EPERM"), { code: "EPERM" }));
 			await new Promise((resolve) => setTimeout(resolve, 1_200));
-			return killChildTreeAsync(child);
+			return stopForSure(child);
 		},
 	}, controller.signal);
 	setTimeout(() => controller.abort(), 80);
