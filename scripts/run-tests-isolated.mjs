@@ -271,11 +271,12 @@ const RUN_LIMIT_MS = Number(process.env.IDU_TEST_RUN_LIMIT_MS) || (process.env.C
 let ended = false;
 const limit = setTimeout(() => {
 	ended = true;
+	if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+	else child.kill("SIGKILL");
+	// Read once it is stopped: on a busy machine the stop takes seconds, and what ended meanwhile was printed and missing here.
 	const stats = statsOf(readReporter());
 	emitMarker({ type: "cut", limitMs: RUN_LIMIT_MS, phase, ...stats });
 	console.error(`La ejecución se cortó por el plazo del lanzador (${Math.round(RUN_LIMIT_MS / 1000)} s): una prueba dejó algo abierto o seguía corriendo.`);
-	if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-	else child.kill("SIGKILL");
 }, RUN_LIMIT_MS);
 let status = await new Promise((resolveStatus) => {
 	child.once("error", (err) => {
