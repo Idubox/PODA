@@ -342,10 +342,11 @@ test("evidence: the table hides secrets and absolute paths from outside fields a
 			seen: { unknown: `falló en ${win} y ${posix}` },
 		}),
 	])[0]!;
-	const table = executionTable([{ name: `PODA ${secret} ${win} ${posix}`, run }]);
+	const table = executionTable([{ name: `PODA ${secret} ${win} ${posix}`, run }, { name: `PODA ${secret}`, run }]);
 	assert.ok(!table.includes(secret));
 	assert.ok(!table.includes("C:\\Users\\alice"));
 	assert.ok(!table.includes("/home/alice"));
+	assert.match(table, /\[oculto\]/);
 	assert.match(table, /\[REDACTED/);
 	assert.match(table, /\[ruta\]/);
 });
@@ -723,16 +724,150 @@ test("evidence: outside names with spaces or path-like prefixes are hidden, reas
 			seen: { unknown: `falló en ${win}` },
 		}),
 	])[0]!;
-	const table = executionTable([{ name: `PODA ${spaced} ${odd} ${secret}`, run }]);
+	const table = executionTable([{ name: `PODA ${spaced} ${odd} ${secret}`, run }, { name: `PODA ${secret}`, run }]);
 	assert.ok(!table.includes("Mi Proyecto"));
 	assert.ok(!table.includes("500:/home"));
 	assert.ok(!table.includes(long));
 	assert.ok(!table.includes(secret));
 	assert.match(table, /\[oculto: no parece un nombre\]/);
 	assert.match(table, /falló en \[ruta\]/);
+	assert.match(table, /\[oculto\]/);
 	assert.match(table, /\[REDACTED/);
 	const good = executionsOf([recordOf({ harness: "anthropic", model: "claude-3.5/sonnet", reportedModel: "claude-3.5/sonnet" })])[0]!;
 	const goodTable = executionTable([{ name: "x", run: good }]);
 	assert.match(goodTable, /anthropic/);
 	assert.match(goodTable, /claude-3\.5\/sonnet/);
+});
+
+test("evidence: a header with an absolute path and spaces is hidden whole while reasons stay as before", () => {
+	const spaced = "C:\\Users\\Ana Pérez\\Proyecto\\privado.txt";
+	const unc = "\\\\servidor Clara\\share\\privado.txt";
+	const posix = "/home/Ana Pérez/privado.txt";
+	const run = executionsOf([recordOf({ seen: { unknown: `falló en ${spaced}` } })])[0]!;
+	const table = executionTable([
+		{ name: `PODA ${spaced}`, run },
+		{ name: `PODA ${unc}`, run },
+		{ name: `PODA ${posix}`, run },
+	]);
+	const header = table.split("\n")[0]!;
+	assert.equal(header, "| | [oculto] | [oculto] | [oculto] |");
+	assert.ok(!header.includes("Pérez") && !header.includes("privado") && !header.includes("Clara"));
+	assert.ok(table.includes("falló en [ruta] Pérez\\Proyecto\\privado.txt"), "reasons keep the same path hiding as before");
+});
+
+test("tree-seen: a file named __proto__ in the root is seen and fingerprinted", async (t) => {
+	const where = project(t);
+	const since = await watchTree(where.root);
+	writeFileSync(join(where.root, "__proto__"), "contenido\n");
+	const seen = await since();
+	assert.ok(!("unknown" in seen), JSON.stringify(seen));
+	assert.deepEqual([seen.added, seen.modified, seen.deleted], [["__proto__"], [], []]);
+	const hashes = seen.fileHashes!;
+	assert.deepEqual(Object.keys(hashes), ["__proto__"]);
+	assert.equal(Object.getPrototypeOf(hashes), Object.prototype, "the record keeps a plain object shape");
+	assert.match(hashes["__proto__"]!, /^\d+:[0-9a-f]{16}$/);
+	const stored = JSON.parse(JSON.stringify(hashes)) as Record<string, string>;
+	assert.ok(Object.hasOwn(stored, "__proto__"));
+	assert.equal(stored["__proto__"], hashes["__proto__"]);
+});
+
+function backgroundWatch(t: TestContext, label: string) {
+	const where = project(t);
+	mkdirSync(where.logs, { recursive: true });
+	const store = filePodaTaskStore(where.root, { root: where.logs });
+	const task = store.startTask({ brief: label, fingerprint: buildTaskFingerprint({ workingDir: where.root, includeGit: false }) }).task!;
+	const records: PodaDelegationRecord[] = [];
+	const agent: PodaAgentInfo = { slot: "work-1", harness: "opencode", model: "m1", effort: null, role: "Trabajo", canWrite: true };
+	const base = fakePort();
+	let sent = 0;
+	let watchStarted!: () => void;
+	const started = new Promise<void>((resolve) => (watchStarted = resolve));
+	let releaseWatch!: () => void;
+	const gate = new Promise<void>((resolve) => (releaseWatch = resolve));
+	const port: PodaAgentPort = {
+		...base,
+		list: () => [agent],
+		resolveProfile: () => ({ slot: "work-1", harness: "opencode", model: "m1", canWrite: true }),
+		watch: async () => {
+			watchStarted();
+			await gate;
+			return async () => ({ unknown: "no se miró" });
+		},
+		send: (...args) => {
+			sent += 1;
+			return base.send(...args);
+		},
+	};
+	const busy = new Map<string, number>();
+	const writing = { count: 0 };
+	const startedCount = { count: 0 };
+	const options = {
+		port,
+		workingDir: where.root,
+		clean: false,
+		parent: "poda-terminal:t:1",
+		started: startedCount,
+		active: new Set(),
+		runs: new Map(),
+		busy,
+		answered: new Map(),
+		closed: { value: false },
+		writing,
+		taskId: task.id,
+		taskStore: store,
+		waits: { waitMs: 2000, stopMs: 2000, closeMs: 500 },
+		ledger: { record: (one: PodaDelegationRecord) => void records.push({ ...one, v: 1, at: new Date().toISOString() }), recent: () => [], history: () => records },
+	} as unknown as DelegateToolOptions;
+	const start = async (): Promise<string> => {
+		const starting = callDelegateTool({ need: TASK, agent: "work-1", action: "start" }, options);
+		await started;
+		await starting;
+		return [...options.runs!.keys()][0]!;
+	};
+	return { where, store, task, agent, busy, writing, startedCount, options, releaseWatch, sent: () => sent, start };
+}
+
+test("evidence: stopping a background agent in its initial look interrupts it and starts nothing", async (t) => {
+	const env = backgroundWatch(t, "parar mientras se mira");
+	const id = await env.start();
+	try {
+		const stopped = await callDelegateTool({ action: "stop", run: id }, env.options);
+		assert.match(stopped.content[0]!.text, new RegExp(`^${id} stopped\\.`));
+		assert.match(stopped.content[0]!.text, /Stopped before it started/);
+		assert.equal(env.sent(), 0, "send is never called");
+		assert.equal(env.busy.size, 0, "the slot is free");
+		assert.equal(env.writing.count, 0, "no writing run is counted");
+		assert.equal(env.startedCount.count, 0, "the turn keeps its place");
+		assert.deepEqual(openWriters(env.store.getTask(env.task.id)!.operations), [], "the history has no open writer");
+	} finally {
+		env.releaseWatch();
+		await env.options.runs!.get(id)!.result;
+	}
+});
+
+test("evidence: cancelling an independent wait during the initial look answers without waiting for the watch result", async (t) => {
+	const env = backgroundWatch(t, "cancelar espera mientras se mira");
+	const id = await env.start();
+	const run = env.options.runs!.get(id)!;
+	const controller = new AbortController();
+	const waiting = callDelegateTool({ action: "wait", run: id }, env.options, { signal: controller.signal });
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	controller.abort();
+	let timer: NodeJS.Timeout | undefined;
+	const timeout = new Promise<null>((resolve) => {
+		timer = setTimeout(() => resolve(null), 1000);
+	});
+	try {
+		const result = await Promise.race([waiting, timeout]);
+		assert.ok(result, "the cancelled wait answers while the watch is still pending");
+		assert.match(result.content[0]!.text, /^Cancelled\./);
+		assert.equal(run.finished, null);
+		assert.equal(run.kept, true);
+		assert.equal(env.sent(), 0, "the background agent is not stopped by its independent wait");
+	} finally {
+		if (timer) clearTimeout(timer);
+		env.releaseWatch();
+		await run.result;
+		await waiting.catch(() => undefined);
+	}
 });

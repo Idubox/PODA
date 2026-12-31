@@ -377,6 +377,8 @@ const resultVersionOf = (run: DelegatedRun): number => runResultVersion.get(run)
 const isAnswerReserved = (run: DelegatedRun): boolean => inFlightAnswers.get(run) === resultVersionOf(run);
 /** Runs waiting for the project snapshot before starting: cancelling answers with the pre-start result. */
 const WATCH_IN_FLIGHT = new WeakSet<DelegatedRun>();
+/** Wakes the initial look of a run when it is asked to stop. */
+const STOP_WAITERS = new WeakMap<DelegatedRun, Set<() => void>>();
 
 function copyAnswered(from: object, to: object): void {
 	const entry = answeredRuns.get(from);
@@ -2374,10 +2376,12 @@ function appendNote(result: DelegateToolResult, note: string): DelegateToolResul
 const isReadyToCollect = (run: DelegatedRun): boolean => run.finished !== null && !isAnswerReserved(run) && (!run.answerGiven || (!run.collected && run.stoppedByUser));
 
 /** Asks one agent to stop, once. The reason that counts is the first one. */
-function requestStop(run: DelegatedRun, why: NonNullable<DelegatedRun["stopping"]>): void {
-	if (run.finished || run.stopping) return;
+function requestStop(run: DelegatedRun, why: NonNullable<DelegatedRun["stopping"]>): boolean {
+	if (run.finished || run.stopping) return false;
 	run.stopping = why;
 	run.call?.cancel();
+	for (const wake of STOP_WAITERS.get(run) ?? []) wake();
+	return true;
 }
 
 /**
@@ -2392,8 +2396,8 @@ async function answerOf(run: DelegatedRun, until: WaitLimits & { readonly collap
 	run.waiters -= 1;
 	recordWaitEvent(run, outcome.why);
 	if (outcome.why === "cancelled") {
-		if (!run.kept && run.waiters === 0) requestStop(run, "cancel");
-		if (WATCH_IN_FLIGHT.has(run) && !run.call) {
+		const stoppedStart = !run.kept && run.waiters === 0 && requestStop(run, "cancel");
+		if (stoppedStart && WATCH_IN_FLIGHT.has(run) && !run.call) {
 			await run.result;
 			if (run.finished) return answeredResult(run.finished, run, true);
 		}
@@ -4104,6 +4108,7 @@ async function runAgent(params: {
 	let limitNote = "";
 	let quotaDeadline = 0;
 	const beforeStartFail = (message: string): DelegateToolResult => {
+		if (run.stopping) run.outcome ??= "stopped";
 		if (registeredAccount && activityToken) unregisterAccountRun(activity, registeredAccount, activityToken);
 		registeredAccount = null;
 		release();
@@ -4182,6 +4187,7 @@ async function runAgent(params: {
 		WATCH_IN_FLIGHT.add(run);
 		let aborted = false;
 		let onAbort: (() => void) | null = null;
+		let onStop: (() => void) | null = null;
 		try {
 			const watching = Promise.resolve(options.port.watch(options.workingDir));
 			void watching.catch(() => undefined);
@@ -4194,22 +4200,29 @@ async function runAgent(params: {
 						}
 					})
 				: null;
-			if (stopped) {
-				const outcome = await Promise.race([watching.then((since) => ({ since }), () => ({ since: null })), stopped]);
-				if (outcome === "aborted") aborted = true;
-				else seenSince = (outcome as { readonly since: typeof seenSince }).since;
-			} else {
-				seenSince = await watching.catch(() => null);
-			}
+			const stopRequested = new Promise<"stopped">((resolve) => {
+				if (run.stopping) resolve("stopped");
+				else {
+					onStop = () => resolve("stopped");
+					const waiters = STOP_WAITERS.get(run) ?? new Set<() => void>();
+					waiters.add(onStop);
+					STOP_WAITERS.set(run, waiters);
+				}
+			});
+			const outcome = await Promise.race([watching.then((since) => ({ since }), () => ({ since: null })), ...(stopped ? [stopped] : []), stopRequested]);
+			if (outcome === "aborted" || outcome === "stopped") aborted = true;
+			else seenSince = (outcome as { readonly since: (() => Promise<NonNullable<PodaDelegationRecord["seen"]>>) | null }).since;
 		} catch {
 			seenSince = null;
 		} finally {
 			if (onAbort) params.signal?.removeEventListener("abort", onAbort);
+			if (onStop) STOP_WAITERS.get(run)?.delete(onStop);
 			if (!aborted) WATCH_IN_FLIGHT.delete(run);
 		}
 	}
-	if (params.signal?.aborted || options.closed?.value) {
-		return beforeStartFail(params.signal?.aborted ? "Cancelled before it started." : "The orchestrator is gone: nothing was started.");
+	if (params.signal?.aborted || options.closed?.value || (options.port.watch && run.stopping)) {
+		const why = params.signal?.aborted ? "Cancelled before it started." : run.stopping ? "Stopped before it started." : "The orchestrator is gone: nothing was started.";
+		return beforeStartFail(why);
 	}
 	if (params.writes && testInProgress(options)) return beforeStartFail("A test is running right now: start the agent when it finishes.");
 	// The quota and the prediction were waited for: what the user withdrew meanwhile counts, and what is handed over cannot be taken back.

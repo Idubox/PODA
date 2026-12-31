@@ -2,6 +2,7 @@
   "name": "idu-cross-cli",
   "version": "2.6.0",
   "description": "Cross-CLI Agent Router & Quality Harness for Claude Code, OpenCode, Pi, Codex, Antigravity, Kimi, Qwen and Command Code",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "bin": {
