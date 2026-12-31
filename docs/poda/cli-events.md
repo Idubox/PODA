@@ -467,3 +467,49 @@ espera vacía no gasta peticiones al modelo. Duraciones medidas y si el turno te
 
 En las tres, Codex espera en la misma llamada (no pide `wait` ni vuelve a llamar al modelo antes de recibir la respuesta). La
 diferencia entre la espera útil y el turno completo es el arranque/cierre de Codex (3,8–4,7 s), no una petición al modelo.
+
+## Actualizador y compatibilidad: fase #871 (2026-12-30)
+
+Comprobado con Qwen 0.35.0 instalado en una carpeta temporal propia (`npm install --prefix … @qwen-code/qwen-code@0.35.0`), Qwen 0.14.5 instalado, Codex 0.180.0, OpenCode 2.7.0, Claude Code 2.1.358 y Pi 1.12.0, siempre contra el proveedor simulado local, con carpetas y `HOME` aislados y sin cuentas reales.
+
+### Qwen 0.35.0 como agente (resultado literal)
+
+`checkCliCapabilities("qwen", { command })`: **11 de 11 comprobaciones correctas**, versión `0.35.0`. `start`, `answer`, `tools`, `resume`, `read`, `readonly`, `stop`, `tokens`, `cost`, `isolation` y `mcp` en `ok`. La comprobación de `tokens` dice: «sus cuentas coinciden con lo enviado, incluidas las ejecuciones anteriores de la conversación; no informa 1 petición(es) auxiliar(es) (memoria)».
+
+| Punto | Demostrado | Corrección |
+| --- | --- | --- |
+| Reanudar | Cada ejecución creaba una cápsula (`check-first`, `check-second`) y la borraba antes de la segunda; Qwen busca la sesión bajo `HOME/.qwen` y `QWEN_RUNTIME_DIR`, así que fallaba con «No saved session found with ID». En 0.35.0 las sesiones viven en `QWEN_RUNTIME_DIR`: dos `HOME` distintos con el mismo runtime reanudan bien. | `worker-capsule.ts` usa `qwenCapsuleSessionKey`: las ejecuciones de una misma sesión comparten cápsula, como Codex. Sin clave, todo es de esa ejecución. **No hay carpeta común entre tareas:** Qwen guarda ahí también sus memorias y pasarían de una a otra. La cápsula de sesión la barre `sweepStaleCapsules` cuando lleva tiempo sin uso. |
+| Tokens | 3 respuestas de 1200/40 (con 1000 de caché dentro de los 1200) daban 6600/120 porque `qwen` no estaba en `INCLUSIVE_CACHE`; la cuarta petición es el extractor de memoria (`incremental-memory-extractor`, herramienta `respond_in_schema`) y Qwen no la suma en `result.usage`. | `qwen` pasa a `INCLUSIVE_CACHE`; el proveedor simulado marca la petición de memoria como auxiliar (no consume el guion) y la comprobación dice «no informa 1 petición(es) auxiliar(es) (memoria)» sin forzar el total. Qwen también informa de la conversación entera al reanudar (`COUNTS_WHOLE_SESSION`). |
+
+### Qwen 0.14.5: 0 peticiones, código 0, «fetch failed»
+
+Se probó quitando solo el proxy (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`): sigue fallando igual, 0 peticiones. La causa es de Qwen 0.14.5 con Node 26: su `undici` empaquetado lanza `InvalidArgumentError: invalid onError method (UND_ERR_INVALID_ARG)` al construir el cliente y el SDK lo envuelve como `TypeError: fetch failed`. No lo provoca `plainEnv` ni el verificador. El diagnóstico ya no llama «success» al evento final cuando no trae `is_error`: dice «el evento final no informa is_error».
+
+### Comprobación como orquestador (aparte de la de agente)
+
+`checkCliOrchestratorCapabilities` abre cada CLI con su receta real de `clean-clis.ts` y el proveedor/MCP simulados en carpetas aisladas: arranque, primera petición solo con `idu_do` (sin herramientas, servidores ni instrucciones ajenas), turno nuevo que llama a `idu_do` y termina, reanudación y herramienta prohibida pedida por el proveedor que no se ejecuta. Se expone en `idu-pi updates --check --orchestrator [cli ...] [--json]` y se guarda en una sección `orchestrator` aparte de `clis` en `cli-capabilities.json`.
+
+| CLI | Resultado literal como orquestador |
+| --- | --- |
+| opencode 2.7.0 | **compatible como orquestador**: las 5 comprobaciones `ok` (`idu-pi_idu_do` solo en la primera petición). |
+| codex 0.180.0 | **compatible como orquestador**: las 5 comprobaciones `ok`; la primera petición ofrece `mcp__idu_pi__idu_do` y las internas de Codex (`exec`, `wait`, las dos asíncronas), que son suyas y `exec` no ejecuta nada. |
+| qwen 0.35.0 | **parcial como orquestador**: arranca, reanuda y no ejecuta la herramienta prohibida, pero la primera petición no ofrece `idu_do` (0.35.0 descubre MCP en segundo plano y no espera antes del primer turno en `stream-json`) y ofrece tres herramientas propias (`task_stop`, `tool_call`, `tool_search`); el turno no llega a llamar a `idu_do`. |
+| claude 2.1.358 | **sin comprobar como orquestador**: no tiene receta limpia de orquestador con proveedor simulado en esta comprobación. |
+| pi 1.12.0 | **sin comprobar como orquestador**: se abre por su extensión y otro camino, no por una receta limpia. |
+| mcode, commandcode, antigravity, kimi | **sin comprobar como orquestador**: su receta todavía no tiene proveedor simulado en esta comprobación. |
+
+Los estados no se mezclan: «compatible como agente», «compatible como orquestador», «parcial como orquestador» y «sin comprobar como orquestador» se muestran y guardan por separado.
+
+### Recuento del panel (44 → 41)
+
+`winget upgrade` solo devuelve apps con versión nueva: tras actualizar Node, Git y gh dejaron de aparecer, aunque seguían instaladas, y el inventario bajó de 44 a 41 (Pi sigue en npm). Ahora se lee también `winget list` y las apps ancladas al día permanecen con `updateAvailable: false`; el texto dice que el número cuenta «componentes vigilados (CLIs, servidores MCP y apps ancladas)».
+
+### Textos y notas
+
+- Los diagnósticos nuevos se escriben en español para personas, conservando los códigos internos (`start`, `tokens`, …) y el JSON; el panel de actualizaciones y `updates --check` / `--lessons` / la vista previa separan versión instalada, versión candidata, papel comprobado y qué pasó, y parten las frases por palabras en terminal estrecha.
+- Se distinguen `fallo`, `no comprobado`, `comprobación caducada` e `incompatibilidad de opciones`; un fallo de la candidata cuando la instalada no arranca dice «no hay base para comparar» y no se llama regresión.
+- `breakingLines` ignora «No known breaking changes», «no breaking changes», «without breaking changes», «sin cambios incompatibles» y frases negadas, también dentro de un encabezado Breaking, pero conserva una ruptura real en la misma línea («No breaking changes in X. BREAKING: Y removed»).
+- Al aplicar una actualización se ve `instalando (N s)…`, `esperando (N s): lo usa …`, `falló: <causa saneada>` y `terminó: versión <real> instalada`; los segundos se calculan al llamar con el reloj que ya tiene la pantalla, sin temporizador nuevo.
+- PODA pide la lista con `updates --all --json`. Sin `--all` se oculta lo que está al día, y una app sin orden propia para leer su versión (Blender, ffmpeg) salía siempre como fallida después de actualizarse bien.
+
+Qwen 0.14.5 como orquestador da **no compatible como orquestador**: su receta limpia no arranca por el mismo fallo de su `undici` con Node 26 descrito arriba; no se mezcla con el resultado de 0.35.0.
