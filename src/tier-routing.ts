@@ -110,7 +110,7 @@ export function routeFleetByTier(request: {
 }
 
 /** The `critico` fleet this folder or any folder above it is pinned to. */
-function criticalPin(workingDir: string): string | undefined {
+export function criticalPin(workingDir: string): string | undefined {
 	for (let dir = resolve(workingDir); ; dir = dirname(dir)) {
 		const pinned = projectFleet(dir);
 		if (pinned) {

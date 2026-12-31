@@ -3458,6 +3458,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	const canonicalAsked = asked.map((name) => offer.find((server) => server.toLowerCase() === name.toLowerCase()) ?? name);
 	const availableSkills = armario ? (options.port.skills?.(options.workingDir) ?? []) : [];
 	if (askedSkills.length > 0) {
+		if (effectiveAgent.harness === CORE_HARNESS) return text(`${effectiveAgent.slot} only looks for text and reads files of the project: it takes no skills.`, true);
 		if (!armario) return text("`skills` only works for an agent with a clean capsule: this one already has all of its own.", true);
 		if (availableSkills.length > 0) {
 			const missingSkills = askedSkills.filter((name) => !availableSkills.some((known) => known.toLowerCase() === name.toLowerCase()));
@@ -4907,7 +4908,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		input: process.stdin,
 		output: process.stdout,
 		options: {
-			port: podaCorePort(idupiAgentPort(), taskId ? () => taskStore.getTask(taskId) : undefined),
+			port: podaCorePort(idupiAgentPort(), taskId ? { id: taskId, workingDir } : undefined),
 			workingDir,
 			clean: process.env.PODA_DO_CLEAN !== "0",
 			parent,

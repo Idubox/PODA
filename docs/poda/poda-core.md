@@ -18,7 +18,7 @@ Hoy todos los agentes de PODA son CLI: Claude, Codex, Pi y otras. PODA Core aña
 **Usar una API cuesta dinero aparte de tus suscripciones.** La cuenta de una CLI no sirve aquí, y PODA no lee sus credenciales.
 
 1. Crea `poda-core.json` en la carpeta de IDU-PI (`IDU_HOME`). Nunca en un proyecto: podría elegir a dónde se manda su propio texto.
-2. Pon la clave en una variable de entorno. En el archivo va **el nombre de la variable, nunca la clave**.
+2. Pon la clave en una variable de entorno. En el archivo va **el nombre de la variable, nunca la clave**. Usa una variable propia, no una del sistema como `PATH`; una clave de menos de 8 caracteres no se acepta, porque no se podría ocultar bien.
 3. Reinicia PODA.
 
 ```json
@@ -108,7 +108,7 @@ Límites de los planes:
 - **No hay sustitutos.** Sin clave, sin permiso o con un error, lo dice y termina. PODA tampoco lo propone cuando se agota la cuota de una CLI.
 - **Solo lee el proyecto.** Rutas relativas, sin enlaces, sin archivos ocultos ni de claves, sin los que piden un nivel de datos que el proveedor no tiene, y sin lo que retiraste con `/fuentes`. Si retiras algo que ya leyó, no da su respuesta; lo leído ya había llegado al proveedor.
 - **Tiene límites:** 12 peticiones, 5 minutos, 200.000 tokens, 4.000 por respuesta y 2 trabajos a la vez. Guarda margen para responder con lo que tenga, y entonces consta como incompleto. Una lectura que no cabe en ese margen no se manda.
-- **Lo dudoso se dice.** Una respuesta cortada, o que termina por un motivo desconocido, queda como incierta, no se repite sola y avisa de que pudo cobrarse. Una cifra que falta no se cuenta como cero.
+- **Lo dudoso se dice.** Una respuesta cortada, o que termina por un motivo desconocido, queda como incierta, no se repite sola y avisa de que pudo cobrarse. Una cifra que falta no se cuenta como cero, y una que no cuadra consigo misma no se usa. Al seguir una ejecución, lo que quedó sin respuesta se descuenta por su máximo.
 - **La clave solo va en la petición.** No aparece en registros, mensajes ni errores. Los secretos de los archivos se ocultan antes de enviarlos, con los límites de `memory-engram-comparison.md`.
 
 ## Límites conocidos
@@ -120,7 +120,9 @@ Límites de los planes:
 - La pantalla no enseña el detalle de una ejecución de PODA Core, solo su progreso y su resultado.
 - Escribir a `core.lectura` desde la pantalla no funciona: solo se llega por `idu_do`.
 - Un plan se puede seguir desde `idu_do`. Un agente suelto no: está hecho y probado en el motor, pero `idu_do` todavía no lo pide.
-- No recibe habilidades, instrucciones del proyecto ni servidores MCP.
+- No recibe habilidades, instrucciones del proyecto ni servidores MCP. Si se le piden habilidades, lo dice y no empieza.
+- Un plan no espera sitio: si uno de sus agentes ya tiene todos sus trabajos ocupados, no empieza.
+- Que retires un archivo a mitad de trabajo se nota si el encargo tiene una tarea de PODA. Si esa tarea no se puede leer, el agente se detiene.
 - Codex puede no pasar la variable de la clave al servidor de PODA. En ese caso se dice que falta.
 - La búsqueda es de texto literal y no mira en `node_modules`, `dist` y carpetas parecidas. Dice siempre qué no miró.
 
@@ -134,6 +136,8 @@ Todo vive en `src/poda/core/`. El resto de PODA solo lo conoce en dos sitios, do
 | `config.ts` | Leer y comprobar `poda-core.json` |
 | `planner.ts` | Decir dónde correría y comprobar que sigue igual al arrancar |
 | `port.ts` | Poner estos agentes junto a los de la flota |
+| `host.ts` | Abrir el proceso del agente, escucharlo, pararlo y contar cómo acabó |
+| `worker.ts` | Lo que corre en ese proceso |
 | `cli-engine.ts` | La vía CLI bajo el mismo contrato. Solo para comparar en pruebas |
 | `workspace.ts` | `search` y `read`, con todo lo que no se puede leer |
 | `transport.ts` | La salida a la red y el único sitio con la clave |
@@ -153,6 +157,51 @@ Todo vive en `src/poda/core/`. El resto de PODA solo lo conoce en dos sitios, do
 - **Se pide por nombre completo.** Se llama `core.lectura` y no `core-1`. Los guiones no se admiten: pedir la primera parte de un nombre con guion bastaría para que PODA lo eligiera.
 - **Los datos que faltan llevan su motivo.** Pedido, resuelto y observado son tres datos distintos: si el proveedor dice que respondió otro modelo, se avisa.
 
+### Por qué corre en un proceso aparte
+
+Decidido el 31 de diciembre de 2026, con dos revisiones independientes: una de arquitectura (Gemini, por Antigravity) y una técnica (Codex). Las dos llegaron a lo mismo, y se comprobó en el código.
+
+La primera versión corría dentro del proceso de `idu_do`. Ese proceso atiende también a las CLI que están trabajando: si el agente se atascaba o agotaba la memoria, se las llevaba consigo.
+
+| Alternativa | Resultado |
+| --- | --- |
+| Dentro del proceso de `idu_do` | Descartada: un fallo del agente corta todo lo demás |
+| **Un proceso hijo por ejecución, o por plan** | **Elegida**: se cierra solo él, y lo que hizo queda escrito |
+| Un servicio siempre encendido | Descartada: añade puerto, permisos y versiones para un trabajo que dura minutos |
+| El hijo a través de `runner.ts`, como una CLI | Descartada: no le da entrada, y por ahí van la clave, la orden de parar y el aviso de que PODA se cerró. Además lee la salida como la de una CLI |
+
+**El núcleo no sabe dónde corre.** `api-engine.ts` y `plan-runner.ts` son los mismos dentro o fuera. `host.ts` y `worker.ts` son lo único que conoce el proceso; el resto de PODA ve el mismo contrato.
+
+**Cómo se comporta el hijo:**
+
+- Recibe la clave por su entrada, nunca como argumento ni variable. No hereda las demás claves del usuario.
+- Tiene 512 MB de memoria como máximo.
+- Al cancelar tiene 5 segundos para parar y dejarlo escrito. Si no lo hace, PODA lo cierra.
+- Si PODA se cierra, el hijo lo nota, para y lo escribe.
+- Si muere sin responder, PODA dice si algo pudo cobrarse. Si no puede confirmar que se cerró, también lo dice, no da el trabajo por terminado y le guarda su sitio hasta que desaparezca. Se puede volver a intentar.
+- PODA comprueba cada línea que dice el hijo. Lo que ya sabe, como el agente o el registro, no lo toma de él.
+
+**Qué se reutiliza y qué no:**
+
+| Necesidad | De dónde sale |
+| --- | --- |
+| Cerrar el proceso y confirmarlo | `killChildTreeAsync`, el de las CLI |
+| Leer líneas del hijo | `PodaLineBuffer`, el de las CLI |
+| Comprobar el gasto que dice el proveedor | `readPodaUsageReport`, del intermediario de P07 |
+| Escribir el registro sin perder líneas | `podaDurableAppend`, de P07 |
+| Bytes por token al estimar | La constante de P07 |
+| Descontar lo que quedó sin respuesta | La idea de P07: se cuenta por su máximo |
+| Permisos, secretos, fuentes retiradas, nivel de datos | Los de PODA |
+| Turnos, cancelación y registro de encargos | Los de `idu_do` |
+
+Del intermediario de P07 (`p07-5-operational-broker.ts`) se dejó lo que solo sirve a las misiones aisladas: Docker, la credencial de Command Code, el archivo de control, la activación y la pausa preventiva. La reserva exacta, de un token por byte, tampoco sirve aquí: el agente concluiría antes de empezar.
+
+**Riesgos que quedan:**
+
+- Cada ejecución tarda algo más en arrancar, lo que tarda Node.
+- Si PODA muere a la fuerza justo cuando el hijo está en un cálculo largo, este no lo nota hasta que termina ese cálculo.
+- De un plan solo se sabe desde fuera que algo pudo cobrarse, no qué paso. El detalle está en su registro.
+
 ### Compatibilidad de las CLI con el contrato
 
 Sale de leer los adaptadores, no de ejecutarlas con cuentas reales. Los detalles están en `cli-events.md`.
@@ -169,6 +218,6 @@ Sale de leer los adaptadores, no de ejecutarlas con cuentas reales. Los detalles
 
 ## Probarlo
 
-`test/poda-core-contract.test.ts`, `test/poda-core-engine.test.ts` y, para los planes, `test/poda-core-plan.test.ts`. La segunda levanta un servidor en este equipo y recorre el camino completo desde `idu_do`: respuesta en trozos, cortada o ilegible, error, redirección, cancelación, límite y reanudación.
+`test/poda-core-contract.test.ts`, `test/poda-core-engine.test.ts`, `test/poda-core-process.test.ts` para el proceso aparte y `test/poda-core-plan.test.ts` para los planes. La segunda levanta un servidor en este equipo y recorre el camino completo desde `idu_do`: respuesta en trozos, cortada o ilegible, error, redirección, cancelación, límite y reanudación.
 
 Falta, y necesita permiso para gastar: una petición real a un proveedor.
