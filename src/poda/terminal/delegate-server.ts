@@ -12,6 +12,8 @@ import { spawnSync } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync, rmSync, statSync, type Dirent } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
+import { canonicalHarnessName } from "../../session-policy.js";
+import { CONVERSATION_FLOOR_REASON } from "../../data-tiers.js";
 import { safeGitEnv } from "../../git-safe.js";
 import { redactSecretsDeep, redactSecretsInText } from "../../security-scan.js";
 import { extractSummaryOutcome } from "../../summary.js";
@@ -39,8 +41,10 @@ import { accountOfAgent, checkAccountLimit, freshQuotaReading, measureDelegation
 import { pricedLedger } from "./costs.js";
 import type { QuotaSnapshot } from "../../types.js";
 import { accountReadingOf, freeToRead, readSpendQuota, spendSource, type PodaAccountReading } from "./spend.js";
-import { KEY_FILE, MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress, type ManosBeforeEffect, type ManosReply } from "./manos.js";
-import { auditEvidence, type AuditEvidence } from "./audit-evidence.js";
+import { KEY_FILE, MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress, testingState, type ManosBeforeEffect, type ManosReply } from "./manos.js";
+import { auditEvidence, unionOfAudits, type AuditEvidence, type AuditUnionEntry } from "./audit-evidence.js";
+import { evidenceNowOptions, projectKey } from "./evidence-now.js";
+import { fileKey } from "./file-key.js";
 import { predictFiles, type PredictedFile } from "./need-prediction.js";
 import { addMochilaItem, mochilaServerLaunch, readMochila, removeMochilaItem } from "./mochila.js";
 import { classifyOperationSafety, filePodaTaskStore, hashTaskFiles, openWriters, type OperationState, type PodaTaskStore, type TaskAuthorization, type TaskCheckpoint, type TaskOperation } from "./task-recovery.js";
@@ -141,8 +145,8 @@ export function whenOwnerEnds(env: NodeJS.ProcessEnv, gone: () => void, everyMs 
 	}, everyMs);
 	timer.unref();
 }
-/** An answer is cut here: the rest would only fill the context of the orchestrator. */
-const MAX_REPLY_CHARS = 60_000;
+/** An answer is cut here: the rest would only fill the context of the orchestrator, and one of nearly 60 KB was not shown to it at all by its own CLI. */
+const MAX_REPLY_CHARS = 45_000;
 const MAX_INPUT_CHARS = 2_000_000;
 const MAX_RESOURCES = 8;
 const MAX_SKILLS = 8;
@@ -272,6 +276,11 @@ export interface DelegateToolOptions {
 	readonly publicFetch?: PublicFetch;
 	/** Test seam for the limits of the approved test runner. */
 	readonly testTimeoutMs?: number;
+	/** After this long an approved test keeps running in the background so the call can answer; injectable in tests. */
+	readonly testDetachMs?: number;
+	readonly testBackgroundMs?: number;
+	readonly testCallTimeoutMs?: number;
+	readonly testReportAfterMs?: number;
 	/** Test seam for the check that a file did not change between read and write. */
 	readonly beforeEditWrite?: (target: string) => void;
 	/** Shared while an approved direct test is running. */
@@ -308,7 +317,42 @@ const floorOf = (options: DelegateToolOptions): "normal" | "critico" => {
 	return options.floor === "critico" || options.inbox?.critico ? "critico" : "normal";
 };
 
+/** Requests held once because the effective profile differs from the listed one; repeating the same one accepts it. */
+const PROFILE_HELD = new WeakMap<object, Set<string>>();
+
+/** What was accepted is this whole request on this profile: another file, context or profile is asked again. */
+const profileHoldKey = (task: string, files: readonly string[], requested: { slot: string; harness: string; model: string }, effective: { slot: string; harness: string; model: string }): string =>
+	createHash("sha256").update(JSON.stringify([task, [...files].sort(), requested, [effective.slot, effective.harness, effective.model]])).digest("hex");
+
+/** What the user withdrew, as the agent is told: its CLI has ways of its own to the network and the disk. */
+const withdrawnNote = (sources: ReturnType<typeof currentSources>): string =>
+	sources?.length ? `\n\nThe user withdrew these sources from this task. Do not open them in any way: ${sources.map((one) => one.label).join(", ")}` : "";
+
+function markProfileHeld(options: DelegateToolOptions, key: string): void {
+	let held = PROFILE_HELD.get(options);
+	if (!held) {
+		held = new Set();
+		PROFILE_HELD.set(options, held);
+	}
+	held.add(key);
+}
+
 export type DelegatedRun = AgentRun<DelegateToolResult>;
+
+/** How long an approved test may hold the tool call before it answers that it goes on in the background. */
+export const TEST_DETACH_MS = 200_000;
+
+/** One approved test of this turn, which may still run after the call that started it returned. */
+export interface PodaTestRunState {
+	readonly name: string;
+	readonly startedAt: number;
+	readonly controller: AbortController;
+	finished: DelegateToolResult | null;
+	readonly done: Promise<DelegateToolResult>;
+	collected: boolean;
+}
+
+const TEST_RUNS = new WeakMap<object, PodaTestRunState>();
 
 /** What comes with one call, beside its arguments. */
 export interface DelegateCallControl {
@@ -379,9 +423,6 @@ interface TableStatus {
 	/** One brief line per account with measurable quota. */
 	readonly accountLines?: readonly string[];
 }
-
-/** A project in the record of all of them: tells one from another and does not say its path. */
-const projectKey = (workingDir: string): string => createHash("sha256").update(process.platform === "win32" ? resolve(workingDir).toLowerCase() : resolve(workingDir)).digest("hex").slice(0, 12);
 
 /** The recent record, or nothing. Never throws. */
 function pastOf(options: DelegateToolOptions): readonly PodaDelegationRecord[] {
@@ -572,7 +613,7 @@ function finishAccountRun(
 async function statusOf(options: DelegateToolOptions, agents: readonly PodaAgentInfo[] = []): Promise<TableStatus> {
 	const orchestratorAccount = options.orchestratorAccount ?? orchestratorAccountFromEnv();
 	const [readProblems, accountLines] = await Promise.all([
-		Promise.resolve(options.port.availability?.(options.workingDir)).catch(() => new Map<string, { readonly reason: string; readonly blocks: boolean }>()),
+		Promise.resolve(options.port.availability?.(options.workingDir, floorOf(options))).catch(() => new Map<string, { readonly reason: string; readonly blocks: boolean }>()),
 		quotaAccountLines(agents, { orchestratorAccount, ...(options.limits ? { deps: options.limits } : {}) }).catch(() => [] as string[]),
 	]);
 	const problems: ReadonlyMap<string, { readonly reason: string; readonly blocks: boolean }> = readProblems ?? new Map();
@@ -582,24 +623,9 @@ async function statusOf(options: DelegateToolOptions, agents: readonly PodaAgent
 		problems,
 		...(options.busy ? { busy: options.busy } : {}),
 		left: Math.max(0, MAX_PER_TURN - (options.started?.count ?? 0)),
-		...(past.length ? { standings: agentStandings(past, Date.now(), { currentHashes: currentEvidenceHashes(past, options.workingDir), ...(events.length ? { events } : {}) }) } : {}),
+		...(past.length ? { standings: agentStandings(past, Date.now(), evidenceNowOptions(past, options.workingDir, events)) } : {}),
 		...(accountLines.length ? { accountLines } : {}),
 	};
-}
-
-/** Hashes now of every file named by audit evidence or a test revision, so expired evidence is said. */
-function currentEvidenceHashes(history: readonly PodaDelegationRecord[], workingDir: string): Readonly<Record<string, string>> {
-	const files = new Set<string>();
-	for (const record of history) {
-		for (const file of Object.keys(record.evidence?.hashes ?? {})) files.add(file);
-		for (const file of Object.keys(record.testRevision ?? {})) files.add(file);
-	}
-	if (files.size === 0) return {};
-	try {
-		return hashTaskFiles(workingDir, [...files]);
-	} catch {
-		return {};
-	}
 }
 
 /** Calls of one burst arrive together: those that come this soon after the memory was given were sent without reading it. */
@@ -684,8 +710,10 @@ function agentTable(agents: readonly PodaAgentInfo[], port?: PodaAgentPort, stat
 		return `${live}${standingNote(status.standings?.get(slot))}`;
 	};
 	const best = status.standings ? bestByRole(agents.map((agent) => agent.slot), status.standings) : [];
+	const shifted = agents.find((agent) => agent.changedFleet === true || agent.fleetChanged === true);
 	return [
 		...(status.left !== undefined ? [`This turn can still start ${status.left} of ${MAX_PER_TURN} delegations, at most ${MAX_AT_ONCE} at once.`] : []),
+		...(shifted?.fleet ? [`Flota: "${shifted.fleet}"${shifted.reason ? ` — ${shifted.reason}` : ""}${shifted.tier ? ` (nivel ${shifted.tier})` : ""}`] : []),
 		"Agents (slot, CLI, model, what it can do):",
 		...agents.map((agent) => `${agent.slot.padEnd(11)} ${agent.harness.padEnd(12)} ${agent.model}${agent.effort ? ` · ${agent.effort}` : ""} · ${agent.canWrite ? "writes" : "reads"}${state(agent.slot)}`),
 		...(status.accountLines ?? []),
@@ -1977,6 +2005,7 @@ function onRunSettled(run: DelegatedRun, notify: () => void): () => void {
 interface RunCanaryState {
 	idleNotified: boolean;
 	repeatedAction: string | null;
+	explorationNotified: boolean;
 	permissionPending: string | null;
 	spendNotified: boolean;
 	sawGlance: boolean;
@@ -1998,6 +2027,7 @@ function canaryStateOf(run: DelegatedRun): RunCanaryState {
 		state = {
 			idleNotified: false,
 			repeatedAction: null,
+			explorationNotified: false,
 			permissionPending: null,
 			spendNotified: false,
 			sawGlance: false,
@@ -2106,7 +2136,9 @@ function checkCanary(runs: readonly DelegatedRun[], options: DelegateToolOptions
 			const lastRef = Math.max(run.lastActivityAt, state.lastSeenActivityAt);
 			const idleMs = Math.max(0, now - lastRef);
 			const activity = glance.activity ?? [];
-			const signs = runSigns({ idleMs, activity });
+			const glanceSigs = glance.signatures ?? glance.activitySignatures ?? glance.actionSignatures;
+			const glanceCounts = glance.counts ?? glance.activityCounts;
+			const signs = runSigns({ idleMs, activity, ...(glanceSigs ? { signatures: glanceSigs } : {}), ...(glanceCounts ? { counts: glanceCounts } : {}), writes: run.writes, elapsedMs: Math.max(0, now - run.startedAt) });
 			const permission = glance.permissionPending?.trim() || null;
 			if (permission) {
 				if (permission !== state.permissionPending) {
@@ -2132,13 +2164,23 @@ function checkCanary(runs: readonly DelegatedRun[], options: DelegateToolOptions
 				state.idleNotified = false;
 			}
 			if (signs.repeated) {
-				if (state.repeatedAction !== signs.repeated.action) {
-					state.repeatedAction = signs.repeated.action;
+				const key = `${signs.repeated.action}\u0000${signs.repeated.signature ?? ""}`;
+				if (state.repeatedAction !== key) {
+					state.repeatedAction = key;
 					markOccurred(now);
-					found.push(`⚠ ${run.id}: same action ${signs.repeated.times} times in a row: ${signs.repeated.action} (possible loop; agent was NOT stopped)`);
+					found.push(`⚠ ${run.id}: same action ${signs.repeated.times} times in a row: ${signs.repeated.action} (repitiendo; possible loop; agent was NOT stopped)`);
 				}
 			} else {
 				state.repeatedAction = null;
+			}
+			if (signs.exploration) {
+				if (!state.explorationNotified) {
+					state.explorationNotified = true;
+					markOccurred(run.startedAt + signs.exploration.elapsedMs);
+					found.push(`⚠ ${run.id}: explorando desde hace ${shortDuration(signs.exploration.elapsedMs)}: ${signs.exploration.reads} lecturas, ${signs.exploration.commands} órdenes, ninguna edición todavía; es exploración y no un fallo, y puede haber escrito con órdenes (agent was NOT stopped)`);
+				}
+			} else if (glanceCounts && glanceCounts.edits > 0) {
+				state.explorationNotified = false;
 			}
 			if (glance.account && options) {
 				const effectiveSlot = glance.instead?.slot ?? run.slot;
@@ -2464,7 +2506,13 @@ async function endAllRuns(options: DelegateToolOptions): Promise<void> {
 			if (run.outcome === "unconfirmed" && left() > 0) await new Promise((resume) => setTimeout(resume, Math.min(CLOSE_PAUSE_MS, left())));
 		}
 	};
-	await Promise.allSettled([...(options.runs?.values() ?? [])].map(end).concat(closeArmarioTurn(options)));
+	const test = TEST_RUNS.get(options);
+	const endTest = async (): Promise<void> => {
+		if (!test || test.finished) return;
+		test.controller.abort();
+		await within(test.done, left());
+	};
+	await Promise.allSettled([...(options.runs?.values() ?? [])].map(end).concat(test ? [endTest()] : [], closeArmarioTurn(options)));
 }
 
 const RUN_ACTIONS = new Set(["list", "check", "wait", "stop"]);
@@ -2477,7 +2525,7 @@ function writerBusyHere(options: DelegateToolOptions): boolean {
 	if (!busy || busy.size === 0) return false;
 	let agents: readonly PodaAgentInfo[];
 	try {
-		agents = options.port.list(options.workingDir);
+		agents = options.port.list(options.workingDir, floorOf(options));
 	} catch {
 		return true;
 	}
@@ -2548,7 +2596,7 @@ async function useArmario(input: Record<string, unknown>, options: DelegateToolO
 	if (options.closed?.value) return text("The orchestrator is gone: nothing was started.", true);
 	let agents: readonly PodaAgentInfo[];
 	try {
-		agents = options.port.list(options.workingDir);
+		agents = options.port.list(options.workingDir, floorOf(options));
 	} catch (err) {
 		return text(`Could not read the fleet: ${err instanceof Error ? err.message : String(err)}`, true);
 	}
@@ -2736,12 +2784,85 @@ async function closeArmarioTurn(options: DelegateToolOptions): Promise<void> {
 }
 
 /** `list`, `check`, `wait` and `stop`: about agents already started. They start nothing and need nothing of the fleet. */
+/** The approved test of this turn, looked at, waited for or stopped through `run:"test"`. */
+async function controlTest(action: string, options: DelegateToolOptions, control: DelegateCallControl): Promise<DelegateToolResult> {
+	const state = TEST_RUNS.get(options);
+	if (!state) {
+		const none = `There is no test in this turn. \`test\` starts one; \`wait\`, \`check\`, \`stop\` or \`list\` with \`run:"test"\` are for it.`;
+		return action === "list" ? text(none) : text(none, true);
+	}
+	const resultText = (result: DelegateToolResult): string => result.content[0]?.text ?? "";
+	if (action === "list") {
+		return text(
+			`test ${state.name} · ${state.finished ? (state.collected ? "finished" : "finished: `wait` gives its result") : "working · sigue en marcha"} · ${shortDuration(Math.max(0, Date.now() - state.startedAt))}`,
+		);
+	}
+	if (action === "check") {
+		if (state.finished) {
+			state.collected = true;
+			return state.finished;
+		}
+		return text(`test ${state.name} · working · ${shortDuration(Math.max(0, Date.now() - state.startedAt))} · sigue en marcha: \`wait\` con \`run:"test"\` da su resultado`);
+	}
+	if (action === "stop") {
+		if (state.finished) {
+			state.collected = true;
+			return text(`test ${state.name} had already finished: nothing was stopped.\n\n${resultText(state.finished)}`, state.finished.isError === true);
+		}
+		state.controller.abort();
+		const ms = options.waits?.stopMs ?? STOP_WAIT_MS;
+		const stopped = await new Promise<{ readonly kind: "done"; readonly result: DelegateToolResult } | { readonly kind: "timeout" }>((resolve) => {
+			let settled = false;
+			const finish = (value: { readonly kind: "done"; readonly result: DelegateToolResult } | { readonly kind: "timeout" }): void => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolve(value);
+			};
+			const timer = setTimeout(() => finish({ kind: "timeout" }), ms);
+			void state.done.then((result) => finish({ kind: "done", result }));
+		});
+		if (stopped.kind === "timeout") return text(`The stop of test ${state.name} is not confirmed yet: it may still be running.`, true);
+		state.collected = true;
+		// Its count is let go only when nothing of it is left.
+		if (testInProgress(options)) return text(`The stop of test ${state.name} is not confirmed: something that it started may still be running, and nothing can be written until it ends.\n\n${resultText(stopped.result)}`, true);
+		return text(`test ${state.name} stopped.\n\n${resultText(stopped.result)}`, stopped.result.isError === true);
+	}
+	// wait
+	if (state.finished) {
+		state.collected = true;
+		return state.finished;
+	}
+	if (control.signal?.aborted) return text("Cancelled.", true);
+	const ms = options.waits?.waitMs ?? WAIT_MS;
+	const waited = await new Promise<{ readonly kind: "done"; readonly result: DelegateToolResult } | { readonly kind: "timeout" } | { readonly kind: "cancelled" }>((resolve) => {
+		let settled = false;
+		const finish = (value: { readonly kind: "done"; readonly result: DelegateToolResult } | { readonly kind: "timeout" } | { readonly kind: "cancelled" }): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			control.signal?.removeEventListener("abort", onAbort);
+			resolve(value);
+		};
+		const onAbort = (): void => finish({ kind: "cancelled" });
+		const timer = setTimeout(() => finish({ kind: "timeout" }), ms);
+		control.signal?.addEventListener("abort", onAbort, { once: true });
+		void state.done.then((result) => finish({ kind: "done", result }));
+	});
+	if (waited.kind === "cancelled") return text("Cancelled.", true);
+	if (waited.kind === "timeout") return text(`test ${state.name} sigue en marcha: \`wait\` con \`run:"test"\` da su resultado.`);
+	state.collected = true;
+	return waited.result;
+}
+
 async function controlRuns(action: string, input: Record<string, unknown>, options: DelegateToolOptions, control: DelegateCallControl): Promise<DelegateToolResult> {
-	const extra = Object.keys(input).filter((name) => name !== "action" && !(name === "run" && action !== "list") && !isEmpty(input[name]));
+	const testRun = typeof input.run === "string" && input.run.trim().toLowerCase() === "test";
+	const extra = Object.keys(input).filter((name) => name !== "action" && !(name === "run" && (action !== "list" || testRun)) && !isEmpty(input[name]));
 	if (extra.length > 0) return text(`\`${action}\` takes ${action === "list" ? "nothing else" : "only `run`"}: ${extra.join(", ")} not expected.`, true);
+	const id = typeof input.run === "string" ? input.run.trim().toLowerCase() : "";
+	if (testRun) return controlTest(action, options, control);
 	if (action === "list") return text(runList(options));
 	if (action === "wait" && isEmpty(input.run)) return waitAny(options, control);
-	const id = typeof input.run === "string" ? input.run.trim().toLowerCase() : "";
 	const run = options.runs?.get(id);
 	if (!run) return text(`${id ? `There is no run ${id} in this turn` : `\`${action}\` needs \`run\``}. An agent ends with the turn that started it.\n${runList(options)}`, true);
 	// One that the user stopped is told whole, whatever the orchestrator asks of it.
@@ -2928,6 +3049,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 			action === "test" && options.ledger
 				? {
 						...options,
+						testing: testingState(options),
 						ledger: {
 							record: (entry) => {
 								const original = options.ledger!;
@@ -2939,10 +3061,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 						},
 					}
 				: options;
-		let reply: ManosReply;
-		try {
-			reply = await runManosAction(action, input, manosOptions, control.signal, beforeEffect);
-		} catch (err) {
+		const finalizeError = (err: unknown): DelegateToolResult => {
 			const note = shortNote(err instanceof Error ? err.message : String(err));
 			if (tracked) {
 				if (hookCalled) {
@@ -2956,49 +3075,117 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 					appendOp({ id: opId, label: action, kind: action, safety: "never", state: "failed", outcome: "rejected", startedAt, updatedAt: new Date().toISOString(), note });
 				}
 			}
-			throw err;
-		}
-		if (tracked) {
-			if (!hookCalled) {
-				// Rejected before any effect: one closed event is enough, never an open start.
-				appendOp({ id: opId, label: action, kind: action, safety: "never", state: "failed", outcome: "rejected", startedAt, updatedAt: new Date().toISOString(), note: shortNote(reply.text) });
-			} else {
-				const state: OperationState = reply.outcome === "done" ? "completed" : reply.outcome === "rejected" || reply.outcome === "failed" ? "failed" : reply.outcome === "cancelled" ? "cancelled" : "unknown";
-				const outcome = reply.outcome === "rejected" ? "rejected" : reply.outcome === "failed" ? "failed" : undefined;
-				const written = appendOp({
-					...(operation ?? { id: opId, label: action, kind: action, safety: "never", startedAt }),
-					state,
-					updatedAt: new Date().toISOString(),
-					...(outcome ? { outcome } : {}),
-					...(state !== "completed" ? { note: shortNote(reply.text) } : {}),
-				});
-				if (startLogged && !written.logged) {
-					const finished = currentOperation();
-					const did = finished?.effect ? `${action} ${reply.outcome} on ${finished.effect.file}` : `${action} ${reply.outcome}`;
-					reply = { ...reply, text: `${reply.text}\nNote: ${did}; the end of this operation was not recorded in the task log.` };
+			return text(redactSecretsInText(err instanceof Error ? err.message : String(err)), true);
+		};
+		const finalizeReply = (incoming: ManosReply): DelegateToolResult => {
+			let reply = incoming;
+			if (tracked) {
+				if (!hookCalled) {
+					// Rejected before any effect: one closed event is enough, never an open start.
+					appendOp({ id: opId, label: action, kind: action, safety: "never", state: "failed", outcome: "rejected", startedAt, updatedAt: new Date().toISOString(), note: shortNote(reply.text) });
+				} else {
+					const state: OperationState = reply.outcome === "done" ? "completed" : reply.outcome === "rejected" || reply.outcome === "failed" ? "failed" : reply.outcome === "cancelled" ? "cancelled" : "unknown";
+					const outcome = reply.outcome === "rejected" ? "rejected" : reply.outcome === "failed" ? "failed" : undefined;
+					const written = appendOp({
+						...(operation ?? { id: opId, label: action, kind: action, safety: "never", startedAt }),
+						state,
+						updatedAt: new Date().toISOString(),
+						...(outcome ? { outcome } : {}),
+						...(state !== "completed" ? { note: shortNote(reply.text) } : {}),
+					});
+					if (startLogged && !written.logged) {
+						const finished = currentOperation();
+						const did = finished?.effect ? `${action} ${reply.outcome} on ${finished.effect.file}` : `${action} ${reply.outcome}`;
+						reply = { ...reply, text: `${reply.text}\nNote: ${did}; the end of this operation was not recorded in the task log.` };
+					}
 				}
 			}
+			if (action === "edit" && reply.outcome === "done" && typeof input.edit === "object" && input.edit !== null && !Array.isArray(input.edit)) {
+				const file = (input.edit as Record<string, unknown>).file;
+				if (typeof file === "string") recordPredictionHit(options, file);
+			}
+			// A test that ran to its end has its result and evidence kept once, also when nobody collected it. One that was cancelled, or whose
+			// end is not known, proves neither that it passes nor that it fails.
+			if (action === "test" && options.taskStore && options.taskId && typeof input.run === "string" && hookCalled && (reply.outcome === "done" || reply.outcome === "failed")) {
+				const meta = finalTestEvidence();
+				options.taskStore.appendEvent(options.taskId, "test", {
+					result: {
+						name: redactSecretsInText(input.run),
+						scope: [input.run, ...(Array.isArray(input.files) ? input.files.filter(f => typeof f === "string" && projectRelativePath(options.workingDir, f)) : [])].join(" "),
+						files: meta.testScope,
+						revision: meta.testRevision,
+						ok: reply.outcome === "done",
+						at: new Date().toISOString(),
+						detail: redactSecretsInText(reply.text).slice(0, 180),
+					},
+				});
+			}
+			return text(reply.text, reply.isError);
+		};
+		if (action !== "test") {
+			const settled = await runManosAction(action, input, manosOptions, control.signal, beforeEffect).then(
+				(reply) => ({ ok: true as const, reply }),
+				(error) => ({ ok: false as const, error }),
+			);
+			return settled.ok ? finalizeReply(settled.reply) : finalizeError(settled.error);
 		}
-		if (action === "edit" && reply.outcome === "done" && typeof input.edit === "object" && input.edit !== null && !Array.isArray(input.edit)) {
-			const file = (input.edit as Record<string, unknown>).file;
-			if (typeof file === "string") recordPredictionHit(options, file);
+		if (options.closed?.value) return text("The orchestrator is gone: nothing was started.", true);
+		const activeTest = TEST_RUNS.get(options);
+		if (activeTest && !activeTest.finished) {
+			return text(`A test is running right now: \`wait\` with \`run:"test"\` gives its result, or \`stop\` it.`, true);
 		}
-		// One that was refused, that the user stopped or whose end is unknown says nothing about the project: it is no failed check.
-		if (action === "test" && options.taskStore && options.taskId && typeof input.run === "string" && hookCalled && (reply.outcome === "done" || reply.outcome === "failed")) {
-			const meta = finalTestEvidence();
-			options.taskStore.appendEvent(options.taskId, "test", {
-				result: {
-					name: redactSecretsInText(input.run),
-					scope: [input.run, ...(Array.isArray(input.files) ? input.files.filter(f => typeof f === "string" && projectRelativePath(options.workingDir, f)) : [])].join(" "),
-					files: meta.testScope,
-					revision: meta.testRevision,
-					ok: reply.outcome === "done",
-					at: new Date().toISOString(),
-					detail: redactSecretsInText(reply.text).slice(0, 180),
-				},
-			});
+		// A long test keeps running after the call returns: the call says so, and wait/check/stop/list with run:"test" reach it.
+		const testAbort = new AbortController();
+		const onCallAbort = (): void => testAbort.abort();
+		if (control.signal?.aborted) testAbort.abort();
+		else control.signal?.addEventListener("abort", onCallAbort, { once: true });
+		const settled = runManosAction(action, input, manosOptions, testAbort.signal, beforeEffect).then(
+			(reply) => ({ ok: true as const, reply }),
+			(error) => ({ ok: false as const, error }),
+		);
+		let resolveDone!: (result: DelegateToolResult) => void;
+		const done = new Promise<DelegateToolResult>((resolve) => (resolveDone = resolve));
+		let finishedResult: DelegateToolResult | null = null;
+		let finalized = false;
+		const testState: PodaTestRunState = {
+			name: typeof input.run === "string" ? input.run.trim() : "test",
+			startedAt: Date.now(),
+			controller: testAbort,
+			finished: null,
+			done,
+			collected: false,
+		};
+		const finishOnce = (outcome: { ok: true; reply: ManosReply } | { ok: false; error: unknown }): DelegateToolResult => {
+			if (finalized && finishedResult) return finishedResult;
+			finalized = true;
+			const result = outcome.ok ? finalizeReply(outcome.reply) : finalizeError(outcome.error);
+			finishedResult = result;
+			testState.finished = result;
+			resolveDone(result);
+			return result;
+		};
+		TEST_RUNS.set(options, testState);
+		const detachMs = Math.max(1, options.testDetachMs ?? options.testBackgroundMs ?? options.testCallTimeoutMs ?? options.testReportAfterMs ?? TEST_DETACH_MS);
+		let detachTimer: NodeJS.Timeout | null = null;
+		const raced = await Promise.race([
+			settled.then((outcome) => ({ kind: "done" as const, outcome })),
+			new Promise<{ kind: "timeout" }>((resolve) => {
+				detachTimer = setTimeout(() => resolve({ kind: "timeout" }), detachMs);
+				detachTimer.unref?.();
+			}),
+		]);
+		if (detachTimer) clearTimeout(detachTimer);
+		if (raced.kind === "done" || control.signal?.aborted) {
+			control.signal?.removeEventListener("abort", onCallAbort);
+			const outcome = raced.kind === "done" ? raced.outcome : await settled;
+			return finishOnce(outcome);
 		}
-		return text(reply.text, reply.isError);
+		// Detach from the call: the test goes on and whoever collects it later gets its one result.
+		control.signal?.removeEventListener("abort", onCallAbort);
+		void settled.then((outcome) => {
+			finishOnce(outcome);
+		});
+		return text(`test ${testState.name} sigue en marcha: \`wait\` con \`run:"test"\` da su resultado.`);
 	}
 	if (typeof action === "string" && RUN_ACTIONS.has(action)) return controlRuns(action, input, options, control);
 	if (action !== null && action !== "start") return text("`action` must be start, list, check, wait, stop, edit, undo, test, add or remove.", true);
@@ -3008,7 +3195,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	if (inBackground && (isEmpty(input.need) || isEmpty(input.agent))) return text("`start` needs `need` and `agent`.", true);
 	let agents: readonly PodaAgentInfo[];
 	try {
-		agents = options.port.list(options.workingDir);
+		agents = options.port.list(options.workingDir, floorOf(options));
 	} catch (err) {
 		return text(`Could not read the fleet: ${err instanceof Error ? err.message : String(err)}`, true);
 	}
@@ -3106,25 +3293,74 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	}
 	const evidence = prepared?.kind === "ready" ? prepared : null;
 	// The profile that counts is the one that will really run: idu-pi may send this task to another fleet, where the same slot can write.
-	let canWrite = found.agent.canWrite;
-	const floorFleet = floorOf(options) === "critico" ? "critico" : undefined;
-	const final = options.port.resolveProfile?.({ slot: found.agent.slot, task: evidence ? `${need}\n\n${evidence.text}` : need, files: inside as string[], ...(floorFleet ? { fleet: floorFleet } : {}), workingDir: options.workingDir });
-	if (final) {
-		if ("error" in final) return text(final.error, true);
-		canWrite = final.canWrite;
+	const turnFloor = floorOf(options);
+	// All that will be sent, and not only what was asked: a word of the context can move it too.
+	const wholeTask = `${handoffContext ? `[Context]\n${handoffContext}\n\n[Task]\n${need}` : need}${evidence ? `\n\n${evidence.text}` : ""}${withdrawnNote(currentSources(options))}`;
+	const final = options.port.resolveProfile?.({ slot: found.agent.slot, task: wholeTask, files: inside as string[], dataFloor: turnFloor, workingDir: options.workingDir });
+	if (final && "error" in final) return text(final.error, true);
+	const resolvedProfile = final && !("error" in final) ? final : null;
+	const effectiveAgent: PodaAgentInfo = resolvedProfile
+		? {
+				...found.agent,
+				...(typeof resolvedProfile.slot === "string" ? { slot: resolvedProfile.slot } : {}),
+				...(typeof resolvedProfile.harness === "string" ? { harness: resolvedProfile.harness } : {}),
+				...(typeof resolvedProfile.model === "string" ? { model: resolvedProfile.model } : {}),
+				...(resolvedProfile.effort !== undefined ? { effort: resolvedProfile.effort ?? null } : {}),
+				...(typeof resolvedProfile.canWrite === "boolean" ? { canWrite: resolvedProfile.canWrite } : {}),
+				...(resolvedProfile.account !== undefined ? { account: resolvedProfile.account } : {}),
+				...(typeof resolvedProfile.fleet === "string" ? { fleet: resolvedProfile.fleet } : {}),
+				...(resolvedProfile.tier ? { tier: resolvedProfile.tier } : {}),
+				...(typeof resolvedProfile.reason === "string" ? { reason: resolvedProfile.reason } : {}),
+				...(resolvedProfile.fleetChanged !== undefined ? { fleetChanged: resolvedProfile.fleetChanged, changedFleet: resolvedProfile.fleetChanged } : resolvedProfile.changedFleet !== undefined ? { fleetChanged: resolvedProfile.changedFleet, changedFleet: resolvedProfile.changedFleet } : {}),
+			}
+		: found.agent;
+	const listedHarness = canonicalHarnessName(found.agent.harness.trim().toLowerCase());
+	const effectiveHarness = canonicalHarnessName(effectiveAgent.harness.trim().toLowerCase());
+	const harnessDiffers = resolvedProfile !== null && listedHarness !== effectiveHarness;
+	const modelDiffers = resolvedProfile !== null && effectiveAgent.model.trim() !== found.agent.model.trim();
+	const profileDiffers = harnessDiffers || modelDiffers;
+	const requestedProfile = { slot: found.agent.slot, harness: found.agent.harness, model: found.agent.model };
+	const asksCli = !agents.some((a) => a.slot.toLowerCase() === agentRef.toLowerCase()) && !agents.some((a) => a.slot.toLowerCase().startsWith(`${agentRef.toLowerCase()}-`));
+	const whyFleet = [effectiveAgent.fleet ? `flota "${effectiveAgent.fleet}"` : null, effectiveAgent.reason ?? null].filter(Boolean).join(": ");
+	const whyText = whyFleet || CONVERSATION_FLOOR_REASON;
+	const profileHead = profileDiffers
+		? `pedido ${requestedProfile.slot} (${requestedProfile.harness} · ${requestedProfile.model}) → corrió ${effectiveAgent.harness} · ${effectiveAgent.model} (${whyText})`
+		: undefined;
+	let profileChange: { readonly requested: typeof requestedProfile; readonly fleet?: string; readonly head?: string; readonly reprofiled: boolean } | undefined;
+	if (profileDiffers) {
+		if (asksCli && harnessDiffers) {
+			ledger.record({ ...base(effectiveAgent.slot, []), kind: "held", requested: requestedProfile, ...(effectiveAgent.fleet ? { fleet: effectiveAgent.fleet } : {}), harness: effectiveAgent.harness, model: effectiveAgent.model });
+			return text(
+				`No inicié ${agentRef}: pediste ${found.agent.harness} · ${found.agent.model}, pero ${effectiveAgent.slot} correría en ${effectiveAgent.harness} · ${effectiveAgent.model} (${whyText}). Un pedido por CLI no cambia de CLI nunca; pide otro puesto o escribe el encargo de otra forma.`,
+				true,
+			);
+		}
+		if (!asksCli && !byRole) {
+			const holdKey = profileHoldKey(wholeTask, inside as string[], requestedProfile, effectiveAgent);
+			if (!PROFILE_HELD.get(options)?.has(holdKey)) {
+				markProfileHeld(options, holdKey);
+				ledger.record({ ...base(effectiveAgent.slot, []), kind: "held", requested: requestedProfile, ...(effectiveAgent.fleet ? { fleet: effectiveAgent.fleet } : {}), harness: effectiveAgent.harness, model: effectiveAgent.model });
+				return text(
+					`Se pidió ${requestedProfile.slot} (${requestedProfile.harness} · ${requestedProfile.model}), pero con este encargo correría ${effectiveAgent.slot} (${effectiveAgent.harness} · ${effectiveAgent.model})${effectiveAgent.fleet ? ` en la flota "${effectiveAgent.fleet}"` : ""}${effectiveAgent.reason ? `, porque ${effectiveAgent.reason}` : ""}. No arranqué nada ni gasté hueco: repite el mismo encargo y lo acepto.`,
+				);
+			}
+		}
+		profileChange = { requested: requestedProfile, ...(effectiveAgent.fleet ? { fleet: effectiveAgent.fleet } : {}), ...(profileHead ? { head: profileHead } : {}), reprofiled: effectiveAgent.slot === found.agent.slot };
 	}
+	let canWrite = effectiveAgent.canWrite;
 	if (canWrite && testInProgress(options)) return text("A test is running right now: start the agent when it finishes.", true);
-	if (canWrite && roleOf(found.agent.slot) !== "work" && (inside as string[]).some((path) => isCodeFile(path))) {
+	if (canWrite && roleOf(effectiveAgent.slot) !== "work" && (inside as string[]).some((path) => isCodeFile(path))) {
 		const named = new Set((options.namedSlots ?? []).map((slot) => slot.toLowerCase()));
-		if (!named.has(found.agent.slot.toLowerCase())) return text("Ese rol no es para código, usa work-*.", true);
+		if (!named.has(effectiveAgent.slot.toLowerCase())) return text("Ese rol no es para código, usa work-*.", true);
 	}
 	// The armario: only a clean agent needs it, the others already carry everything.
 	const armario = options.clean && options.port.offer ? (options.armario ?? defaultArmarioStore) : null;
-	const offer = armario ? offerOf(options.port, found.agent.harness) : [];
+	const offer = armario ? offerOf(options.port, effectiveAgent.harness) : [];
+	const canCarryServers = takesExtraMcps(effectiveAgent.harness);
 	if (asked.length > 0) {
 		if (!armario) return text("`resources` only works for an agent with a clean capsule: this one already has all of its own.", true);
-		const missing = asked.filter((name) => !offer.some((server) => server.toLowerCase() === name.toLowerCase()));
-		if (missing.length > 0) return text(`${found.agent.slot} (${found.agent.harness}) cannot get ${missing.join(", ")}. It can get: ${offer.length ? offer.join(", ") : "nothing"}.`, true);
+		const missing = asked.filter((name) => !canCarryServers || !offer.some((server) => server.toLowerCase() === name.toLowerCase()));
+		if (missing.length > 0) return text(`${effectiveAgent.slot} (${effectiveAgent.harness}) cannot get ${missing.join(", ")}. It can get: ${offer.length && canCarryServers ? offer.join(", ") : "nothing"}.`, true);
 	}
 	const words = armario ? needWords(need) : [];
 	let history: readonly ArmarioRecord[] = [];
@@ -3141,7 +3377,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		if (!armario) return text("`skills` only works for an agent with a clean capsule: this one already has all of its own.", true);
 		if (availableSkills.length > 0) {
 			const missingSkills = askedSkills.filter((name) => !availableSkills.some((known) => known.toLowerCase() === name.toLowerCase()));
-			if (missingSkills.length > 0) return text(`${found.agent.slot} cannot find skill(s): ${missingSkills.join(", ")}. Available: ${availableSkills.join(", ")}.`, true);
+			if (missingSkills.length > 0) return text(`${effectiveAgent.slot} cannot find skill(s): ${missingSkills.join(", ")}. Available: ${availableSkills.join(", ")}.`, true);
 		}
 	}
 	const canonicalSkills = askedSkills.map((name) => availableSkills.find((known) => known.toLowerCase() === name.toLowerCase()) ?? name);
@@ -3151,7 +3387,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	if (!taskNow && hasSourceTask(options)) return text("No agent was started: PODA cannot read this task now, so it does not know which sources the user withdrew. Try again.", true);
 	// Read once: a withdrawal saved halfway would give two decisions for the same server. It is asked again right before it starts.
 	const sourcesNow = currentSources(options);
-	const decisionFor = (name: string): ServerDecision => decideServer(sourcesNow, launchForServer(found.agent.harness, name, options.workingDir), options.workingDir);
+	const decisionFor = (name: string): ServerDecision => decideServer(sourcesNow, launchForServer(effectiveAgent.harness, name, options.workingDir), options.workingDir);
 	const blockedAsked = canonicalAsked.filter((name) => decisionFor(name).use === "suspend");
 	if (blockedAsked.length > 0) {
 		const why = blockedAsked
@@ -3162,23 +3398,30 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 			.join(" ");
 		return text(`No hand ${blockedAsked.join(", ")} to an agent. ${why}`, true);
 	}
-	const rawChoice = armario ? chooseArmario(predictArmario({ words, offer, harness: found.agent.harness, history, slot: found.agent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
+	// Servers of the mochila are never handed directly: chosen ones are only announced in the armario.
+	const mochilaServers = new Set(readMochila().filter((item) => item.kind === "server").map((item) => item.name.toLowerCase()));
+	const rawChoice = armario ? chooseArmario(predictArmario({ words, offer, harness: effectiveAgent.harness, history, slot: effectiveAgent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
 	// One that is only safe while PODA watches its calls stays in the armario, which watches them: in the hands of the agent nobody would.
 	const watched = rawChoice.delivered.filter((name) => {
 		const decision = decisionFor(name);
 		return decision.use === "keep" && decision.confine !== undefined;
 	});
-	const choice = { predicted: rawChoice.predicted, delivered: rawChoice.delivered.filter((name) => decisionFor(name).use === "keep" && !watched.includes(name)) };
+	const deliverable = new Set(offer.map((name) => name.toLowerCase()));
+	const choiceAll = { predicted: rawChoice.predicted, delivered: rawChoice.delivered.filter((name) => decisionFor(name).use === "keep" && !watched.includes(name)) };
+	// A server PODA suggested that this CLI cannot carry is dropped: the agent starts without it and that is said. One asked for is refused earlier.
+	const droppedSuggested = choiceAll.delivered.filter(
+		(name) => !mochilaServers.has(name.toLowerCase()) && (!canCarryServers || (name.toLowerCase() !== MEMORIA_SERVER && !deliverable.has(name.toLowerCase()))),
+	);
+	const choice = { predicted: rawChoice.predicted, delivered: choiceAll.delivered.filter((name) => !droppedSuggested.includes(name)) };
 	// The shadow predictor: recorded beside the active one, never handed to the agent or the orchestrator.
-	const shadowChoice = armario ? chooseArmario(predictArmarioShadow({ words, offer, harness: found.agent.harness, history, slot: found.agent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
-	const shadowSkills = armario ? [...new Set([...canonicalSkills, ...chooseSkills(predictSkillsShadow({ words, skills: availableSkills, harness: found.agent.harness, history, slot: found.agent.slot }))])] : [];
+	const shadowChoice = armario ? chooseArmario(predictArmarioShadow({ words, offer, harness: effectiveAgent.harness, history, slot: effectiveAgent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
+	const shadowSkills = armario ? [...new Set([...canonicalSkills, ...chooseSkills(predictSkillsShadow({ words, skills: availableSkills, harness: effectiveAgent.harness, history, slot: effectiveAgent.slot }))])] : [];
 	const shadow: ArmarioShadow | undefined = armario ? { delivered: shadowChoice.predicted, skills: shadowSkills } : undefined;
 	// Servers of the mochila are never handed directly: chosen ones are only announced in the armario.
-	const mochilaServers = new Set(readMochila().filter((item) => item.kind === "server").map((item) => item.name.toLowerCase()));
 	const mochilaChosen = choice.delivered.filter((name) => mochilaServers.has(name.toLowerCase()));
 	// The armario tool: what was not handed over, the agent can still ask for while it works; it decides again at each call.
 	const tool = armario
-		? armarioTool({ armario, port: options.port, harness: found.agent.harness, slot: found.agent.slot, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite, explicitSkills: canonicalSkills, suggestedServers: [...new Set([...mochilaChosen, ...watched])], ...(taskNow && typeof options.taskStore?.dir === "string" ? { task: { id: taskNow.id, root: dirname(options.taskStore.dir) } } : {}) })
+		? armarioTool({ armario, port: options.port, harness: effectiveAgent.harness, slot: effectiveAgent.slot, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite, explicitSkills: canonicalSkills, suggestedServers: [...new Set([...mochilaChosen, ...watched])], ...(taskNow && typeof options.taskStore?.dir === "string" ? { task: { id: taskNow.id, root: dirname(options.taskStore.dir) } } : {}) })
 		: null;
 
 	// The same request to an agent that reads, sent this turn: its answer, without starting another. Copies sent together all
@@ -3186,7 +3429,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	// after that was sent on purpose, and goes.
 	// The same request is the one that would give the same answer: same agent, context, files, changes to review, budget and things handed over.
 	const names = (list: readonly string[]): string[] => list.map((name) => name.toLowerCase()).sort();
-	const key = JSON.stringify([needKey(need), found.agent.slot, handoffContext, [...(inside as string[])].sort(), names(canonicalAsked), names(canonicalSkills), maxSeconds ?? null, evidence ? createHash("sha256").update(evidence.text).digest("hex") : null]);
+	const key = JSON.stringify([needKey(need), effectiveAgent.slot, handoffContext, [...(inside as string[])].sort(), names(canonicalAsked), names(canonicalSkills), maxSeconds ?? null, evidence ? createHash("sha256").update(evidence.text).digest("hex") : null]);
 	const earlier = canWrite ? undefined : options.answered?.get(key);
 	const reusable = earlier && (earlier.run.finished ? earlier.run.finished.isError !== true && !earlier.servedAgain : !earlier.run.stopping);
 	if (earlier && reusable) {
@@ -3194,13 +3437,13 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		if (inBackground && !run.finished) {
 			run.kept = true;
 			earlier.servedAgain = true;
-			ledger.record({ ...base(found.agent.slot, ["repeat"]), kind: "held" });
+			ledger.record({ ...base(effectiveAgent.slot, ["repeat"]), kind: "held" });
 			return text(`Already asked in this turn, and no other agent was started: ${run.id} is at it. \`wait\` gives its answer.`);
 		}
 		const previous = await answerOf(run, { ...control, ...inboxOf(options) });
 		if (control.signal?.aborted || !run.finished) return previous;
 		earlier.servedAgain = true;
-		ledger.record({ ...base(found.agent.slot, ["repeat"]), kind: "held" });
+		ledger.record({ ...base(effectiveAgent.slot, ["repeat"]), kind: "held" });
 		const said = previous.content[0]?.text ?? "";
 		if (run.stoppedByUser) return text(`Already asked in this turn, and no agent was started for this copy. Only if the user asks for it, send the same request once more.\n\n${said}`);
 			return text(`Already asked in this turn: ${run.slot} answered it, and no agent was started for this copy. To run it again anyway, send the same request once more.\n\n${said}`, previous.isError === true);
@@ -3234,9 +3477,12 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	if (hint) recordPredictedPaths(options, hint.state, hint.files);
 	for (const file of inside as string[]) recordPredictionHit(options, file);
 	const pendingRetry = retryOf(options, needHash(need));
+	const agentsForEffective = agents.map((entry) => (entry.slot === found.agent.slot ? effectiveAgent : entry));
 	const run = startRun({
 		options,
-		found: found.agent,
+		found: effectiveAgent,
+		...(profileChange ? { profileChange } : {}),
+		...(droppedSuggested.length ? { droppedSuggested } : {}),
 		need: handoffContext ? `[Context]\n${handoffContext}\n\n[Task]\n${need}` : need,
 		...(guessSuffix ? { guessSuffix } : {}),
 		...(evidence ? { evidence } : {}),
@@ -3250,15 +3496,16 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		history,
 		...(shadow ? { shadow } : {}),
 		writes: canWrite,
-		agents,
+		agents: agentsForEffective,
 		...(maxSeconds !== undefined ? { maxSeconds } : {}),
 		// Only a request for a role leaves PODA a choice: one that names an agent or a CLI is the orchestrator's.
 		byRole,
 		// An audit sent while work is still being written cannot say which work it reviewed, unless its request names the run.
-		writerBusy: (options.writing?.count ?? 0) > 0 || [...(options.busy?.keys() ?? [])].some((slot) => agents.find((agent) => agent.slot === slot)?.canWrite === true),
+		writerBusy: (options.writing?.count ?? 0) > 0 || (canWrite && profileChange !== undefined) || [...(options.busy?.keys() ?? [])].some((slot) => agents.find((agent) => agent.slot === slot)?.canWrite === true),
 		record: (fields) => {
-			const retry = retryFor(pendingRetry, fields.run.ranSlot ?? found.agent.slot);
-			ledger.record({ ...base(found.agent.slot, fields.labels), ...(retry ? { retry } : {}), ...fields.run, kind: "run" });
+			const retry = retryFor(pendingRetry, fields.run.ranSlot ?? effectiveAgent.slot);
+			const labels = profileChange?.reprofiled && !fields.labels.includes("reprofiled") ? [...fields.labels, "reprofiled" as const] : [...fields.labels];
+			ledger.record({ ...base(effectiveAgent.slot, labels), ...(retry ? { retry } : {}), ...(profileChange ? { requested: profileChange.requested, ...(profileChange.fleet ? { fleet: profileChange.fleet } : {}) } : {}), ...fields.run, kind: "run" });
 		},
 		// A run that could not start gives back its place in the turn.
 		unstarted: () => {
@@ -3276,7 +3523,8 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	// One that could not even be sent is told now, not when it is asked for.
 	await new Promise((resume) => setImmediate(resume));
 	if (run.finished) return answerOf(run, {});
-	return text(`Started ${run.id} (${run.who}). \`wait\` gives its answer. Take it before you end your turn: an agent still working then is stopped.`);
+	const startedHead = profileChange?.head ? `${redactSecretsInText(profileChange.head)}\n` : "";
+	return text(`${startedHead}Started ${run.id} (${run.who}). \`wait\` gives its answer. Take it before you end your turn: an agent still working then is stopped.`);
 }
 
 /** The choices for a role made in each turn, with the request of each: the same one again goes to the same agent. */
@@ -3291,7 +3539,7 @@ const ROLE_WAIT_MS = 3_000;
  */
 async function agentForRole(role: string, need: string, agents: readonly PodaAgentInfo[], options: DelegateToolOptions, first: PodaAgentInfo): Promise<{ readonly agent: PodaAgentInfo } | { readonly none: string }> {
 	try {
-		const problems = await within(Promise.resolve(options.port.availability?.(options.workingDir)).catch(() => undefined), ROLE_WAIT_MS);
+		const problems = await within(Promise.resolve(options.port.availability?.(options.workingDir, floorOf(options))).catch(() => undefined), ROLE_WAIT_MS);
 		// From here to the end nothing waits: requests sent together see the choice of each other.
 		const turn = options.started ?? options;
 		const picks = picksOfTurn.get(turn) ?? [];
@@ -3491,7 +3739,7 @@ function shadowStart(params: { readonly options: DelegateToolOptions; readonly a
 		if (!params.options.port.availability) return () => choose();
 		let problems: ReadonlyMap<string, { readonly blocks: boolean }> | null = null;
 		let known = false;
-		Promise.resolve(params.options.port.availability(params.options.workingDir)).then(
+		Promise.resolve(params.options.port.availability(params.options.workingDir, floorOf(params.options))).then(
 			(read) => {
 				problems = read;
 				known = true;
@@ -3509,8 +3757,6 @@ function shadowStart(params: { readonly options: DelegateToolOptions; readonly a
 		return none;
 	}
 }
-
-const normalizeTaskFile = (path: string): string => path.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
 
 /** Files changed by the task's still-relevant operations, from the whole log when it can be read. */
 function taskCurrentChanges(store: PodaTaskStore, taskId: string): { readonly files: readonly string[]; readonly unknown: boolean; readonly openWriters: readonly TaskOperation[] } {
@@ -3533,7 +3779,7 @@ function taskCurrentChanges(store: PodaTaskStore, taskId: string): { readonly fi
 		if (op.kind === "read" || op.kind === "look" || op.kind === "test") continue;
 		if (op.outcome === "rejected" || op.state === "not_started" || op.state === "pending_approval") continue;
 		const changed = [...(op.files ?? []), ...(op.effect?.file ? [op.effect.file] : [])].filter((file) => file.trim());
-		for (const file of changed) files.set(normalizeTaskFile(file), file);
+		for (const file of changed) files.set(fileKey(file), file);
 		// An agent that failed or was stopped may have written before that.
 		if (op.filesUncertain) unknown = true;
 		if (changed.length === 0 && op.files === undefined && op.writes === true && (op.kind === "agent" || (op.state !== "failed" && op.state !== "cancelled"))) unknown = true;
@@ -3541,32 +3787,53 @@ function taskCurrentChanges(store: PodaTaskStore, taskId: string): { readonly fi
 	return { files: [...files.values()], unknown, openWriters: openWriters(ops) };
 }
 
-/** Whether a clean audit's evidence covers all current changes of the task and still matches their content. */
+/**
+ * The earlier clean audits of this task, each with the files it received whole. A file leaves an audit when a later one found problems
+ * in a review of that same content: what was said clean before is then in doubt. An audit that did not reach all it was asked counts for nothing.
+ */
+function earlierCleanAudits(store: PodaTaskStore, taskId: string): AuditUnionEntry[] {
+	const hashesOf = (value: unknown): Record<string, string> =>
+		Object.fromEntries(Object.entries(value && typeof value === "object" ? value : {}).flatMap(([file, hash]) => (typeof hash === "string" ? [[fileKey(file), hash]] : [])));
+	const audits = store.readEvents(taskId).filter((event) => event.type === "audit" || event.type === "verified");
+	const doubted = audits.filter((event) => event.data.problems === true).map((event) => ({ seq: event.seq, hashes: hashesOf(event.data.hashes) }));
+	return audits.flatMap((event): AuditUnionEntry[] => {
+		const { runId, files, hashes: kept, auditCoverage } = event.data;
+		if (auditCoverage !== "full" || typeof runId !== "string" || !Array.isArray(files)) return [];
+		const hashes = hashesOf(kept);
+		const sound = files.filter((file): file is string => {
+			if (typeof file !== "string") return false;
+			const key = fileKey(file);
+			return !doubted.some((audit) => audit.seq > event.seq && audit.hashes[key] !== undefined && audit.hashes[key] === hashes[key]);
+		});
+		return sound.length > 0 ? [{ files: sound, hashes, at: event.at, runId }] : [];
+	});
+}
+
+/** Whether this clean audit, with the earlier clean ones of the task, covers all its current changes and still matches their content. */
 function auditCoversTask(
 	workingDir: string,
 	evidence: Extract<AuditEvidence, { kind: "ready" }> | undefined,
 	store: PodaTaskStore,
 	taskId: string,
-): { readonly covers: boolean; readonly files: readonly string[]; readonly missing: readonly string[]; readonly unknown: boolean; readonly openWriters: readonly TaskOperation[] } {
+	runId: string,
+): { readonly covers: boolean; readonly files: readonly string[]; readonly missing: readonly string[]; readonly unknown: boolean; readonly openWriters: readonly TaskOperation[]; readonly union: readonly string[] } {
 	const changes = taskCurrentChanges(store, taskId);
-	const named = new Set((evidence?.named ?? []).map(normalizeTaskFile));
-	const covered = new Set((evidence?.files ?? []).map(normalizeTaskFile).filter((file) => !named.has(file)));
-	const hashes = new Map(Object.entries(evidence?.hashes ?? {}).map(([file, hash]) => [normalizeTaskFile(file), hash] as const));
+	const named = new Set((evidence?.named ?? []).map((file) => fileKey(file)));
+	const files = (evidence?.files ?? []).filter((file) => !named.has(fileKey(file)));
+	const full = evidence?.coverage === "full";
 	const current = changes.files.length > 0 ? hashTaskFiles(workingDir, changes.files) : {};
-	const currentByFile = new Map(Object.entries(current).map(([file, hash]) => [normalizeTaskFile(file), hash] as const));
-	const missing = changes.files.filter((file) => {
-		const key = normalizeTaskFile(file);
-		const stored = hashes.get(key);
-		return !covered.has(key) || stored === undefined || currentByFile.get(key) !== stored;
-	});
+	const own: AuditUnionEntry[] = evidence ? [{ files, hashes: evidence.hashes ?? {}, at: new Date().toISOString(), runId }] : [];
+	const alone = unionOfAudits(own, current, changes.files);
+	const whole = alone.covers || !full ? alone : unionOfAudits([...own, ...earlierCleanAudits(store, taskId)], current, changes.files);
 	return {
 		// Of a task that changed nothing there is nothing to verify, whatever the audit read.
-		covers: Boolean(evidence && evidence.coverage === "full" && !changes.unknown && changes.openWriters.length === 0 && changes.files.length > 0 && missing.length === 0),
+		covers: full && !changes.unknown && changes.openWriters.length === 0 && whole.covers,
 		// Those only named are not told as covered.
-		files: (evidence?.files ?? []).filter((file) => !named.has(normalizeTaskFile(file))),
-		missing,
+		files,
+		missing: whole.missing,
 		unknown: changes.unknown,
 		openWriters: changes.openWriters,
+		union: whole.used.filter((id) => id !== runId),
 	};
 }
 
@@ -3591,6 +3858,10 @@ async function runAgent(params: {
 	readonly writerBusy: boolean;
 	readonly agents: readonly PodaAgentInfo[];
 	readonly byRole: boolean;
+	/** The effective profile differed from the listed one: what was asked, fleet and header. */
+	readonly profileChange?: { readonly requested: { readonly slot: string; readonly harness: string; readonly model: string }; readonly fleet?: string; readonly head?: string; readonly reprofiled: boolean };
+	/** Servers PODA suggested that this CLI cannot carry: dropped, and said. */
+	readonly droppedSuggested?: readonly string[];
 	readonly maxSeconds?: number;
 	/** One short line with the files PODA predicts, appended to the task sent to the agent. */
 	readonly guessSuffix?: string;
@@ -3607,6 +3878,7 @@ async function runAgent(params: {
 	const inside = params.inside;
 	const canonicalAsked = params.asked;
 	const labels: PodaDelegationLabel[] = [];
+	if (params.profileChange?.reprofiled && !labels.includes("reprofiled")) labels.push("reprofiled");
 	const startedMs = Date.now();
 	const opLabel = `${agent.slot}: ${redactSecretsInText(need.replace(/\s+/g, " ")).slice(0, 80)}`;
 	/** One try for each run: a record that failed is not written again, which could leave it twice. */
@@ -3667,8 +3939,14 @@ async function runAgent(params: {
 					billedUsd: null,
 				});
 			}
-			if (r.clean === true && r.runId) {
-				const coverage = auditCoversTask(options.workingDir, params.evidence, options.taskStore, options.taskId);
+			const problems = r.verdict === "defects" || (r.defects ?? 0) + (r.unattributed ?? 0) + (r.orchestrator ?? 0) > 0;
+			if (problems && r.runId && params.evidence?.hashes) {
+				// Kept with the task, whose log is whole: the record of all of them forgets, and what was said clean before is in doubt while nobody looks again.
+				options.taskStore.appendEvent(options.taskId, "audit", { runId: r.runId, text: `audit with problems: ${r.runId}`, files: params.evidence.files ?? [], hashes: params.evidence.hashes, problems: true });
+			}
+			// Whose work it was may not be known: what it read, whole and clean, is what counts for the task.
+			if (r.runId && !problems && (r.clean === true || (r.verdict === "clean" && r.outcome === "finished"))) {
+				const coverage = auditCoversTask(options.workingDir, params.evidence, options.taskStore, options.taskId, r.runId);
 				const writers = [...new Set(coverage.openWriters.map((op) => op.slot || op.label || op.id))];
 				const details = {
 					runId: r.runId,
@@ -3676,6 +3954,7 @@ async function runAgent(params: {
 					files: coverage.files,
 					hashes: params.evidence?.hashes ?? {},
 					auditCoverage: params.evidence?.coverage ?? "none",
+					...(coverage.union.length ? { withAudits: coverage.union } : {}),
 					...(coverage.missing.length ? { missing: coverage.missing } : {}),
 					...(coverage.unknown ? { unknownChanges: true } : {}),
 					...(writers.length ? { openWriters: writers } : {}),
@@ -3817,9 +4096,25 @@ async function runAgent(params: {
 	if (sources === null || late.length > 0) {
 		return beforeStartFail(`No agent was started: ${sources === null ? "PODA cannot read this task now, so it does not know which sources the user withdrew" : `the user withdrew a source while it was being prepared, and it would have got ${late.join(", ")}`}. Send it again.`);
 	}
-	// The CLI of an agent has ways of its own to the network and the disk: what the user withdrew is said to it too.
-	const withdrawn = sources.map((one) => one.label);
-	const sendText = `${need}${params.evidence ? `\n\n${params.evidence.text}` : ""}${params.guessSuffix ?? ""}${withdrawn.length ? `\n\nThe user withdrew these sources from this task. Do not open them in any way: ${withdrawn.join(", ")}` : ""}`;
+	// What is really sent decides the fleet, and with it the CLI and whether it writes: it is looked at once more, as idu-pi will.
+	const staysAs = (task: string): string | null => {
+		const now = options.port.resolveProfile?.({ slot: agent.slot, task, files: inside as string[], dataFloor: floorOf(options), workingDir: options.workingDir });
+		if (!now) return null;
+		if ("error" in now) return now.error;
+		const same = (is: unknown, was: unknown): boolean => is === undefined || is === was;
+		return same(now.slot, agent.slot) && same(now.harness, agent.harness) && same(now.model, agent.model) && same(now.canWrite, params.writes)
+			? null
+			: `No agent was started: while it was being prepared, ${agent.slot} came to run as ${now.harness} · ${now.model}${now.canWrite ? ", which writes" : ""}. Send it again.`;
+	};
+	const asSent = (guess: string): string => `${need}${params.evidence ? `\n\n${params.evidence.text}` : ""}${guess}${withdrawnNote(sources)}`;
+	let sendText = asSent(params.guessSuffix ?? "");
+	let moved = staysAs(sendText);
+	// The guess of PODA is only a help: when it is what moves the agent, it goes without it.
+	if (moved && params.guessSuffix) {
+		sendText = asSent("");
+		moved = staysAs(sendText);
+	}
+	if (moved) return beforeStartFail(moved);
 	const taskStore = options.taskStore;
 	const taskId = options.taskId;
 	const tracked = Boolean(taskStore && taskId);
@@ -3869,7 +4164,7 @@ async function runAgent(params: {
 	let call: PodaAgentCall;
 	try {
 		call = options.port.send({
-		slot: found.agent.slot,
+		slot: agent.slot,
 		text: sendText,
 		sessionId: null,
 		clean: options.clean,
@@ -3883,7 +4178,7 @@ async function runAgent(params: {
 			run.lastActivityAt = Date.now();
 		},
 		...(options.parent ? { parent: options.parent } : {}),
-		...(floorOf(options) === "critico" ? { fleet: "critico" } : {}),
+		dataFloor: floorOf(options),
 		});
 	} catch (err) {
 		if (registeredAccount && activityToken) unregisterAccountRun(activity, registeredAccount, activityToken);
@@ -3946,11 +4241,14 @@ async function runAgent(params: {
 			? setTimeout(() => requestStop(run, "budget"), params.maxSeconds * 1000)
 			: null;
 	budgetTimer?.unref?.();
+	const profileHead = params.profileChange?.head ? redactSecretsInText(params.profileChange.head) : "";
+	const droppedHead = params.droppedSuggested?.length ? `PODA: servidor sugerido no disponible en ${agent.harness}: ${params.droppedSuggested.join(", ")}; el agente arrancó sin él.` : "";
+	const withProfileHead = (line: string): string => [profileHead, line, droppedHead].filter(Boolean).join("\n");
 	const headOf = (reply: PodaAgentReply): string => {
 		const tokens = reply.account ? ` · ${formatTokenAccount(reply.account)}` : reply.tokens ? ` · ${reply.tokens.input ?? "?"} tokens in, ${reply.tokens.output ?? "?"} out` : "";
-		return redactSecretsInText(`${found.agent.slot} (${reply.harness || found.agent.harness} · ${reply.model || found.agent.model}) · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}${reply.runId ? ` · run ${reply.runId}` : ""}`);
+		return withProfileHead(redactSecretsInText(`${found.agent.slot} (${reply.harness || found.agent.harness} · ${reply.model || found.agent.model}) · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}${reply.runId ? ` · run ${reply.runId}` : ""}`));
 	};
-	let head = `${found.agent.slot} (${found.agent.harness} · ${found.agent.model})`;
+	let head = withProfileHead(`${found.agent.slot} (${found.agent.harness} · ${found.agent.model})`);
 	let partial = "";
 	run.explain = (known, late) => {
 		const left = redactSecretsInText(late?.partial?.trim() || partial);
@@ -4167,6 +4465,8 @@ PODA: ${limitNote}.`;
 				ranSlot: reply.ranSlot ?? (reply.slot || agent.slot),
 				harness: reply.harness || agent.harness,
 				model: reply.model,
+				...(reply.reportedModel ? { reportedModel: reply.reportedModel } : {}),
+				...(params.profileChange ? { requested: params.profileChange.requested, ...(params.profileChange.fleet ? { fleet: params.profileChange.fleet } : {}) } : {}),
 				ok: !cut && reply.ok,
 				outcome: ended,
 				...(failureOrigin ? { failureOrigin } : {}),

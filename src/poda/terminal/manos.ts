@@ -28,6 +28,8 @@ const MAX_TEST_FILES = 20;
 export const MANOS_ACTIONS: ReadonlySet<string> = new Set(["edit", "undo", "test"]);
 const MAX_PATH_CHARS = 500;
 const MAX_CAPTURE = 200_000;
+/** What the output of a test already stopped is waited for, before saying that something may still hold it. */
+const STOPPED_OUTPUT_MS = 2_000;
 const NO_PERMISSION = "Direct actions are off: the user can turn them on with /manos in PODA.";
 const NO_AGENT = "An agent is writing right now: try the direct action when it finishes.";
 const NO_TEST = "A test is running right now: try again when it finishes.";
@@ -570,7 +572,8 @@ function stateOf(options: PodaDirectOptions): DirectState {
 
 const FALLBACK_TESTING = new WeakMap<object, { count: number }>();
 
-function testingState(options: object & { readonly testing?: { count: number } }): { count: number } {
+/** The count of the tests at work of these options. A copy of them has to carry it, or it counts apart. */
+export function testingState(options: object & { readonly testing?: { count: number } }): { count: number } {
 	if (options.testing) return options.testing;
 	let state = FALLBACK_TESTING.get(options);
 	if (!state) {
@@ -610,7 +613,7 @@ function hasUncommitted(workingDir: string, rel: string): boolean {
 
 function recordDirect(
 	options: PodaDirectOptions,
-	fields: { readonly direct: "edit" | "undo" | "test"; readonly ok: boolean; readonly file?: string; readonly dirty?: boolean; readonly testName?: string; readonly durationMs?: number },
+	fields: { readonly direct: "edit" | "undo" | "test"; readonly ok?: boolean; readonly file?: string; readonly dirty?: boolean; readonly testName?: string; readonly durationMs?: number },
 ): void {
 	try {
 		options.ledger?.record({
@@ -625,7 +628,7 @@ function recordDirect(
 			files: 0,
 			labels: [],
 			direct: fields.direct,
-			ok: fields.ok,
+			...(fields.ok !== undefined ? { ok: fields.ok } : {}),
 			...(fields.file ? { file: fields.file, changed: [fields.file], wrote: true, ...(fields.dirty ? { dirty: [fields.file] } : {}) } : {}),
 			...(fields.testName ? { testName: fields.testName } : {}),
 			...(fields.durationMs !== undefined ? { durationMs: fields.durationMs } : {}),
@@ -1111,6 +1114,7 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 		if (released) return;
 		if (stopState.closed && stopState.confirmed) {
 			releaseTesting();
+			cleanupRunTmp(runId);
 			if (retryTimer) {
 				clearTimeout(retryTimer);
 				retryTimer = null;
@@ -1151,10 +1155,13 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 			let retry: NodeJS.Timeout | null = null;
 			let treeStopped = true;
 			let killCheck: Promise<boolean> | null = null;
+			let exit: { readonly code: number | null } | null = null;
+			let drain: NodeJS.Timeout | null = null;
 			const finish = (result: { code: number | null; error?: string }): void => {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timer);
+				if (drain) clearTimeout(drain);
 				if (fallback) clearTimeout(fallback);
 				if (retry) clearTimeout(retry);
 				signal?.removeEventListener("abort", onAbort);
@@ -1184,6 +1191,21 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 				// Markers are tiny and may fall out of the tail of a long output; keep them apart.
 				for (const match of text.matchAll(/\[poda-test\] \{[^\r\n]*\}/g)) markerText = (markerText + match[0] + "\n").slice(-20_000);
 			};
+			// All that was seen of the test is gone and its output is still open: something that it started, and that nobody saw, holds the
+			// other end. That is no confirmed stop. It is not waited for either: it stays open, and when it closes nothing is left.
+			const letGo = (): void => {
+				for (const output of [child.stdout, child.stderr]) (output as { unref?: () => void } | null)?.unref?.();
+				child.unref();
+			};
+			const leaveOpen = (): void => {
+				treeStopped = false;
+				letGo();
+				finish({ code: exit?.code ?? null, error: "something that it started still holds its output" });
+			};
+			const stopIsOver = (): void => {
+				if (settled || drain || !killCheck || !treeStopped || !exit) return;
+				drain = setTimeout(leaveOpen, STOPPED_OUTPUT_MS);
+			};
 			const kill = (): void => {
 				treeStopped = false;
 				stopState.confirmed = false;
@@ -1192,6 +1214,7 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 					if (reached) {
 						treeStopped = true;
 						stopState.confirmed = true;
+						stopIsOver();
 					}
 				});
 				retry = setTimeout(() => {
@@ -1201,34 +1224,57 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 						if (reached) {
 							treeStopped = true;
 							stopState.confirmed = true;
+							stopIsOver();
 						}
 					}).catch(() => false);
 				}, 3_000);
 				retry.unref?.();
+				// The stop has a deadline of its own, longer than this on a machine at full load: until it answers nothing is known, and
+				// saying that it was not confirmed would be to answer for it.
 				fallback = setTimeout(() => {
-					child.stdout?.destroy();
-					child.stderr?.destroy();
-					treeStopped = false;
-					finish({ code: null, error: "process tree did not close after being stopped" });
+					void killCheck!.then(() => {
+						if (settled) return;
+						fallback = setTimeout(giveUp, STOPPED_OUTPUT_MS);
+						fallback.unref?.();
+					});
 				}, 8_000);
 				fallback.unref?.();
 			};
+			const giveUp = (): void => {
+				if (treeStopped && exit) return leaveOpen();
+				// Its output is not closed from here: Node would then say that nobody holds it, which is what tells that something is left.
+				letGo();
+				treeStopped = false;
+				finish({ code: null, error: "process tree did not close after being stopped" });
+			};
+			// One stop is enough: what asked for it first is what ended the test.
 			const onAbort = (): void => {
+				if (killCheck) return;
 				aborted = true;
 				kill();
 			};
 			const timer = setTimeout(() => {
+				if (killCheck) return;
 				timedOut = true;
 				kill();
 			}, timeoutMs);
 			timer.unref?.();
-			if (signal?.aborted) onAbort();
-			else signal?.addEventListener("abort", onAbort, { once: true });
 			child.stdout?.on("data", (chunk: Buffer) => append("out", chunk));
 			child.stderr?.on("data", (chunk: Buffer) => append("err", chunk));
-			child.once("error", (err) => {
+			// Its output may outlive this call: an error in it with nobody listening would end PODA.
+			for (const output of [child.stdout, child.stderr]) output?.on("error", () => undefined);
+			child.on("error", (err) => {
+				// Once it has started, this says that an order to end it failed: neither that it did not start nor that it is over.
+				if (child.pid !== undefined) return;
+				// Nothing was started, so nothing is left, also when it was cancelled at that very moment; and `close` never comes.
 				startFailed = true;
+				treeStopped = true;
+				stopState.confirmed = stopState.closed = true;
 				finish({ code: null, error: err.message });
+			});
+			child.once("exit", (code) => {
+				exit = { code };
+				stopIsOver();
 			});
 			child.once("close", (code) => {
 				stopState.closed = true;
@@ -1243,6 +1289,8 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 					});
 				} else finish({ code });
 			});
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
 		});
 	} catch (err) {
 		releaseTesting();
@@ -1336,8 +1384,11 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 	const output = pickOutput(`${combined}${preserved.length ? `\n${preserved.join("\n")}` : ""}`, !accepted);
 	const full = output ? `${header}\n${output}` : header;
 	const text = full.length > MANOS_TEST_MAX_CHARS ? full.slice(0, MANOS_TEST_MAX_CHARS) : full;
-	recordDirect(options, { direct: "test", ok: accepted, testName: name, durationMs });
-	return { text, isError: !accepted, outcome: nothingRan ? "failed" : replyOutcome };
+	const outcomeSaid: ManosOutcome = nothingRan ? "failed" : replyOutcome;
+	// One that was cancelled, or whose end is not known, neither passed nor failed.
+	const ended = outcomeSaid === "done" || outcomeSaid === "failed";
+	recordDirect(options, { direct: "test", ...(ended ? { ok: accepted } : {}), testName: name, durationMs });
+	return { text, isError: !accepted, outcome: outcomeSaid };
 }
 
 export async function runManosAction(

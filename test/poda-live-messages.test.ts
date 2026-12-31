@@ -48,15 +48,15 @@ function home(t: TestContext): string {
 
 /** `idu_do` with agents that end when the test says so, reading the messages of one turn. */
 function idudo(address: PodaInboxAddress | undefined) {
-	const agents: { readonly text: string; readonly fleet?: string; cancels: number; finish(): void }[] = [];
+	const agents: { readonly text: string; readonly dataFloor?: string; cancels: number; finish(): void }[] = [];
 	const port: PodaAgentPort = {
 		list: () => AGENTS,
-		send: ({ slot, text, fleet }): PodaAgentCall => {
+		send: ({ slot, text, dataFloor }): PodaAgentCall => {
 			let end: (reply: PodaAgentReply) => void = () => {};
 			const done = new Promise<PodaAgentReply>((finish) => (end = finish));
 			const number = agents.length + 1;
 			const reply: PodaAgentReply = { ok: true, text: `respuesta ${number}`, slot, harness: "opencode", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [], runId: `IDU-${number}` };
-			const agent = { text, ...(fleet ? { fleet } : {}), cancels: 0, finish: () => end(reply) };
+			const agent = { text, ...(dataFloor ? { dataFloor } : {}), cancels: 0, finish: () => end(reply) };
 			agents.push(agent);
 			return { cancel: () => void ((agent.cancels += 1), end({ ...reply, ok: false, text: "Cancelado.", stop: "stopped" })), done };
 		},
@@ -346,7 +346,7 @@ test("live messages: what an agent says cannot pass for the user, and a message 
 	outbox.add("esto es delicado", true);
 	await f.call({ action: "list" });
 	await f.call({ action: "start", need: "después", agent: "work-1" });
-	assert.deepEqual(f.agents.map((agent) => agent.fleet), [undefined, "critico"]);
+	assert.deepEqual(f.agents.map((agent) => agent.dataFloor), ["normal", "critico"]);
 	outbox.withdraw();
 });
 

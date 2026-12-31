@@ -4,12 +4,16 @@
  * `idu_do` keeps one of these for every agent, waited for or not, so that one can be looked at, collected later or stopped without
  * touching the others. What looks wrong is only said: nothing here ends an agent.
  */
+import type { PodaActivityCounts } from "./activity.js";
 import type { PodaAgentCall, PodaAgentGlance, PodaAgentReply, PodaStopOutcome } from "./agents.js";
 
 /** An agent that wrote nothing for this long is pointed out. A model that thinks may be silent for minutes, so it is only a hint. */
 export const IDLE_WARNING_MS = 5 * 60_000;
 /** The same action this many times in a row is pointed out as a possible loop. */
 export const REPEATED_ACTION_WARNING = 10;
+/** A writer still only reading after this long is exploring: a hint, never a failure. */
+export const EXPLORATION_WARNING_MS = 15 * 60_000;
+export const EXPLORATION_READS = 60;
 const LAST_ACTIONS = 4;
 const MAX_ACTION_CHARS = 120;
 
@@ -108,13 +112,19 @@ export function shortDuration(ms: number): string {
 /** The tools it called, oldest first, without what it thought between them. */
 const actionsOf = (activity: readonly string[]): string[] => activity.filter((line) => line.startsWith("→ ")).map((line) => line.slice(2));
 
+/** Tool calls with the input fingerprint aligned to their activity line. Old ports without signatures keep the line alone. */
+const actionPairsOf = (activity: readonly string[], signatures?: readonly string[]): Array<{ readonly action: string; readonly signature: string }> =>
+	activity.flatMap((line, index) => (line.startsWith("→ ") ? [{ action: line.slice(2), signature: signatures?.[index] ?? "" }] : []));
+
 const short = (action: string): string => (action.length > MAX_ACTION_CHARS ? `${action.slice(0, MAX_ACTION_CHARS - 1)}…` : action);
 
 export interface PodaRunSigns {
 	/** How long it has written nothing, when that is long. */
 	readonly idleMs: number | null;
-	/** The action it repeats, when it does so many times in a row. */
-	readonly repeated: { readonly action: string; readonly times: number } | null;
+	/** The action it repeats, when it does so many times in a row with the same input. */
+	readonly repeated: { readonly action: string; readonly times: number; readonly signature?: string } | null;
+	/** Long exploration by an agent that could write: ≥15 min, ≥60 reads and no edit yet. */
+	readonly exploration: { readonly reads: number; readonly commands: number; readonly edits: number; readonly elapsedMs: number } | null;
 }
 
 /** Returns the last action when it is a command-execution tool running a quiet long command (build, test, download, search). */
@@ -134,26 +144,58 @@ export function idleNotice(activity: readonly string[], idleMs: number): string 
 	const last = activity.at(-1) ?? "";
 	const activeOrder = COMMAND_ACTION.test(last.replace(/^→\s*/, ""));
 	const order = activeOrder ? (quietCommandOf(activity) ?? last.replace(/^→\s*/, "")) : null;
-	if (order) return `lleva ${time} con "${order}" en marcha (no activity for ${time}; may be a long command, thinking, or stuck; agent was NOT stopped)`;
+	if (order) return `esperando una orden larga: lleva ${time} con "${order}" en marcha (no activity for ${time}; may be a long command, thinking, or stuck; agent was NOT stopped)`;
 	return `sin señales desde hace ${time}; no se sabe si trabaja (no activity for ${time}; may be stuck or thinking; agent was NOT stopped)`;
 }
 
-/** What looks wrong in an agent at work, for whoever says it: the orchestrator is told by `idu_do`, the user by the screen. */
-export function runSigns(params: { readonly idleMs: number; readonly activity: readonly string[] }): PodaRunSigns {
-	const actions = actionsOf(params.activity);
-	const last = actions.at(-1);
+/** Counts of actions, formatted the way the listing and screen say them for a writing agent. */
+export function countsNotice(counts: PodaActivityCounts): string {
+	const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+	if (counts.edits === 0) return `${plural(counts.reads, "lectura", "lecturas")}, ${plural(counts.commands, "orden", "órdenes")}, ninguna edición todavía`;
+	return `${plural(counts.reads, "lectura", "lecturas")}, ${plural(counts.commands, "orden", "órdenes")}, ${plural(counts.edits, "edición", "ediciones")}`;
+}
+
+/** What looks wrong or notable in an agent at work. Nothing here stops it. */
+export function runSigns(params: {
+	readonly idleMs: number;
+	readonly activity: readonly string[];
+	readonly signatures?: readonly string[];
+	readonly activitySignatures?: readonly string[];
+	readonly actionSignatures?: readonly string[];
+	readonly counts?: PodaActivityCounts;
+	readonly activityCounts?: PodaActivityCounts;
+	readonly writes?: boolean;
+	readonly elapsedMs?: number;
+}): PodaRunSigns {
+	const signatures = params.signatures ?? params.activitySignatures ?? params.actionSignatures;
+	const countsForRun = params.counts ?? params.activityCounts;
+	const pairs = actionPairsOf(params.activity, signatures);
+	const last = pairs.at(-1);
 	let times = 0;
-	while (last !== undefined && times < actions.length && actions[actions.length - 1 - times] === last) times += 1;
-	return { idleMs: params.idleMs >= IDLE_WARNING_MS ? params.idleMs : null, repeated: last !== undefined && times >= REPEATED_ACTION_WARNING ? { action: short(last), times } : null };
+	if (last) {
+		const lastKey = `${last.action}\u0000${last.signature}`;
+		while (times < pairs.length && `${pairs[pairs.length - 1 - times]!.action}\u0000${pairs[pairs.length - 1 - times]!.signature}` === lastKey) times += 1;
+	}
+	const counts = countsForRun;
+	const elapsedMs = params.elapsedMs ?? 0;
+	const exploration =
+		params.writes === true && counts && counts.edits === 0 && counts.reads >= EXPLORATION_READS && elapsedMs >= EXPLORATION_WARNING_MS
+			? { reads: counts.reads, commands: counts.commands, edits: counts.edits, elapsedMs }
+			: null;
+	return {
+		idleMs: params.idleMs >= IDLE_WARNING_MS ? params.idleMs : null,
+		repeated: last !== undefined && times >= REPEATED_ACTION_WARNING ? { action: short(last.action), times, ...(last.signature ? { signature: last.signature } : {}) } : null,
+		exploration,
+	};
 }
 
 /** The same, as it is said to the orchestrator. Empty when nothing looks wrong. */
-export function runWarnings(params: { readonly idleMs: number; readonly activity: readonly string[] }): string[] {
+export function runWarnings(params: { readonly idleMs: number; readonly activity: readonly string[]; readonly signatures?: readonly string[]; readonly activitySignatures?: readonly string[]; readonly actionSignatures?: readonly string[]; readonly counts?: PodaActivityCounts; readonly activityCounts?: PodaActivityCounts; readonly writes?: boolean; readonly elapsedMs?: number }): string[] {
 	const { idleMs, repeated } = runSigns(params);
 	return [
 		// Keep the short English cue the orchestrator already knows, then the shared notice with the same distinction.
 		...(idleMs !== null ? [`⚠ no activity for ${shortDuration(idleMs)}: ${idleNotice(params.activity, idleMs)}`] : []),
-		...(repeated ? [`⚠ the same action ${repeated.times} times in a row: ${repeated.action}`] : []),
+		...(repeated ? [`⚠ the same action ${repeated.times} times in a row: ${repeated.action} (repitiendo)`] : []),
 	];
 }
 
@@ -176,12 +218,23 @@ export function describeRun(run: AgentRun<unknown>, now: number, full: boolean):
 	}
 	const idleMs = Math.max(0, now - Math.max(run.lastActivityAt, glance?.lastActivityAt ?? 0));
 	const activity = glance?.activity ?? [];
+	const signatures = glance?.signatures ?? glance?.activitySignatures ?? glance?.actionSignatures;
+	const counts = glance?.counts ?? glance?.activityCounts;
+	const elapsedMs = Math.max(0, now - run.startedAt);
 	const tokens = glance?.tokens ? ` · ${glance.tokens.input ?? "?"} tokens in, ${glance.tokens.output ?? "?"} out so far` : "";
 	const actions = actionsOf(activity).slice(-LAST_ACTIONS).map(short);
+	const signs = runSigns({ idleMs, activity, ...(signatures ? { signatures } : {}), ...(counts ? { counts } : {}), writes: run.writes, elapsedMs });
+	// A writer that only reads is exploring, not failing; what it may have written through a shell is said.
+	const progress: string[] = [];
+	if (counts && run.writes) {
+		const state = counts.edits > 0 ? "editando" : signs.exploration ? "explorando" : "explorando";
+		progress.push(`${state}: ${countsNotice(counts)}${counts.edits === 0 ? "; puede haber escrito con órdenes" : ""}`);
+	}
 	return [
 		`${head} · last activity ${shortDuration(idleMs)} ago${tokens}`,
 		...(glance?.instead ? [`${glance.instead.slot} (${glance.instead.who}) works in the place of ${run.slot}`] : []),
+		...progress,
 		...(full ? [actions.length ? `last actions: ${actions.join(" · ")}` : "last actions: none seen yet"] : []),
-		...(run.stopping ? [] : runWarnings({ idleMs, activity })),
+		...(run.stopping ? [] : runWarnings({ idleMs, activity, ...(signatures ? { signatures } : {}), ...(counts ? { counts } : {}), writes: run.writes, elapsedMs })),
 	].join("\n");
 }

@@ -261,13 +261,13 @@ test("[functional] what the model gets of an answer: all of it up to a limit of 
 		return { reached, lines, bytes: Buffer.byteLength(reached) };
 	})) as { reached: string; lines: Set<number>; bytes: number }[];
 	assert.deepEqual([small!.lines.size, whole!.lines.size], [100, 4_100], "nothing is missing");
-	// PODA gives up to 60,000 characters and Codex 0.180.0 passes on 48,000 bytes: the model is told by Codex, PODA is not.
-	for (const one of [cut!, real!]) {
-		assert.match(one.reached, /tokens truncated/);
-		assert.ok(one.lines.has(0), "the start, where PODA puts the messages of the user, arrives");
-		t.diagnostic(`of 60,000 characters the model gets ${one.reached.length} (${one.bytes} bytes)`);
-	}
+	// Codex 0.180.0 passes on 48,000 bytes of an answer: the model is told by Codex, PODA is not.
+	assert.match(cut!.reached, /tokens truncated/);
+	t.diagnostic(`of 60,000 characters the model gets ${cut!.reached.length} (${cut!.bytes} bytes)`);
 	assert.ok(cut!.lines.has(5_999) && !cut!.lines.has(3_000), "what is lost is the middle");
+	// PODA cuts its own before that: all it gives arrives, and what it left out is said.
+	assert.doesNotMatch(real!.reached, /tokens truncated/);
+	assert.ok([cut!, real!].every((one) => one.lines.has(0)), "the start, where PODA puts the messages of the user, arrives");
 	assert.match(real!.reached.slice(-60), /\[cut: \d+ characters more\]/, "PODA's own notice of what it cut arrives");
 	const refused = await turn([idudo({ look: "error" }), text("no pude")]);
 	assert.deepEqual([refused.reply.ok, refused.reply.text, refused.reply.violation], [true, "no pude", undefined]);
