@@ -46,6 +46,7 @@ Ninguno pierde trabajo. Los tres primeros son límites de la protección y no so
 | Resultados | Un hallazgo numerado y sin gravedad no se cuenta |
 | Resultados | El gasto sin asignar y el del orquestador se reparten mal entre sí; el total es correcto |
 | Resultados | Falta un campo que diga qué ejecución reemplaza a otra |
+| Historial | La historia de un archivo (`archivo@history`, #885) llega hasta donde llega el registro: al pasar de 8 MB se aparta y se conserva solo el anterior. Las tareas cerradas más antiguas también se podan, y entonces falta el encargo. Las ediciones directas del orquestador anteriores a este cambio no decían de qué proyecto eran: se cuentan y no se muestran |
 | Recuperación | Un corte con «reset» o 503 queda como causa desconocida |
 | Recuperación | Si `pruebas.json` está dañado, aprobar una prueba no lo explica bien |
 | Recuperación | La carpeta de destino se crea antes de volver a comprobar que no es un enlace |

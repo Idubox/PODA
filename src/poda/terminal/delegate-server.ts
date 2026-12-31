@@ -50,6 +50,7 @@ import { addMochilaItem, mochilaServerLaunch, readMochila, removeMochilaItem } f
 import { classifyOperationSafety, filePodaTaskStore, hashTaskFiles, openWriters, type OperationState, type PodaTaskStore, type TaskAuthorization, type TaskCheckpoint, type TaskOperation } from "./task-recovery.js";
 import { adviseCapability, capabilityRequest, evaluateQuotaAdvisory, githubCall, githubTarget, givesDocs, knownRepositories, missingFromSource, readsRepositories, REPOSITORY_KINDS, resolveCapabilityRoute, type CapabilityAdvice, type CapabilityFacts, type CapabilityKind, type CapabilityRequest, type GithubTarget, type QuotaAgentState } from "./routing-policy.js";
 import { partHead, partsNote, splitAnswer, type AnswerPart } from "./answer-parts.js";
+import { changesOf, gitHistory, historyRequest, historyText } from "./change-history.js";
 import { ONLY_WAITS_NOTE, onlyWaits } from "./deliverable.js";
 import { GithubMemory, publicFetch, readGithub, type GithubTally, type PublicFetch } from "./github-public.js";
 import { filePodaReadSizes, type PodaReadMeasure, type PodaReadShape, type PodaReadSize } from "./read-sizes.js";
@@ -1648,6 +1649,36 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 	}
 }
 
+/** `look` with `file@history`: who changed it, for what, who reviewed it and what test ran on it. Null when it asks for something else. */
+function lookHistory(raw: string, options: DelegateToolOptions): DelegateToolResult | null {
+	const asked = historyRequest(raw);
+	if (!asked) return null;
+	const literal = containedPath(options.workingDir, raw);
+	if (literal && existsSync(literal)) return null;
+	const target = containedPath(options.workingDir, asked.file);
+	if (!target) return text(`${asked.file} is not inside the project.`, true);
+	try {
+		if (existsSync(target) && !statSync(target).isFile()) return text(`${asked.file} is not a file: its history is of one file.`, true);
+		const file = relative(resolve(options.workingDir), target).replace(/\\/g, "/");
+		const git = gitHistory(options.workingDir, file, target, asked.symbol);
+		if ("missing" in git) return text(redactSecretsInText(git.missing), true);
+		// An agent is told nothing of the tasks of the user.
+		const tasks = process.env.IDU_WORKER !== "true" && options.taskStore?.enabled ? options.taskStore.listTasks() : [];
+		return text(historyText({ file, history: pastOf(options), project: projectKey(options.workingDir), tasks, now: hashTaskFiles(options.workingDir, [file])[file], git: git.lines }));
+	} catch (err) {
+		return text(`Could not read the history of ${asked.file}: ${err instanceof Error ? err.message : String(err)}`, true);
+	}
+}
+
+/** One line under a file that agents changed before, only where the whole of it was asked for. */
+function historyHint(raw: string, options: DelegateToolOptions): string | null {
+	const target = containedPath(options.workingDir, raw);
+	if (!target || !existsSync(target)) return null;
+	const file = relative(resolve(options.workingDir), target).replace(/\\/g, "/");
+	const runs = changesOf(pastOf(options), file, projectKey(options.workingDir)).own.filter((one) => one.kind === "run").length;
+	return runs > 0 ? `[${runs} agent run${runs === 1 ? "" : "s"} on record changed it: look "${file}@history", or "…@history?name" for one declaration]` : null;
+}
+
 /** What a reading outside the project gave, and what there is to learn of it. `blocked` says why not. */
 interface OutsideReading {
 	readonly result: DelegateToolResult;
@@ -3238,11 +3269,15 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		if (typeof input.look !== "string" || !input.look.trim()) return text("`look` must be a path inside the project ('.' is the project).", true);
 		const outside = await lookOutside(input.look.trim(), options, control);
 		if (outside) return outside;
+		const past = lookHistory(input.look.trim(), options);
+		if (past) return past;
 		const startedMs = performance.now();
 		const looked = lookAt(options.workingDir, input.look.trim());
 		recordRead(options, "look", projectMeasure(looked, input.look.trim()), startedMs, looked);
-		if (looked.isError !== true) recordPredictionHit(options, lookPathOf(input.look.trim()));
-		return looked;
+		if (looked.isError === true) return looked;
+		recordPredictionHit(options, lookPathOf(input.look.trim()));
+		const hint = historyHint(input.look.trim(), options);
+		return hint ? { ...looked, content: looked.content.map((part, index) => (index === 0 ? { ...part, text: `${part.text}\n${hint}` } : part)) } : looked;
 	}
 	if (!agentRef) {
 		if (need) return answerNeedWithoutAgent(need, options, agents, control);

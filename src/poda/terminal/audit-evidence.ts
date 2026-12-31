@@ -125,7 +125,7 @@ interface Source {
 	readonly changes: readonly Change[];
 }
 
-interface Git {
+export interface Git {
 	(...args: string[]): string | null;
 	/** One of its questions ran out of time: that one has no answer, which is not a "no". */
 	late?: boolean;
@@ -137,7 +137,7 @@ const sizeOf = (text: string): number => text.length + (text.match(/["\\]/g)?.le
 const pathKey = (path: string): string => (process.platform === "win32" ? path.toLowerCase() : path);
 
 /** Git for reading only: no program, hook, filter or download of the project, and no answer rather than half of one. */
-function gitIn(dir: string, timeout: number): Git {
+export function gitIn(dir: string, timeout: number): Git {
 	const env = safeGitEnv(dir);
 	const git: Git = (...args) => {
 		try {
