@@ -21,7 +21,7 @@ import { PodaKeyStore, PODA_KEY_PROVIDERS } from "./keys.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { trimSessionMessages } from "./project-memory.js";
 import { extractCleanSummary } from "../../summary.js";
-import { runActivity, runProgress } from "./activity.js";
+import { activityTracker, runActivity, runProgress } from "./activity.js";
 import { extractUsage } from "../../usage.js";
 import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js";
 import { cachedQuotaReading, limitAccountOf, quotaReadingOf, type PodaQuotaReading } from "./limits.js";
@@ -113,7 +113,7 @@ export interface PodaInfoPort {
 	runs(terminalId: string): readonly PodaRunInfo[];
 	/** What a run has written so far, cleaned. */
 	/** `activity`: the agent's tool calls and thoughts, oldest first. `progress`: its last public advance. */
-	runOutput(runId: string): { readonly status: string; readonly text: string; readonly activity?: readonly string[]; readonly progress?: string | null };
+	runOutput(runId: string): { readonly status: string; readonly text: string; readonly activity?: readonly string[]; readonly signatures?: readonly string[]; readonly counts?: { readonly reads: number; readonly edits: number; readonly commands: number; readonly others: number }; readonly progress?: string | null };
 	/** The record of a run, of this screen or of an earlier one: its state and its process. Null when there is none. */
 	runProcess?(runId: string): RunProcessSnapshot | null;
 	/** Stops the runs and returns the ones that could not be confirmed stopped. `byUser`: the user chose them, and the orchestrator is told so. */
@@ -324,6 +324,7 @@ export function idupiInfoPort(options: {
 } = {}): PodaInfoPort {
 	const home = options.home ?? homedir();
 	const manager = (): CrossCliProcessManager => CrossCliProcessManager.getInstance();
+	const activityTrackers = new Map<string, ReturnType<typeof activityTracker>>();
 	const lastGoodQuotas = new Map<string, GoodQuotaRow>();
 	const lastQuotaReadings = new Map<string, QuotaSnapshot>();
 	const rememberQuota = (snapshot: QuotaSnapshot | null | undefined): void => {
@@ -597,12 +598,20 @@ export function idupiInfoPort(options: {
 			const record = manager().getStatus(runId);
 			if (!record) return { status: "desconocida", text: "No encuentro esta ejecución.", progress: null };
 			// Only the logs that idu-pi keeps for runs: a record that points elsewhere is not a reason to read that file.
-			const raw = isSafeLogPath(record.logPath) && /\.log$/.test(record.logPath) && resolve(record.logPath).startsWith(`${resolve(IDU_LOGS_DIR)}${sep}`) ? redactSecretsInText(readBounded(record.logPath, "end", 400_000).text) : "";
+			const safeLog = isSafeLogPath(record.logPath) && /\.log$/.test(record.logPath) && resolve(record.logPath).startsWith(`${resolve(IDU_LOGS_DIR)}${sep}`);
+			const raw = safeLog ? redactSecretsInText(readBounded(record.logPath, "end", 400_000).text) : "";
 			const text = raw ? extractCleanSummary(raw, record.profile.harness) : "";
 			const done = record.status !== "running" && record.status !== "pending";
+			let tracker = safeLog ? activityTrackers.get(record.logPath) : undefined;
+			if (safeLog && !tracker) {
+				tracker = activityTracker(record.logPath);
+				activityTrackers.set(record.logPath, tracker);
+			}
+			const snapshot = tracker ? tracker.read(60) : null;
 			return {
 				status: record.status,
-				activity: raw ? runActivity(raw) : [],
+				activity: snapshot ? snapshot.activity : raw ? runActivity(raw) : [],
+				...(snapshot ? { signatures: snapshot.signatures, counts: snapshot.counts } : {}),
 				progress: raw ? runProgress(raw) : null,
 				text: text || (done ? redactSecretsInText(record.resultSummary ?? "(sin respuesta)") : `(sin respuesta todavía: ${record.bytesEmitted ?? 0} bytes emitidos)`),
 			};

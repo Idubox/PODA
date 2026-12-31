@@ -98,7 +98,8 @@ test("P07: a run cut by the launcher limit keeps the phase, last test, unfinishe
 	const said = resultText(got);
 	assert.equal(got.isError, true, said);
 	const first = said.split(/\r?\n/)[0]!;
-	assert.match(first, /^test suite: failed · categoría: corte del lanzador por plazo · \d+\.\d\d s \(\d+ ms\) · fase: pruebas · última prueba terminada: armario property · archivos sin terminar: test\/b\.test\.ts/, first);
+	// The cut may come after the last test of `a` and before its process ends: it is then said as unfinished too, which is true.
+	assert.match(first, /^test suite: failed · categoría: corte del lanzador por plazo · \d+\.\d\d s \(\d+ ms\) · fase: pruebas · última prueba terminada: armario property · archivos sin terminar: (?:test\/a\.test\.ts, )?test\/b\.test\.ts/, first);
 	assert.match(said, /'a' !== 'b'|Expected values to be strictly equal|AssertionError/, "the assertion printed by node at the end is kept even when cut");
 });
 

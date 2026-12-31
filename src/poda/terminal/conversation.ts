@@ -10,6 +10,7 @@ import { runSigns, shortDuration } from "./agent-runs.js";
 import { claudeLiveMessagesEnabled, PODA_LIVE_MESSAGES_ENV, PodaTurnOutbox, type PodaHeldMessage, saveClaudeLiveMessagesPreference } from "./user-inbox.js";
 import { adviceSummary } from "./advice.js";
 import { podaCodeHash, podaScreenBuild, type PodaTurnBuild } from "./build-info.js";
+import { evidenceNowOptions } from "./evidence-now.js";
 import { correctedRun, LATELY_DAYS, learningSummary, readPodaDelegations, roleOf } from "./learning.js";
 import { resultsSummary } from "./results.js";
 import { taskDetail, tasksSummary } from "./task-view.js";
@@ -32,6 +33,7 @@ import { COUNTS_WHOLE_SESSION } from "../../usage.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { detectDataFloor } from "../../data-tiers.js";
+import { canonicalHarnessName } from "../../session-policy.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
 import { EMPTY_PODA_EDITOR, editPodaInput, parsePodaChatInput, podaTypedText, type PodaEditorRange } from "./chat.js";
 import type { PodaInfoPort } from "./info.js";
@@ -377,7 +379,7 @@ export class PodaConversation {
 	/** Metadata remembered per held message id for durable persistence across states (queued → mcp_returned → cli_received / uncertain / recovered / cancelled). */
 	private readonly liveMsgMeta = new Map<string, { readonly taskId: string | null; readonly turnId: string; readonly outbox: PodaTurnOutbox; readonly critico: boolean }>();
 	/** What was already pointed out of each agent at work, so that it is said once until it changes. */
-	private readonly warned = new Map<string, { readonly idle: boolean; readonly action: string | null }>();
+	private readonly warned = new Map<string, { readonly idle: boolean; readonly action: string | null; readonly explored?: boolean }>();
 	/** Last action read from each agent at work, from the same log read as its signs. */
 	private readonly runActions = new Map<string, string | null>();
 	/** Last public advance read from each run, and when its text last changed. */
@@ -892,21 +894,30 @@ export class PodaConversation {
 		for (const id of this.warned.keys()) if (!working.some((run) => run.runId === id)) this.warned.delete(id);
 		for (const run of working) {
 			let activity: readonly string[] = [];
+			let signatures: readonly string[] | undefined;
+			let counts: { readonly reads: number; readonly edits: number; readonly commands: number; readonly others: number } | undefined;
 			try {
 				const output = this.deps.info.runOutput(run.runId);
 				activity = output.activity ?? [];
+				signatures = output.signatures;
+				counts = output.counts;
 				this.rememberAdvance(run.runId, output.progress, nowMs);
 			} catch {
 				// Its log cannot be read now: only its silence is known.
 			}
 			const lastAction = [...activity].reverse().find((line) => line.startsWith("→ "));
 			this.runActions.set(run.runId, lastAction ? lastAction.slice(2) : null);
-			const signs = runSigns({ idleMs: run.lastActivityAt ? nowMs - run.lastActivityAt : 0, activity });
+			const agentWrites = this.chat.agents.find((agent) => agent.slot.toLowerCase() === run.slot.toLowerCase())?.canWrite === true;
+			const started = Date.parse(run.startedAt);
+			const elapsedMs = Number.isFinite(started) ? Math.max(0, nowMs - started) : 0;
+			const signs = runSigns({ idleMs: run.lastActivityAt ? nowMs - run.lastActivityAt : 0, activity, ...(signatures ? { signatures } : {}), ...(counts ? { counts } : {}), writes: agentWrites, elapsedMs });
 			const before = this.warned.get(run.runId);
-			this.warned.set(run.runId, { idle: signs.idleMs !== null, action: signs.repeated?.action ?? null });
+			const repeatedKey = signs.repeated ? `${signs.repeated.action} ${signs.repeated.signature ?? ""}` : null;
+			this.warned.set(run.runId, { idle: signs.idleMs !== null, action: repeatedKey, explored: signs.exploration !== null });
 			const what = [
 				...(signs.idleMs !== null && !before?.idle ? [`lleva ${shortDuration(signs.idleMs)} sin actividad: puede estar atascado o solo pensando`] : []),
-				...(signs.repeated && before?.action !== signs.repeated.action ? [`repitió ${signs.repeated.times} veces seguidas la misma acción (${signs.repeated.action})`] : []),
+				...(signs.repeated && before?.action !== repeatedKey ? [`repitió ${signs.repeated.times} veces seguidas la misma acción (${signs.repeated.action})`] : []),
+				...(signs.exploration && !before?.explored ? [`está explorando: ${signs.exploration.reads} lecturas, ${signs.exploration.commands} órdenes, ninguna edición todavía; puede haber escrito con órdenes`] : []),
 			];
 			if (what.length > 0) this.say("system", `⚠ ${run.slot} ${what.join(" y ")}. Sigue en marcha: /ir ${run.slot} lo muestra, /detener ${run.slot} lo para.`);
 		}
@@ -3342,7 +3353,7 @@ export class PodaConversation {
 				const advice = adviceSummary(history, Date.now());
 				const days = podaHistoryDays();
 				const short = days !== null && days < LATELY_DAYS ? `\n\nAviso: el historial creció y solo se leen sus últimos ${Math.floor(days)} días, no ${LATELY_DAYS}. Las cifras de arriba son de esos días.` : "";
-				return this.say("system", `${learningSummary(history, Date.now(), (this.deps.armario ?? readArmario)())}${advice ? `\n\n${advice}` : ""}${short}`);
+				return this.say("system", `${learningSummary(history, Date.now(), (this.deps.armario ?? readArmario)(), evidenceNowOptions(history, this.deps.workingDir))}${advice ? `\n\n${advice}` : ""}${short}`);
 			}
 			case "enrutamiento": {
 				const loaded = readOrchestratorRoutingConfig();
@@ -3768,7 +3779,7 @@ export class PodaConversation {
 		aux: "suggestion" | "specialist",
 		parent: string | null,
 		startedAt: number,
-		ran: { readonly harness: string; readonly model: string; readonly ok: boolean; readonly account: TokenAccount | null; readonly source?: PodaSpendSource | null; readonly reply?: Awaited<PodaAgentCall["done"]> },
+		ran: { readonly harness: string; readonly model: string; readonly ok: boolean; readonly account: TokenAccount | null; readonly source?: PodaSpendSource | null; readonly reply?: Awaited<PodaAgentCall["done"]>; readonly slot?: string; readonly fleet?: string; readonly requested?: { readonly slot: string; readonly harness: string; readonly model: string } },
 	): void {
 		try {
 			const { reply } = ran;
@@ -3780,13 +3791,15 @@ export class PodaConversation {
 				aux,
 				parent,
 				asked: "",
-				slot: reply?.slot ?? null,
+				slot: ran.slot ?? reply?.slot ?? null,
 				words: [],
 				needHash: "",
 				files: 0,
 				labels: [],
 				harness: ran.harness,
 				model: ran.model,
+				...(ran.requested ? { requested: ran.requested, ...(ran.fleet ? { fleet: ran.fleet } : {}) } : {}),
+				...(reply?.reportedModel ? { reportedModel: reply.reportedModel } : {}),
 				ok: ran.ok,
 				startedAt: new Date(startedAt).toISOString(),
 				durationMs: Math.max(0, Date.now() - startedAt),
@@ -4304,14 +4317,24 @@ export class PodaConversation {
 		// Not only what the screen shows: this message may go to another fleet, where the same agent writes.
 		const effective = (() => {
 			try {
-				return this.deps.agents.resolveProfile?.({ slot, task: text, files: [], workingDir: this.deps.workingDir }) ?? null;
+				return this.deps.agents.resolveProfile?.({ slot, task: text, files: [], workingDir: this.deps.workingDir, dataFloor: this.dataFloor }) ?? null;
 			} catch {
 				return null;
 			}
 		})();
 		// The port was asked and did not say: it may write, and is recorded as one that does.
 		const unsure = this.deps.agents.resolveProfile !== undefined && (effective === null || !("canWrite" in effective));
-		const writes = agent?.canWrite === true || unsure || (effective !== null && "canWrite" in effective && effective.canWrite);
+		const writes = agent?.canWrite === true || unsure || (effective !== null && "canWrite" in effective && effective.canWrite === true);
+		const resolved = effective && !("error" in effective) ? effective : null;
+		const effectiveSlot = resolved && typeof resolved.slot === "string" && resolved.slot ? resolved.slot : slot;
+		const effectiveHarness = resolved && typeof resolved.harness === "string" && resolved.harness ? resolved.harness : agent?.harness ?? "";
+		const effectiveModel = resolved && typeof resolved.model === "string" && resolved.model ? resolved.model : agent?.model ?? "";
+		const effectiveFleet = resolved && typeof resolved.fleet === "string" ? resolved.fleet : undefined;
+		const effectiveReason = resolved && typeof resolved.reason === "string" ? resolved.reason : undefined;
+		const harnessChanged = agent !== undefined && effectiveHarness !== "" && canonicalHarnessName(agent.harness.trim().toLowerCase()) !== canonicalHarnessName(effectiveHarness.trim().toLowerCase());
+		const modelChanged = agent !== undefined && effectiveModel !== "" && effectiveModel.trim() !== agent.model.trim();
+		const profileDiffers = resolved !== null && (harnessChanged || modelChanged);
+		const requested = profileDiffers && agent ? { slot: agent.slot, harness: agent.harness, model: agent.model } : undefined;
 		let opened: { readonly taskId: string; readonly op: Record<string, unknown>; readonly logged: boolean } | null = null;
 		// A writing agent must be recorded before it starts, like Manos: memory on and no active task means it cannot start safely.
 		if (writes && tasks?.enabled) {
@@ -4329,9 +4352,9 @@ export class PodaConversation {
 				kind: "agent",
 				safety: classifyOperationSafety({ kind: "agent", writes: true }),
 				state: "started",
-				slot,
-				harness: agent?.harness ?? "",
-				model: agent?.model ?? "",
+				slot: effectiveSlot,
+				harness: effectiveHarness || (agent?.harness ?? ""),
+				model: effectiveModel || (agent?.model ?? ""),
 				writes: true,
 				startedAt: nowIso,
 				updatedAt: nowIso,
@@ -4385,18 +4408,25 @@ export class PodaConversation {
 		this.currentTurn = String(++this.turn);
 		const parent = `poda-terminal:${this.terminalId}:${this.currentTurn}`;
 		this.orchestratorProgress = null;
+		if (profileDiffers && agent) {
+			this.say(
+				"system",
+				`@${slot}: pediste ${agent.harness} · ${agent.model}, pero con este mensaje correría ${effectiveHarness} · ${effectiveModel}${effectiveFleet ? ` en la flota "${effectiveFleet}"` : ""}${effectiveReason ? ` (${effectiveReason})` : ""}.`,
+			);
+		}
 		this.host.setChat({ pending: { slot, startedAt, bytes: 0 }, progress: null });
 		this.refreshProgress(startedAt);
 		const specialistEpoch = this.specialistEpoch;
 		let call: PodaAgentCall;
 		try {
 			call = this.deps.agents.send({
-				slot,
+				slot: effectiveSlot,
 				text,
 				parent,
 				sessionId: this.sessions.get(slot) ?? null,
 				clean: this.chat.clean,
 				workingDir: this.deps.workingDir,
+				dataFloor: this.dataFloor,
 				onProgress: ({ bytes }) => {
 					const { pending } = this.chat;
 					if (pending) this.host.setChat({ pending: { ...pending, bytes } });
@@ -4417,7 +4447,8 @@ export class PodaConversation {
 				closeOp(reply, !reply.ok ? reply.text.slice(0, 200) : undefined);
 				if (reply.ok && reply.sessionId && generation === this.generation && specialistEpoch === this.specialistEpoch) this.sessions.set(slot, reply.sessionId);
 				// One that idu-pi could not start spent nothing.
-				if (reply.ok || reply.runId) this.recordAux("specialist", parent, startedAt, { harness: reply.harness, model: reply.model, ok: reply.ok, account: reply.account ?? null, source: reply.profile ? spendSource(reply.profile) : null, reply });
+				if (reply.ok || reply.runId) this.recordAux("specialist", parent, startedAt, { harness: effectiveHarness || reply.harness, model: effectiveModel || reply.model, ok: reply.ok, account: reply.account ?? null, // Its own model comes without who serves it: the profile says it, unless another CLI ran.
+					source: spendSource({ harness: reply.harness || effectiveHarness, model: reply.harness && effectiveHarness && canonicalHarnessName(reply.harness.toLowerCase()) !== canonicalHarnessName(effectiveHarness.toLowerCase()) ? reply.model : effectiveModel || reply.model }), reply, slot: effectiveSlot, ...(effectiveFleet ? { fleet: effectiveFleet } : {}), ...(requested ? { requested } : {}) });
 				const tokens = reply.tokens ? ` · ${reply.tokens.input ?? "?"} de entrada, ${reply.tokens.output ?? "?"} de salida` : "";
 				if (!reply.ok && reply.text.startsWith("No pude confirmar")) this.unconfirmedStops.push(reply.text);
 				this.finish(slot, reply.ok, reply.text, reply.notes, `${[reply.harness, reply.model].filter(Boolean).join(" · ")} · ${Math.max(1, Math.round(reply.durationMs / 1000))} s${tokens}`, generation, this.currentTurn);

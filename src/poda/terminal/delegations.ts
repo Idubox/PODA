@@ -30,6 +30,8 @@ export type PodaDelegationLabel =
 	| "recall"
 	/** idu-pi gave the run to another agent: the one chosen had no quota or was blocked. */
 	| "rerouted"
+	/** The same slot ran under another profile (another CLI or model) because the data floor or task moved its fleet. */
+	| "reprofiled"
 	/** The run spent several times what runs of its role on its CLI usually spend: the pellizco. */
 	| "overconsumed"
 	/** An auditor that found problems in the work of another agent. */
@@ -162,6 +164,12 @@ export interface PodaDelegationRecord {
 	readonly ranSlot?: string;
 	readonly harness?: string;
 	readonly model?: string;
+	/** Model the CLI itself reported as serving the run, absent when it did not say. */
+	readonly reportedModel?: string;
+	/** When the effective profile differs from the one the listing showed: what was requested then. */
+	readonly requested?: { readonly slot: string; readonly harness: string; readonly model: string };
+	/** Fleet where the run really happened, when it matters (a reprofiled run or a hold for confirmation). */
+	readonly fleet?: string;
 	/** idu-pi gave its answer without an error. What became of the task is `outcome`; records from before it lack it (`outcomeOf`). */
 	readonly ok?: boolean;
 	readonly outcome?: PodaRunOutcome;
