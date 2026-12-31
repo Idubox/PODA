@@ -23,7 +23,7 @@ test("commands that end processes by name or by an unproven pid are warned in on
 		),
 	);
 	assert.equal(warnings.length, 9);
-	for (const warning of warnings) assert.match(warning, /^Aviso: cerró procesos que no consta que arrancara: /);
+	for (const warning of warnings) assert.match(warning, /^Aviso: ordenó cerrar procesos que no consta que arrancara: /);
 	assert.ok(warnings[0]!.includes("taskkill //PID 49328 //T //F"));
 	assert.ok(warnings[8]!.includes("kill 777"));
 });
@@ -51,6 +51,31 @@ test("a pid that was only seen in a listing is not one that the agent started", 
 		commandEvent("taskkill //PID 49328 //T //F"),
 	].join("\n");
 	assert.equal(processKillWarnings(log).length, 1);
+});
+
+/** A command that OpenCode 2.7 moved to the background after its deadline: the pid comes in the fields of the CLI. */
+const backgroundEvent = (command: string, pid: number) =>
+	JSON.stringify({ type: "tool_use", part: { tool: "shell", state: { status: "completed", input: { command }, output: `Command moved to the background (shell ID: sh_1).\nPID: ${pid}`, metadata: { metadata: { status: "running", shellID: "sh_1", pid } } } } });
+const deniedEvent = (command: string) =>
+	JSON.stringify({ type: "tool_use", part: { tool: "shell", state: { status: "error", input: { command }, error: "Permission denied: shell", metadata: { providerResult: { executed: false } } } } });
+
+test("#882: a command that the CLI itself moved to the background is of the run, and ending it is not warned", () => {
+	assert.deepEqual(processKillWarnings([backgroundEvent("node slow.mjs", 32260), commandEvent('powershell.exe -NoProfile -Command "Stop-Process -Id 32260 -Force"')].join("\n")), []);
+	// The same words printed by a command prove nothing: any of them could write that number.
+	const printed = [outputEvent("Command moved to the background (shell ID: sh_1).\nPID: 32260"), commandEvent("Stop-Process -Id 32260")].join("\n");
+	assert.equal(processKillWarnings(printed).length, 1);
+});
+
+test("#882: an order that the CLI refused is not told as one that was carried out", () => {
+	assert.deepEqual(processKillWarnings(deniedEvent("taskkill //PID 777 //F")), ["Aviso: quiso cerrar procesos que no consta que arrancara, y su CLI lo impidió: taskkill //PID 777 //F"]);
+	// Refused once and carried out later: both are said.
+	const twice = processKillWarnings([deniedEvent("pkill node"), commandEvent("pkill node")].join("\n"));
+	assert.deepEqual(twice.map((line) => /impidió/.test(line)), [true, false]);
+});
+
+test("#882: getting around a refusal is said, also over a process of its own", () => {
+	const log = [backgroundEvent("node slow.mjs", 32260), deniedEvent("taskkill //PID 32260 //T //F"), commandEvent('powershell.exe -Command "Stop-Process -Id 32260"')].join("\n");
+	assert.deepEqual(processKillWarnings(log), ['Aviso: su CLI le impidió cerrar un proceso suyo y lo ordenó de otra forma: powershell.exe -Command "Stop-Process -Id 32260"']);
 });
 
 test("a malformed log never throws, repeated commands warn once, and long commands are cut", () => {

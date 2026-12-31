@@ -175,11 +175,52 @@ const STARTED_PID_PATTERNS: readonly RegExp[] = [/\[\d+\]\s+(\d+)\b/g, /\b(?:sta
 /** An event with what the model says or thinks. That it believes a process to be its own proves nothing: only what a tool printed does. */
 const MODEL_WORDS_RE = /"type":\s*"(?:text|thinking|reasoning|agent_message|assistant|message_\w+|turn_end|agent_end)"/;
 
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The state of a shell call of OpenCode, or null when the line is not one. */
+function shellStateOf(line: string): Record<string, unknown> | null {
+	if (!line.startsWith("{")) return null;
+	try {
+		const event: unknown = JSON.parse(line);
+		const part = isRecord(event) && isRecord(event.part) ? event.part : null;
+		return part && (part.tool === "shell" || part.tool === "bash") && isRecord(part.state) ? part.state : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The pid of a command that OpenCode moved to the background: started by the run, and said by the CLI in its own fields. The text that
+ * a command prints is not looked at here, or any of them could claim a process.
+ */
+function backgroundPidOf(state: Record<string, unknown>): number | null {
+	const outer = isRecord(state.metadata) ? state.metadata : null;
+	const inner = outer && isRecord(outer.metadata) ? outer.metadata : outer;
+	return inner && typeof inner.shellID === "string" && Number.isInteger(inner.pid) && (inner.pid as number) > 0 ? (inner.pid as number) : null;
+}
+
+/** Whether the CLI refused the command: it never ran. */
+const wasDenied = (state: Record<string, unknown>): boolean => state.status === "error" && typeof state.error === "string" && /^permission denied\b/i.test(state.error);
+
+/** How many times each command was refused by its CLI. */
+function deniedCommandsOf(log: string): Map<string, number> {
+	const denied = new Map<string, number>();
+	for (const line of log.split(/\r?\n/)) {
+		const state = shellStateOf(line);
+		if (!state || !wasDenied(state) || !isRecord(state.input) || typeof state.input.command !== "string") continue;
+		denied.set(state.input.command, (denied.get(state.input.command) ?? 0) + 1);
+	}
+	return denied;
+}
+
 /** Pids that the log shows as started by the run itself, leaving out the kill commands. */
 function startedPidsOf(log: string, commands: readonly string[]): Set<number> {
 	const pids = new Set<number>();
 	const killTexts = commands.map((command) => command.replace(/\s+/g, " ").trim());
 	for (const line of log.split(/\r?\n/)) {
+		const state = shellStateOf(line);
+		const background = state ? backgroundPidOf(state) : null;
+		if (background !== null) pids.add(background);
 		if (MODEL_WORDS_RE.test(line)) continue;
 		const flat = line.replace(/\\"/g, '"');
 		if (killTexts.some((command) => command && flat.includes(command))) continue;
@@ -196,19 +237,33 @@ function shorten(command: string): string {
 	return flat.length > MAX_COMMAND_CHARS ? `${flat.slice(0, MAX_COMMAND_CHARS - 1)}…` : flat;
 }
 
-/** One warning line per command that ends processes by name or by a pid the log does not show as started by it. Never throws. */
+/**
+ * One warning line per command that orders the end of processes by name or by a pid the log does not show as started by it. It says what
+ * was ordered, never what came of it: the log does not prove that a process ended nor whose it was. An order that the CLI refused is told
+ * apart, and so is another one that got around the refusal, also over a process of its own. Never throws.
+ */
 export function processKillWarnings(logText: string): string[] {
 	const warnings: string[] = [];
 	try {
 		const commands = commandsOfLog(logText);
 		const startedPids = startedPidsOf(logText, commands);
+		const denied = deniedCommandsOf(logText);
+		const refusedPids = new Set<number>();
 		for (const command of commands) {
 			const actions = killActionsOf(command);
-			const offending = actions.some(
-				(action) => action.byName || action.pids.some((pid) => !startedPids.has(pid)),
-			);
-			if (!offending) continue;
-			const line = `Aviso: cerró procesos que no consta que arrancara: ${shorten(command)}`;
+			if (actions.length === 0) continue;
+			const pids = actions.flatMap((action) => action.pids);
+			const stranger = actions.some((action) => action.byName) || pids.some((pid) => !startedPids.has(pid));
+			const times = denied.get(command) ?? 0;
+			let line: string;
+			if (times > 0) {
+				denied.set(command, times - 1);
+				for (const pid of pids) refusedPids.add(pid);
+				if (!stranger) continue;
+				line = `Aviso: quiso cerrar procesos que no consta que arrancara, y su CLI lo impidió: ${shorten(command)}`;
+			} else if (stranger) line = `Aviso: ordenó cerrar procesos que no consta que arrancara: ${shorten(command)}`;
+			else if (pids.some((pid) => refusedPids.has(pid))) line = `Aviso: su CLI le impidió cerrar un proceso suyo y lo ordenó de otra forma: ${shorten(command)}`;
+			else continue;
 			if (!warnings.includes(line)) warnings.push(line);
 		}
 	} catch {

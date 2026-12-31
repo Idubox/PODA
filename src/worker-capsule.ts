@@ -232,6 +232,8 @@ export const OPENCODE_SHELL_PROCESS_KILL_DENY_RULES: readonly { action: string; 
 	{ action: "shell", resource: "tskill*", effect: "deny" },
 	{ action: "shell", resource: "wmic*delete*", effect: "deny" },
 	{ action: "shell", resource: "wmic*terminate*", effect: "deny" },
+	// The same orders given through another shell: OpenCode 2.7 does not look inside its quotes.
+	...["powershell", "pwsh", "cmd", "bash "].flatMap((shell) => ["taskkill", "stop-process"].map((order) => ({ action: "shell", resource: `${shell}*${order}*`, effect: "deny" as const }))),
 ];
 
 /**
