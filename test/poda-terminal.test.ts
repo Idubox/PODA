@@ -3221,8 +3221,8 @@ function fakeUpdates(items: PodaUpdateItem[], options: { readonly verdict?: "com
 		saved: [] as { auto: boolean }[],
 		logged: [] as Record<string, unknown>[],
 		installResult: { ok: true, output: "added 1 package" },
-		/** What the list says after an install: by default the item is no longer pending. */
-		afterInstall: (current: PodaUpdateItem[], plan: PodaUpdatePlan) => current.filter((item) => planPodaUpdate(item)?.kind !== plan.kind || JSON.stringify(planPodaUpdate(item)) !== JSON.stringify(plan)),
+		/** What the list says after an install: by default the item is still there, now at the version that was asked for. */
+		afterInstall: (current: PodaUpdateItem[], plan: PodaUpdatePlan): PodaUpdateItem[] => current.map((item) => (JSON.stringify(planPodaUpdate(item)) === JSON.stringify(plan) ? { ...item, installed: item.latest, updateAvailable: false } : item)),
 		holdInstall: null as Promise<void> | null,
 		holdProcesses: null as Promise<void> | null,
 	};
@@ -3423,7 +3423,7 @@ test("PODA terminal: /actualizaciones lists what is pending, opens an item's act
 });
 
 test("PODA terminal: /actualizaciones shows an installed CLI that does not work, with its reason, and never calls it operational", async () => {
-	const broken = UPDATE({ capability: { state: "not-operational", reason: "it did not finish a task with PODA's flags (code 0)" } });
+	const broken = UPDATE({ capability: { state: "not-operational", reason: "it did not finish a task with PODA's flags (code 0)", version: "0.14.5", at: "2026-12-29T10:00:00Z" } });
 	const fake = fakeUpdates([broken], { checkedAt: new Date().toISOString() });
 	const h = harness({ updates: fake.port });
 	await h.say("/actualizaciones");
@@ -3439,9 +3439,33 @@ test("PODA terminal: /actualizaciones shows an installed CLI that does not work,
 	await uh.say("/actualizaciones");
 	assert.match(uh.chat().picker!.items.find((row) => row.id === "npm:@qwen-code/qwen-code")!.detail, /sin comprobar/);
 
-	const notOperationalWithoutUpdate = UPDATE({ updateAvailable: false, latest: "0.14.5", capability: { state: "not-operational", reason: "x" } });
+	const works = UPDATE({ capability: { state: "works", reason: "" } });
+	const working = harness({ updates: fakeUpdates([works], { checkedAt: new Date().toISOString() }).port });
+	await working.say("/actualizaciones");
+	const worksDetail = working.chat().picker!.items.find((row) => row.id === "npm:@qwen-code/qwen-code")!.detail;
+	assert.match(worksDetail, /operativa como agente/);
+	assert.match(worksDetail, /como orquestador: sin comprobar/);
+
+	const noLocal = UPDATE({ capability: { state: "not-checked", reason: "sin comprobación local" } });
+	const local = harness({ updates: fakeUpdates([noLocal], { checkedAt: new Date().toISOString() }).port });
+	await local.say("/actualizaciones");
+	assert.match(local.chat().picker!.items.find((row) => row.id === "npm:@qwen-code/qwen-code")!.detail, /sin comprobación local/);
+
+	const degraded = UPDATE({ updateAvailable: false, latest: "0.14.5", capability: { state: "not-operational", reason: "no arranca", version: "0.14.5", at: "2026-12-29T10:00:00Z" } });
+	const apart = harness({ updates: fakeUpdates([degraded], { checkedAt: new Date().toISOString() }).port });
+	await apart.say("/actualizaciones");
+	const rows = apart.chat().picker!.items;
+	const degradedRow = rows.find((row) => row.id === "npm:@qwen-code/qwen-code")!;
+	assert.equal(degradedRow.label.includes("→"), false, "never paints 0.14.5 → 0.14.5");
+	assert.match(degradedRow.detail, /sin actualización/);
+	assert.match(degradedRow.detail, /no operativa: no arranca/);
+	assert.match(degradedRow.detail, /versión comprobada 0\.14\.5/);
+	assert.match(apart.chat().picker!.title, /0 pendientes · 1 no operativas/);
+
+	const notOperationalWithoutUpdate = UPDATE({ updateAvailable: false, latest: "0.14.5", capability: { state: "not-operational", reason: "x", version: "0.14.5", at: new Date().toISOString() } });
 	const updater = new PodaUpdater(fakeUpdates([notOperationalWithoutUpdate], { checkedAt: new Date().toISOString() }).port, () => undefined, () => undefined, { ownPid: 1 });
-	assert.equal(updater.pending().length, 1);
+	assert.equal(updater.pending().length, 0, "a same-version CLI that does not work is not an update");
+	assert.equal(updater.notOperational().length, 1, "it is still shown, apart");
 });
 
 test("PODA terminal: a newer version does not inherit the verdict of the one that was checked", async () => {
@@ -3520,7 +3544,7 @@ test("PODA terminal: a list of processes that cannot be read keeps everything wa
 
 test("PODA terminal: an update needs an exact version, a list from idu-pi is taken field by field, and an install that cannot be confirmed is not applied", async () => {
 	for (const latest of ["latest", "next", "1", "1.2", "1.2.x"]) assert.equal(planPodaUpdate(UPDATE({ latest, update: ["npm", "install", "-g", `@qwen-code/qwen-code@${latest}`] })), null, latest);
-	assert.ok(planPodaUpdate(UPDATE({ latest: "0.3.0-rc.4", update: ["npm", "install", "-g", "@qwen-code/qwen-code@0.3.0-rc.4"] })));
+	assert.ok(planPodaUpdate(UPDATE({ installed: "0.3.0-rc.3", latest: "0.3.0-rc.4", update: ["npm", "install", "-g", "@qwen-code/qwen-code@0.3.0-rc.4"] })));
 	assert.deepEqual(podaUpdateItems([{ id: "npm:x", name: "x", usedBy: "no es lista", notes: [1, "a"], update: ["npm", 3] }, { id: "mal id con espacios", name: "y" }, null]), [
 		{ id: "npm:x", name: "x", kind: "?", source: "?", installed: null, latest: null, updateAvailable: null, usedBy: [], update: null, status: "ok", notesUrl: null, notes: ["a"] },
 	]);

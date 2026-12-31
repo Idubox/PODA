@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { blockingChecks, capabilityReportFor, checkCliCapabilities, contractHash, failedChecks, installedCapabilityFor, installedCapabilityFrom, loadCapabilityReports, saveCapabilityReport, trustedUsage, type CapabilityReport } from "../src/cli-capabilities.js";
+import { blockingChecks, capabilityReportFor, checkCliCapabilities, contractHash, failedChecks, formatCapabilityReport, installedCapabilityFor, installedCapabilityFrom, launch, loadCapabilityReports, saveCapabilityReport, trustedUsage, type CapabilityReport } from "../src/cli-capabilities.js";
 import { checkChangedCli, loadFingerprintRegistry } from "../src/cli-changed.js";
 import { startFakeProvider, toolArguments } from "../src/fake-provider.js";
 import type { UsageReport } from "../src/types.js";
@@ -20,6 +20,7 @@ interface Faults {
 	readonly noSessionHeader?: boolean;
 	readonly writesReadOnly?: boolean;
 	readonly cannotReadWhenReadOnly?: boolean;
+	readonly failsResume?: boolean;
 }
 
 /** A small CLI with Pi's flags and events: it talks to the provider of its models.json, runs its tools and keeps its conversations. */
@@ -39,6 +40,7 @@ const id = after("--session") ?? after("--session-id");
 const file = join(homedir(), "sessions", id + ".json");
 mkdirSync(join(homedir(), "sessions"), { recursive: true });
 const saved = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { messages: [] };
+if (faults.failsResume && existsSync(file)) process.exit(1);
 if (faults.loadsOwnInstructions) saved.messages.push({ role: "system", content: readFileSync(join(agent, "AGENTS.md"), "utf8") });
 saved.messages.push({ role: "user", content: after("-p") });
 const readOnly = args.includes("--tools") && !faults.writesReadOnly;
@@ -112,6 +114,28 @@ test("each fault is found by its own check, and only the unsafe ones stop the CL
 			}
 		}),
 	);
+});
+
+test("a stop that takes long is waited for before saying that the CLI was still there", async () => {
+	const started: ChildProcess[] = [];
+	const run = (ends: boolean) =>
+		launch(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+			cwd: tmpdir(),
+			env: process.env,
+			stopWhen: () => true,
+			graceMs: 100,
+			stop: async (child) => {
+				started.push(child);
+				await new Promise((next) => setTimeout(next, 600));
+				if (ends) child.kill("SIGKILL");
+			},
+		});
+	try {
+		assert.equal((await run(true)).stopped, true);
+		assert.equal((await run(false)).stopped, false);
+	} finally {
+		for (const child of started) child.kill("SIGKILL");
+	}
 });
 
 test("a CLI that does not start says why and is not called unsafe", async () => {
@@ -234,31 +258,50 @@ test("the installed Codex reads and still cannot write in read-only mode", async
 test("the saved report says whether the installed CLI works; missing or other versions are not checked", () => {
 	const { dir, cleanup } = folder();
 	try {
-		assert.deepEqual(installedCapabilityFrom({}, "qwen", "0.14.5"), { state: "not-checked", reason: "not checked" });
+		assert.deepEqual(installedCapabilityFrom({}, "qwen", "0.14.5"), { state: "not-checked", reason: "no comprobado" });
 		saveCapabilityReport(
 			{
 				harness: "qwen",
 				version: "0.14.5",
 				sha: "s",
-				contract: "c",
-				at: "",
+				contract: contractHash("qwen"),
+				at: "2026-12-23T00:00:00Z",
 				tookMs: 1,
 				checks: [{ id: "start", state: "failed", detail: "it did not finish a task with PODA's flags (code 0)" }],
 			},
 			dir,
 		);
-		assert.deepEqual(installedCapabilityFor("qwen", "0.14.5", dir), { state: "not-operational", reason: "it did not finish a task with PODA's flags (code 0)" });
-		assert.equal(installedCapabilityFor("qwen", "0.15.0", dir).state, "not-checked", "a report of another version says nothing of this one");
+		const qwenFingerprint = { cliBinarySha256: "s", cliVersion: "0.14.5" };
+		assert.deepEqual(installedCapabilityFor("qwen", "0.14.5", dir, qwenFingerprint), {
+			state: "not-operational",
+			reason: "fallo: it did not finish a task with PODA's flags (code 0)",
+			version: "0.14.5",
+			at: "2026-12-23T00:00:00Z",
+		});
+		assert.equal(installedCapabilityFor("qwen", "0.15.0", dir, qwenFingerprint).state, "not-checked", "a report of another version says nothing of this one");
 		saveCapabilityReport(
-			{ harness: "opencode", version: "opencode v2.6.6", sha: "s", contract: "c", at: "", tookMs: 1, checks: [{ id: "start", state: "ok", detail: "" }] },
+			{ harness: "opencode", version: "opencode v2.6.6", sha: "s", contract: contractHash("opencode"), at: "", tookMs: 1, checks: [{ id: "start", state: "ok", detail: "" }] },
 			dir,
 		);
-		assert.equal(installedCapabilityFor("opencode", "2.6.6", dir).state, "works", "the version in a banner still matches the package version");
+		assert.equal(installedCapabilityFor("opencode", "2.6.6", dir, { cliBinarySha256: "s", cliVersion: "2.6.6" }).state, "works", "the version in a banner still matches the package version");
 		saveCapabilityReport(
-			{ harness: "pi", version: "1.11.0", sha: "s", contract: "c", at: "", tookMs: 1, checks: [{ id: "start", state: "unknown", detail: "" }] },
+			{ harness: "pi", version: "1.11.0", sha: "s", contract: contractHash("pi"), at: "", tookMs: 1, checks: [{ id: "start", state: "unknown", detail: "" }] },
 			dir,
 		);
-		assert.equal(installedCapabilityFor("pi", "1.11.0", dir).state, "not-checked");
+		assert.equal(installedCapabilityFor("pi", "1.11.0", dir, { cliBinarySha256: "s", cliVersion: "1.11.0" }).state, "not-checked");
+	} finally {
+		cleanup();
+	}
+});
+
+test("tokens is unknown when the resumed run failed or did not report, and a report with unknown never says all passed", async () => {
+	const { dir, cleanup } = folder();
+	try {
+		const report = await checkCliCapabilities("pi", { command: fakePi(dir, { failsResume: true }) });
+		const tokens = report.checks.find((check) => check.id === "tokens")!;
+		assert.equal(tokens.state, "unknown", JSON.stringify(report.checks));
+		assert.match(formatCapabilityReport(report), /sin dato/);
+		assert.doesNotMatch(formatCapabilityReport(report), /todas las comprobaciones de agente pasaron/);
 	} finally {
 		cleanup();
 	}

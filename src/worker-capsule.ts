@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { findPiMcpAdapterPath } from "./cmdline.js";
@@ -40,6 +40,8 @@ export interface PrepareWorkerCapsuleOptions {
 	codexCapsuleProfile?: CodexCapsuleProfile;
 	/** Optional stable session key for `isolated_codex_home` so resume turns share the same `CODEX_HOME/sessions/`. */
 	codexCapsuleSessionKey?: string;
+	/** Optional stable session key for Qwen so resume turns share the same `HOME/.qwen` and `QWEN_RUNTIME_DIR` session store. */
+	qwenCapsuleSessionKey?: string;
 	/** Optional Codex model/effort/serviceTier values written to isolated `CODEX_HOME/config.toml`. */
 	codexModelConfig?: {
 		model?: string;
@@ -1791,12 +1793,23 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 		}
 
 		case "qwen": {
-			const capsuleDir = createCapsuleDir(iduHome, options.runId);
+			// Qwen 0.35.0 keeps sessions (and memories) under QWEN_RUNTIME_DIR, so a shared folder would leak one task into another.
+			// With a stable session key, the whole capsule is shared and kept for resume; without one, everything is per run.
+			const explicitKey = options.qwenCapsuleSessionKey?.trim();
+			const capsuleDir = explicitKey ? createCapsuleDir(iduHome, `qwen-home-${explicitKey}`) : createCapsuleDir(iduHome, options.runId);
 			const qwenHome = join(capsuleDir, "qwen-home");
 			const qwenDir = join(qwenHome, ".qwen");
 			const qwenRuntime = join(capsuleDir, "qwen-runtime");
 			mkdirSync(qwenDir, { recursive: true });
 			mkdirSync(qwenRuntime, { recursive: true });
+			try {
+				const now = new Date();
+				utimesSync(qwenRuntime, now, now);
+				// A session capsule is reused across turns: refresh its root so stale-capsule cleanup does not remove one in use.
+				if (explicitKey) utimesSync(capsuleDir, now, now);
+			} catch {
+				// best effort
+			}
 			const hasOauth = linkFileWithoutReading(join(homeDir, ".qwen", "oauth_creds.json"), join(qwenDir, "oauth_creds.json"));
 			linkFileWithoutReading(join(homeDir, ".qwen", "google_accounts.json"), join(qwenDir, "google_accounts.json"));
 			const catalog = asRecord(readJsonRecord(join(homeDir, ".qwen", "settings.json"))?.mcpServers) ?? {};
@@ -1821,6 +1834,7 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				capsuleDir,
 				mcpConfigPath,
 				capsuleAllowedMcps: Object.keys(selectedServers),
+				preserveCapsuleForResume: options.preserveForResume ?? Boolean(explicitKey),
 				envOverrides: {
 					...baseEnv,
 					HOME: qwenHome,
