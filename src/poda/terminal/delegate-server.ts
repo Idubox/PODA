@@ -49,6 +49,7 @@ import { predictFiles, type PredictedFile } from "./need-prediction.js";
 import { addMochilaItem, mochilaServerLaunch, readMochila, removeMochilaItem } from "./mochila.js";
 import { classifyOperationSafety, filePodaTaskStore, hashTaskFiles, openWriters, type OperationState, type PodaTaskStore, type TaskAuthorization, type TaskCheckpoint, type TaskOperation } from "./task-recovery.js";
 import { adviseCapability, capabilityRequest, evaluateQuotaAdvisory, githubCall, githubTarget, givesDocs, knownRepositories, missingFromSource, readsRepositories, REPOSITORY_KINDS, resolveCapabilityRoute, type CapabilityAdvice, type CapabilityFacts, type CapabilityKind, type CapabilityRequest, type GithubTarget, type QuotaAgentState } from "./routing-policy.js";
+import { partHead, partsNote, splitAnswer, type AnswerPart } from "./answer-parts.js";
 import { ONLY_WAITS_NOTE, onlyWaits } from "./deliverable.js";
 import { GithubMemory, publicFetch, readGithub, type GithubTally, type PublicFetch } from "./github-public.js";
 import { filePodaReadSizes, type PodaReadMeasure, type PodaReadShape, type PodaReadSize } from "./read-sizes.js";
@@ -649,6 +650,31 @@ export interface DelegateToolResult {
 
 /** Whatever the tool says is cut: the orchestrator pays for every character in its context. */
 const text = (value: string, isError = false): DelegateToolResult => ({ content: [{ type: "text", text: value.length > MAX_REPLY_CHARS ? `${value.slice(0, MAX_REPLY_CHARS)}\n\n[cut: ${value.length - MAX_REPLY_CHARS} characters more]` : value }], ...(isError ? { isError: true } : {}) });
+
+/** The answers that did not fit in one result, by run, and which of their parts the orchestrator has. */
+const longAnswers = new WeakMap<DelegatedRun, { readonly parts: readonly AnswerPart[]; readonly given: Set<number> }>();
+/** For the lists of parts and the lines that PODA adds after an answer. */
+const PARTS_NOTE_ROOM = 4_000;
+
+/** The result of a run: `head`, what the agent wrote and `end`. What the agent wrote goes in parts when it does not fit; what PODA says of it, never. */
+function runText(run: DelegatedRun, head: string, wrote: string, end = "", isError = false): DelegateToolResult {
+	longAnswers.delete(run);
+	if (head.length + wrote.length + end.length + 2 <= MAX_REPLY_CHARS) return text(`${head}\n\n${wrote}${end}`, isError);
+	const parts = splitAnswer(wrote, Math.max(10_000, MAX_REPLY_CHARS - head.length - end.length - PARTS_NOTE_ROOM));
+	if (parts.length === 1) return text(`${head}\n\n${wrote}${end}`, isError);
+	const given = new Set([0]);
+	longAnswers.set(run, { parts, given });
+	return text(`${head}\nPODA: this answer is long: ${partHead(parts, 0)}.\n\n${parts[0]!.text.trimEnd()}\n\n${partsNote(parts, given, run.id)}${end}`, isError);
+}
+
+/** One part of a long answer, by its number from 1. */
+function partOf(run: DelegatedRun, number: number): DelegateToolResult {
+	if (!run.finished) return text(`${run.id} has no answer yet, so no parts.`, true);
+	const long = longAnswers.get(run);
+	if (!long?.parts[number - 1]) return text(`The answer of ${run.id} ${long ? `has ${long.parts.length} parts` : "is in one piece: `check` gives it whole"}. There is no part ${number}.`, true);
+	long.given.add(number - 1);
+	return text(`${run.id} (${run.who}) · ${partHead(long.parts, number - 1)}\n\n${long.parts[number - 1]!.text.trimEnd()}\n\n${partsNote(long.parts, long.given, run.id)}`);
+}
 
 function offerOf(port: PodaAgentPort, harness: string): readonly string[] {
 	try {
@@ -2864,7 +2890,10 @@ async function controlRuns(action: string, input: Record<string, unknown>, optio
 	if (testRun) return controlTest(action, options, control);
 	if (action === "list") return text(runList(options));
 	if (action === "wait" && isEmpty(input.run)) return waitAny(options, control);
-	const run = options.runs?.get(id);
+	// `work-1-ab12cd#2`: the second part of a long answer. The first one is the answer as it was given.
+	const part = action === "stop" ? null : /^(.+)#(\d{1,4})$/.exec(id);
+	const run = options.runs?.get(part?.[1] ?? id);
+	if (run && part && Number(part[2]) !== 1) return partOf(run, Number(part[2]));
 	if (!run) return text(`${id ? `There is no run ${id} in this turn` : `\`${action}\` needs \`run\``}. An agent ends with the turn that started it.\n${runList(options)}`, true);
 	// One that the user stopped is told whole, whatever the orchestrator asks of it.
 	if (action === "check" && !(run.finished && run.stoppedByUser)) {
@@ -4253,11 +4282,11 @@ async function runAgent(params: {
 	let partial = "";
 	run.explain = (known, late) => {
 		const left = redactSecretsInText(late?.partial?.trim() || partial);
-		if (run.stoppedByUser) return text(`${late ? headOf(late) : head}\n\n${USER_STOP}${writesNote(run)}\n\n${left ? `What it had written:\n${left}` : "It left no answer."}`);
-		if (known === "finished") return late ? text(`${headOf(late)}\n\n${redactSecretsInText(late.text)}`, !late.ok) : text(`${head}\n\nIt ended by itself, but its answer could not be read.${partial ? `\n\nWhat it had written:\n${partial}` : ""}`, true);
+		if (run.stoppedByUser) return runText(run, `${late ? headOf(late) : head}\n\n${USER_STOP}${writesNote(run)}`, left ? `What it had written:\n${left}` : "It left no answer.");
+		if (known === "finished") return late ? runText(run, headOf(late), redactSecretsInText(late.text), "", !late.ok) : runText(run, head, `It ended by itself, but its answer could not be read.${partial ? `\n\nWhat it had written:\n${partial}` : ""}`, "", true);
 		const why = run.stopping === "budget" ? `Budget limit reached (${params.maxSeconds}s): ` : "";
 		const what = known === "unconfirmed" ? `its stop could not be confirmed. It may still be working and spending: \`stop\` ${run.id} tries again.` : run.stopping === "budget" ? "delegation cancelled." : "It was stopped before it finished.";
-		return text(`${head}\n\n${why}${what}${writesNote(run)}\n\n${partial ? `What it had written:\n${partial}` : "It left no answer."}`, true);
+		return runText(run, `${head}\n\n${why}${what}${writesNote(run)}`, partial ? `What it had written:\n${partial}` : "It left no answer.", "", true);
 	};
 	try {
 		const rawReply = await call.done;
@@ -4500,7 +4529,7 @@ PODA: ${limitNote}.`;
 			const extra = `${warnings.map((line) => `\n${line}`).join("")}${closingNote()}`;
 			return extra ? { ...explained, content: explained.content.map((part, index) => (index === 0 ? { ...part, text: `${part.text}${extra}` } : part)) } : explained;
 		}
-		return text(`${head}\n\n${reply.text}${closingNote()}`, !reply.ok);
+		return runText(run, head, reply.text, closingNote(), !reply.ok);
 	} catch (err) {
 		if (run.stopping) run.outcome ??= "unconfirmed";
 		// It started and may have written before it failed: a correction of this turn must still see it among the writers.
