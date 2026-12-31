@@ -5,10 +5,11 @@
  * `idu_do` alone, without the user's instructions, skills, plugins or MCP servers, is here. The CLI keeps its own system prompt, which
  * says nothing about the user.
  */
-import { existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { getIduHome } from "../../config-defaults.js";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { formatModelForOpenCode } from "../../effort.js";
 import type { ReasoningEffort } from "../../types.js";
 import { PODA_PARENT_ENV, parentEnvNote } from "./parent-env.js";
@@ -134,9 +135,20 @@ function removeEntryIfExists(targetPath: string): void {
 	}
 }
 
+/** Whether they are already the same thing on disk. Made again, a link is missing for a moment, and another turn of that CLI may be reading it. */
+function sameEntry(source: string, target: string): boolean {
+	try {
+		const [one, two] = [statSync(source, { bigint: true }), statSync(target, { bigint: true })];
+		return one.ino !== 0n && one.ino === two.ino && one.dev === two.dev;
+	} catch {
+		return false;
+	}
+}
+
 /** Link a credential directory without copying or reading its contents (Windows junction / POSIX symlink). */
 export function linkDirWithoutReading(sourceDir: string, targetDir: string): boolean {
 	if (!existsSync(sourceDir)) return false;
+	if (sameEntry(sourceDir, targetDir)) return true;
 	removeEntryIfExists(targetDir);
 	try {
 		symlinkSync(sourceDir, targetDir, process.platform === "win32" ? "junction" : "dir");
@@ -149,6 +161,7 @@ export function linkDirWithoutReading(sourceDir: string, targetDir: string): boo
 /** Link a single credential file without reading or copying secret bytes (symlink first, hardlink fallback on Windows). */
 export function linkFileWithoutReading(sourceFile: string, targetFile: string): boolean {
 	if (!existsSync(sourceFile)) return false;
+	if (sameEntry(sourceFile, targetFile)) return true;
 	removeEntryIfExists(targetFile);
 	try {
 		symlinkSync(sourceFile, targetFile, "file");
@@ -161,6 +174,42 @@ export function linkFileWithoutReading(sourceFile: string, targetFile: string): 
 			return false;
 		}
 	}
+}
+
+const HOLDS_MAX_ENTRIES = 20_000;
+/** Whether a CLI kept a session there, by a file or folder named after it. Links are not entered: the user's logins are behind them. */
+function holdsSession(dir: string, sessionId: string): boolean {
+	const pending = [dir];
+	for (let seen = 0; pending.length > 0; ) {
+		let entries;
+		try {
+			entries = readdirSync(pending.pop()!, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (entry.name.includes(sessionId)) return true;
+			if (++seen > HOLDS_MAX_ENTRIES) return false;
+			if (entry.isDirectory() && !entry.isSymbolicLink()) pending.push(join(entry.parentPath, entry.name));
+		}
+	}
+	return false;
+}
+
+/**
+ * The folder of a CLI that reads from a file in it which project its `idu_do` serves: one for each project. With a single one for all,
+ * two screens that sent at the same time wrote the same file, and the turn of one could work in the folder of the other. A conversation
+ * begun when there was only that one goes on there, where its CLI kept it.
+ */
+export function projectFolder(base: string, name: string, params: Pick<CleanRecipeParams, "policy" | "sessionId">): string {
+	const shared = join(base, name);
+	if (!params.policy.PODA_DO_CWD) return shared;
+	const project = resolve(params.policy.PODA_DO_CWD);
+	const own = join(base, `${name}-${createHash("sha256").update(process.platform === "win32" ? project.toLowerCase() : project).digest("hex").slice(0, 12)}`);
+	const resumed = params.sessionId?.trim();
+	if (!resumed || !existsSync(shared) || (existsSync(own) && holdsSession(own, resumed))) return own;
+	// Not found by its name in any of them: before this project had its own, it can only be in the shared one.
+	return holdsSession(shared, resumed) || !existsSync(own) ? shared : own;
 }
 
 function mkTmpCleanup(prefix: string): { root: string; cleanup(): void } {
@@ -254,7 +303,7 @@ export function mcodeCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	const home = params.userHome ?? homedir();
 	const base = runtimeBaseRoot(params.cwdRoot);
 	const cwd = cleanWorkingFolder("mcode", params.cwdRoot);
-	const dataDir = join(base, "home-mcode");
+	const dataDir = projectFolder(base, "home-mcode", params);
 	mkdirSync(dataDir, { recursive: true });
 	linkDirWithoutReading(join(home, ".minimax", "auth"), join(dataDir, "auth"));
 	const { root, cleanup } = mkTmpCleanup("poda-mcode-");
@@ -393,11 +442,11 @@ export function antigravityCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	const cwd = cleanWorkingFolder("antigravity", params.cwdRoot);
 	const geminiDir = join(base, "home-agy-gemini");
 	mkdirSync(geminiDir, { recursive: true });
-	for (const stale of ["GEMINI.md", "skills", "rules", "hooks.json", "settings.json", "antigravity", "antigravity-cli", "antigravity-unified-session", "oauth_creds.json", "google_accounts.json"]) {
+	for (const stale of ["GEMINI.md", "skills", "rules", "hooks.json", "settings.json", "antigravity", "antigravity-cli"]) {
 		removeEntryIfExists(join(geminiDir, stale));
 	}
 	for (const authFile of ["antigravity-unified-session", "oauth_creds.json", "google_accounts.json"]) {
-		linkFileWithoutReading(join(home, ".gemini", authFile), join(geminiDir, authFile));
+		if (!linkFileWithoutReading(join(home, ".gemini", authFile), join(geminiDir, authFile))) removeEntryIfExists(join(geminiDir, authFile));
 	}
 	// agy cannot be opened without its own tools. The ones that act or start agents are denied before they run, and the refusal says
 	// what to use: without it, asked for "an agent", agy starts one of its own (measured with agy 1.6.4). It costs no text in the prompt.
@@ -462,7 +511,7 @@ export function kimiCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	const home = params.userHome ?? homedir();
 	const base = runtimeBaseRoot(params.cwdRoot);
 	const cwd = cleanWorkingFolder("kimi", params.cwdRoot);
-	const kimiHome = join(base, "home-kimi");
+	const kimiHome = projectFolder(base, "home-kimi", params);
 	const skillsDir = join(base, "empty-skills-kimi");
 	mkdirSync(kimiHome, { recursive: true });
 	mkdirSync(skillsDir, { recursive: true });
@@ -521,9 +570,11 @@ export function qwenCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	const home = params.userHome ?? homedir();
 	const base = runtimeBaseRoot(params.cwdRoot);
 	const cwd = cleanWorkingFolder("qwen", params.cwdRoot);
-	const qwenHome = join(base, "home-qwen");
+	// Its conversations are not in its home but in the runtime folder: an old one goes on from any home. Its memories are there too, and
+	// those of one project are not for another.
+	const qwenHome = projectFolder(base, "home-qwen", { policy: params.policy, sessionId: null });
 	const qwenDir = join(qwenHome, ".qwen");
-	const runtimeDir = join(base, "runtime-qwen");
+	const runtimeDir = projectFolder(base, "runtime-qwen", params);
 	mkdirSync(qwenDir, { recursive: true });
 	mkdirSync(runtimeDir, { recursive: true });
 	for (const stale of ["commands", "memory.md", "skills", "extensions"]) removeEntryIfExists(join(qwenDir, stale));
