@@ -84,6 +84,7 @@ No puede impedir lo que una CLI haga con sus propias herramientas de red. Si una
 
 ## Si algo falla
 
+- **Un informe muy largo:** el orquestador lo recibe por partes y cada una le dice cuáles no ha pedido todavía. Si concluye antes de tiempo, dile que lea las que faltan en ese mismo turno. El registro completo queda siempre en el archivo del agente.
 - **Un agente no arranca:** `/agentes` → **Probar agente** dice por qué. `idu-pi doctor` revisa la instalación.
 - **OpenCode contesta error a todo:** cierra PODA y ejecuta `opencode service stop`.
 - **Tras actualizar PODA:** reiníciala; una ventana abierta sigue con la versión anterior.
