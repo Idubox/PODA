@@ -51,14 +51,19 @@ function provedBy(stages: ReturnType<typeof runStages>, run: PodaDelegationRecor
 	return !stage?.verified ? null : stage.label === "verificado (auditado)" ? "audit" : "tests";
 }
 
-function summarize(id: string, records: readonly PodaDelegationRecord[], history: readonly PodaDelegationRecord[]): TaskSummary {
+/** What the whole history says of each run. It goes through all of it: once for a screen, not once for each task. */
+interface Judged {
+	readonly defects: ReturnType<typeof defectsByRun>;
+	readonly stages: ReturnType<typeof runStages>;
+}
+const judge = (history: readonly PodaDelegationRecord[]): Judged => ({ defects: defectsByRun(history), stages: runStages(history) });
+
+function summarize(id: string, records: readonly PodaDelegationRecord[], history: readonly PodaDelegationRecord[], { defects, stages }: Judged): TaskSummary {
 	const turns = records.filter((record) => record.kind === "turn");
 	const runs = records.filter((record) => record.kind === "run" && outcomeOf(record) !== "not_started");
 	const last = turns[turns.length - 1];
 	const state: TaskState = !last?.turn || last.turn.unfinished === "working" ? "open" : last.turn.cancelled ? "cancelled" : last.turn.ok ? "finished" : "failed";
 
-	const defects = defectsByRun(history);
-	const stages = runStages(history);
 	const wrote = runs.filter((run) => run.wrote === true && (run.changed?.length ?? 0) > 0);
 	const edits = records.filter((record) => record.kind === "direct" && (record.direct === "edit" || record.direct === "undo") && record.ok !== false);
 	const problems = wrote.reduce((sum, run) => sum + (defects.get(run.runId ?? "") ?? 0), 0) + records.reduce((sum, record) => sum + (record.orchestrator ?? 0), 0);
@@ -131,7 +136,7 @@ function summarize(id: string, records: readonly PodaDelegationRecord[], history
 }
 
 /** The last tasks, newest first. A turn that only wrote what PODA predicted is no task yet. */
-export function recentTasks(history: readonly PodaDelegationRecord[], limit = RECENT): TaskSummary[] {
+export function recentTasks(history: readonly PodaDelegationRecord[], limit = RECENT, judged: Judged = judge(history)): TaskSummary[] {
 	const tasks = tasksOf(history);
 	const last = new Map<string, number>();
 	history.forEach((record, index) => {
@@ -139,7 +144,7 @@ export function recentTasks(history: readonly PodaDelegationRecord[], limit = RE
 		const id = tasks.get(record.parent) ?? record.parent;
 		last.set(id, index);
 	});
-	return [...last].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([id]) => summarize(id, recordsOfTask(history, id), history));
+	return [...last].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([id]) => summarize(id, recordsOfTask(history, id), history, judged));
 }
 
 function resultText(task: TaskSummary): string {
@@ -319,11 +324,11 @@ export function tasksSummary(history: readonly PodaDelegationRecord[], nowMs: nu
 
 /** Everything about one of the recent tasks: `which` is its number in the list. */
 export function taskDetail(history: readonly PodaDelegationRecord[], which: number, book: PriceBook = sharedPriceBook()): string | null {
-	const task = recentTasks(history)[which - 1];
+	const judged = judge(history);
+	const task = recentTasks(history, RECENT, judged)[which - 1];
 	if (!task) return null;
 	const cost = costBreakdown(task.records, history, book);
-	const defects = defectsByRun(history);
-	const stages = runStages(history);
+	const { defects, stages } = judged;
 	const links = task.records.flatMap((record) => (record.kind === "turn" && record.link ? [{ continuation: "continuación", correction: "corrección tuya", retry: "reintento" }[record.link.kind]] : []));
 	const jobs = costParts(task.records, history, book).filter((part) => part.record.kind === "run");
 	const lines = jobs.slice(0, MAX_JOBS).map((part) => {
