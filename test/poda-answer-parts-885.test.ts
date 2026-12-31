@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { PodaAgentPort } from "../src/poda/terminal/agents.js";
-import { splitAnswer } from "../src/poda/terminal/answer-parts.js";
+import { cutText, partsNote, splitAnswer } from "../src/poda/terminal/answer-parts.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 
 const report = (sections: number, lines: number): string => Array.from({ length: sections }, (_, s) => `## Sección ${s + 1}\n${Array.from({ length: lines }, (_, l) => `s${s + 1} l${l + 1}: ${"dato ".repeat(12)}`).join("\n")}`).join("\n\n");
@@ -37,6 +37,27 @@ test("885 parts: together they are exactly the answer, none is longer than its r
 	const parts = splitAnswer(report(9, 40), 9_000);
 	assert.ok(parts.length > 2 && parts.every((part) => part.text.startsWith("## Sección")));
 	assert.deepEqual(parts.flatMap((part) => part.titles), Array.from({ length: 9 }, (_, s) => `Sección ${s + 1}`));
+});
+
+test("885 parts: the list of what is left stays small with any number of parts, and still says all of them", () => {
+	const parts = splitAnswer(report(400, 12), 2_000);
+	assert.ok(parts.length > 100);
+	const note = partsNote(parts, new Set([0, 5]), "work-1-aaaaaa");
+	assert.ok(note.length < 4_000, String(note.length));
+	assert.match(note, new RegExp(`parts 2-5: lines [^]*parts 7-${parts.length}: lines \\d+-${parts.at(-1)!.to}\\n[^]*#2" gives that part`));
+	assert.equal(cutText("abc😀", 4), "abc");
+	assert.equal(cutText("abc😀", 5), "abc😀");
+});
+
+test("885 parts: what PODA says of a run is never cut, however many parts there are", async (t) => {
+	const call = lab(t, report(600, 90));
+	const first = await call({ need: "revisa todo el módulo", agent: "consult-1" });
+	assert.ok(first.text.length <= 45_000);
+	assert.doesNotMatch(first.text, /\[cut: /);
+	const id = /`run` "(consult-1-[0-9a-f]{6})#2"/.exec(first.text)![1]!;
+	await call({ action: "check", run: `${id}#2` });
+	const again = await call({ action: "check", run: `${id}#1` });
+	assert.match(again.text, /part 1 of \d+[^]*#3" gives that part/, "the first one again says what is left by now");
 });
 
 test("885 parts: a long report is given whole in parts, and each says what is still unread", async (t) => {

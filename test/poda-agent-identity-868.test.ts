@@ -683,7 +683,9 @@ test("872 C: a long test returns a background notice, is collected once, blocks 
 	const blockedAgent = await callDelegateTool({ need: "escribe algo", agent: "work-1" }, options);
 	assert.equal(blockedAgent.isError, true);
 	assert.match(say(blockedAgent), /test is running/i);
-	const waited = await callDelegateTool({ action: "wait", run: "test" }, options);
+	// A slow machine takes longer than one wait to start it: then it says that it goes on, and it is waited for again.
+	let waited = await callDelegateTool({ action: "wait", run: "test" }, options);
+	for (let again = 0; again < 4 && /sigue en marcha/.test(say(waited)); again++) waited = await callDelegateTool({ action: "wait", run: "test" }, options);
 	assert.equal(waited.isError, undefined, say(waited));
 	assert.match(say(waited), /test slow: passed/);
 	const ledgerTests = () => records.filter((entry) => entry.kind === "direct" && entry.direct === "test");

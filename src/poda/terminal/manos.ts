@@ -614,7 +614,7 @@ function hasUncommitted(workingDir: string, rel: string): boolean {
 
 function recordDirect(
 	options: PodaDirectOptions,
-	fields: { readonly direct: "edit" | "undo" | "test"; readonly ok?: boolean; readonly file?: string; readonly dirty?: boolean; readonly testName?: string; readonly durationMs?: number },
+	fields: { readonly direct: "edit" | "undo" | "test"; readonly ok?: boolean; readonly file?: string; readonly dirty?: boolean; /** What it left in the file; null when it left none. */ readonly content?: Buffer | null; readonly testName?: string; readonly durationMs?: number },
 ): void {
 	try {
 		options.ledger?.record({
@@ -632,7 +632,7 @@ function recordDirect(
 			// The record is one for all the projects, and two may have a file of the same name.
 			project: projectKey(options.workingDir),
 			...(fields.ok !== undefined ? { ok: fields.ok } : {}),
-			...(fields.file ? { file: fields.file, changed: [fields.file], wrote: true, ...(fields.dirty ? { dirty: [fields.file] } : {}) } : {}),
+			...(fields.file ? { file: fields.file, changed: [fields.file], wrote: true, ...(fields.dirty ? { dirty: [fields.file] } : {}), ...(fields.content !== undefined ? { fileHashes: { [fields.file]: hashTaskContent(fields.content) } } : {}) } : {}),
 			...(fields.testName ? { testName: fields.testName } : {}),
 			...(fields.durationMs !== undefined ? { durationMs: fields.durationMs } : {}),
 		});
@@ -832,13 +832,13 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 		if (targetMatches(target, afterRaw) === true) {
 			// The write threw after replacing the file: the edit did happen and undo must know it.
 			state.history.push({ target, rel, before: beforeRaw, after: afterRaw });
-			recordDirect(options, { direct: "edit", ok: true, file: rel, ...(state.dirty.get(rel) ? { dirty: true } : {}) });
+			recordDirect(options, { direct: "edit", ok: true, file: rel, content: afterRaw, ...(state.dirty.get(rel) ? { dirty: true } : {}) });
 			return okay(`${editedLine(rel, textBefore, old, replacement)}${warning}`);
 		}
 		return fail(`Could not write ${rel}: ${reason}. The file could not be read or is neither as before nor as expected: read ${rel} before continuing.`, "uncertain");
 	}
 	state.history.push({ target, rel, before: beforeRaw, after: afterRaw });
-	recordDirect(options, { direct: "edit", ok: true, file: rel, ...(state.dirty.get(rel) ? { dirty: true } : {}) });
+	recordDirect(options, { direct: "edit", ok: true, file: rel, content: afterRaw, ...(state.dirty.get(rel) ? { dirty: true } : {}) });
 	const warning = basename(rel).toLowerCase() === "package.json" ? "\nNote: package.json changed; /pruebas approvals of its scripts may need approving again." : "";
 	return okay(`${editedLine(rel, textBefore, old, replacement)}${warning}`);
 }
@@ -878,13 +878,13 @@ function directUndo(options: PodaDirectOptions, beforeEffect?: ManosBeforeEffect
 		if (targetMatches(target, last.before) === true) {
 			// The unlink or write threw after changing the file: the undo did happen.
 			state.history.pop();
-			recordDirect(options, { direct: "undo", ok: true, file: last.rel });
+			recordDirect(options, { direct: "undo", ok: true, file: last.rel, content: last.before });
 			return okay(`undid the direct edit of ${last.rel}${last.before === null ? " (file removed)" : ""}`);
 		}
 		return fail(`Could not undo ${last.rel}: ${reason}. The file could not be read or is neither as before nor as expected: read ${last.rel} before continuing.`, "uncertain");
 	}
 	state.history.pop();
-	recordDirect(options, { direct: "undo", ok: true, file: last.rel });
+	recordDirect(options, { direct: "undo", ok: true, file: last.rel, content: last.before });
 	return okay(`undid the direct edit of ${last.rel}${last.before === null ? " (file removed)" : ""}`);
 }
 

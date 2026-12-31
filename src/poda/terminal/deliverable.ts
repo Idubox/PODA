@@ -32,15 +32,28 @@ const STARTED = [
 	/(?<![\p{L}])(?:sigue|siguen|está|están)(?: aún| todavía)? (?:en marcha|en curso|en ejecución|trabajando|corriendo)(?![\p{L}])/iu,
 ];
 
-/** It waits for whoever reads it: that is an answer. */
-const FOR_THE_READER = /\b(?:for|on|until|once|when|after) (?:your?|the user)\b|(?<![\p{L}])(?:tu|tus|usted|usuario|me (?:confirmes|digas|respondas|indiques)|confirmes|decidas|respondas)(?![\p{L}])/iu;
+/**
+ * It waits for whoever reads it: that is an answer. Also when it waits for a permission, whoever gives it, and for what `tú` may do, by how
+ * the verb ends: some waits for something else are then left as an answer, as before.
+ */
+const FOR_THE_READER = /\b(?:for|on|until|once|when|after|from|by) (?:your?|the user)\b|\b(?:approval|permission|confirmation|go-ahead)\b|(?<![\p{L}])(?:tu|tus|usted|usuario|aprobación|autorización|permiso|confirmación|(?:que|cuando) (?:me |lo |la )?\p{L}{3,}[ae]s|me (?:confirmes|digas|respondas|indiques)|confirmes|decidas|respondas)(?![\p{L}])/iu;
+
+/** What may go before the wait in its own sentence. Anything else there may be what was found. */
+const FILLER = /^(?:ok(?:ay)?|now|for now|so|then|meanwhile|entendido|vale|ahora|por ahora|de momento|mientras tanto|entonces|así que)$/i;
 
 /** Whether the whole answer only says that it waits for something else. */
 export function onlyWaits(answer: string): boolean {
 	const text = answer.trim();
 	if (text === "" || text.length > LONGEST || text.includes("?") || text.includes("```")) return false;
 	const sentences = text.split(/(?<=[.!…;])\s+|\r?\n+/).map((one) => one.replace(/^[\s>*#_-]+|[\s*_]+$/g, "")).filter(Boolean);
-	const waits = (one: string): boolean => WAITS.some((rule) => rule.test(one)) && !FOR_THE_READER.test(one);
+	const waits = (one: string): boolean =>
+		!FOR_THE_READER.test(one) &&
+		WAITS.some((rule) => {
+			const found = rule.exec(one);
+			if (!found) return false;
+			const before = one.slice(0, found.index).replace(/[\s,;:—-]+(?:and|y|so)?[\s,;:—-]*$/i, "").trim();
+			return before === "" || FILLER.test(before) || [...STARTED, ...WAITS].some((other) => other.test(before));
+		});
 	return sentences.some(waits) && sentences.every((one) => waits(one) || STARTED.some((rule) => rule.test(one)));
 }
 

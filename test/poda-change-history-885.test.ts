@@ -52,6 +52,25 @@ test("885 history: only a review that ended and saw it all found nothing", () =>
 	assert.match(of({ verdict: "blocked" }), /could not see the changes/);
 });
 
+test("885 history: nothing is said to be right of a content, a file or a project that was not the one seen", () => {
+	const of = (...more: PodaDelegationRecord[]): string => historyText({ file: "src/a.ts", history: [wrote("10:00", "IDU-1", "h1"), ...more], project: "p1", tasks: [], now: "h1" });
+	assert.match(of(checked("10:10", true, "h1", { project: undefined }), audit("10:20", "IDU-2", "h1", { project: undefined, verdict: "clean", clean: true })), /no review or test of it is on record/, "it may be of another project");
+	const clean = { reviewed: ["IDU-1"], verdict: "clean", clean: true } as const;
+	assert.match(of(audit("10:20", "IDU-2", "h1", { ...clean, evidence: { files: ["src/b.ts"], coverage: "full", hashes: { "src/b.ts": "b1" } } as unknown as PodaDelegationRecord["evidence"] })), /found nothing; PODA did not give it this file/);
+	assert.match(of(audit("10:20", "IDU-2", "h1", { ...clean, evidence: undefined })), /found nothing; which content it read is not known/);
+	// The problems of a review go with the work that they are of.
+	const several = { reviewed: ["IDU-1", "IDU-9"], verdict: "defects", defects: 2 } as const;
+	assert.match(of(audit("10:20", "IDU-2", "h1", { ...several, attributed: { "IDU-9": 2 } })), /found 2 problems in other work, and none put down to this$/m);
+	assert.match(of(audit("10:20", "IDU-2", "h1", { ...several, defects: undefined, unattributed: 1 })), /found 1 problem that it did not put down to any agent's work$/m);
+	// Another test that passes does not hide the one that fails.
+	const tests = of(checked("10:10", false, "h1"), checked("10:20", true, "h1", { testName: "test:unit" }));
+	assert.match(tests, /test \(whole project\) failed\n[^]*test:unit \(whole project\) passed$/m);
+	assert.doesNotMatch(of(checked("10:10", false, "h1"), checked("10:20", true, "h1")), /failed/, "the same one passed later");
+	// A change without its content on record: what a test saw cannot be said to be that.
+	const edited = record("11:00", { kind: "direct", direct: "edit", slot: null, ok: true, file: "src/a.ts", changed: ["src/a.ts"], wrote: true });
+	assert.match(of(edited, checked("11:10", true, "h2")), /passed; which content this left is not on record/);
+});
+
 test("885 history: another project is not this one, and a record that does not say which is only counted", () => {
 	const history = [wrote("10:00", "IDU-1", "h1", { project: "p2" }), wrote("10:30", "IDU-2", "h1", { project: undefined }), record("10:40", { kind: "direct", direct: "hit", file: "src/a.ts", ok: true }), record("10:50", { kind: "direct", direct: "edit", file: "src/a.ts", ok: false })];
 	assert.deepEqual(changesOf(history, "./src/a.ts", "p1"), { own: [], unsure: 1 });
@@ -67,6 +86,7 @@ test("885 history: a declaration goes up to the next one, and `@history` is what
 	assert.deepEqual(declarationLines("a.ts", text, "three"), { names: ["one", "two"] });
 	assert.deepEqual(historyRequest("src/a.ts@history?one"), { file: "src/a.ts", symbol: "one" });
 	assert.deepEqual(historyRequest("src/a.ts@history"), { file: "src/a.ts", symbol: null });
+	assert.deepEqual(historyRequest("guia.md@history?Uso de @history"), { file: "guia.md", symbol: "Uso de @history" });
 	assert.equal(historyRequest("src/a.ts"), null);
 });
 
@@ -106,7 +126,10 @@ test("885 history: `look` gives it, git says of which commit each line is, and a
 	// What the orchestrator edits says of which project it is, and shows.
 	assert.equal((await callDelegateTool({ action: "edit", edit: { file: "src/a.ts", old: "two = 2", new: "two = 22" } }, options)).isError, undefined);
 	assert.equal(records.at(-1)!.project, projectKey(dir));
-	assert.match((await look("src/a.ts@history")).text, /2 recorded changes[^]*the orchestrator edited it/);
+	assert.match((await look("src/a.ts@history")).text, /2 recorded changes[^]*now as the newest one left it[^]*the orchestrator edited it/);
+	if (process.platform === "win32") assert.match((await look("SRC/A.ts@history")).text, /2 recorded changes[^]*first: one and two/, "git is asked with the capitals of the disk");
+	writeFileSync(join(dir, "src/a.ts"), "export const two = 3;\n");
+	assert.match((await look("src/a.ts@history")).text, /has changed since the newest one/, "by hand, after an edit of the orchestrator");
 	// One that is really called like that is a file.
 	writeFileSync(join(dir, "nota@history"), "hola\n");
 	assert.match((await look("nota@history")).text, /hola/);

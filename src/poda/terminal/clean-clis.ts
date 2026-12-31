@@ -154,7 +154,8 @@ export function linkDirWithoutReading(sourceDir: string, targetDir: string): boo
 		symlinkSync(sourceDir, targetDir, process.platform === "win32" ? "junction" : "dir");
 		return true;
 	} catch {
-		return false;
+		// Another turn that opened at the same time may have made it first.
+		return sameEntry(sourceDir, targetDir);
 	}
 }
 
@@ -171,14 +172,17 @@ export function linkFileWithoutReading(sourceFile: string, targetFile: string): 
 			linkSync(sourceFile, targetFile);
 			return true;
 		} catch {
-			return false;
+			return sameEntry(sourceFile, targetFile);
 		}
 	}
 }
 
 const HOLDS_MAX_ENTRIES = 20_000;
-/** Whether a CLI kept a session there, by a file or folder named after it. Links are not entered: the user's logins are behind them. */
-function holdsSession(dir: string, sessionId: string): boolean {
+/**
+ * Whether a CLI kept a session there, by a file or folder named after it; null when there was too much to look at all of it. Links are not
+ * entered: the user's logins are behind them.
+ */
+function holdsSession(dir: string, sessionId: string): boolean | null {
 	const pending = [dir];
 	for (let seen = 0; pending.length > 0; ) {
 		let entries;
@@ -189,7 +193,7 @@ function holdsSession(dir: string, sessionId: string): boolean {
 		}
 		for (const entry of entries) {
 			if (entry.name.includes(sessionId)) return true;
-			if (++seen > HOLDS_MAX_ENTRIES) return false;
+			if (++seen > HOLDS_MAX_ENTRIES) return null;
 			if (entry.isDirectory() && !entry.isSymbolicLink()) pending.push(join(entry.parentPath, entry.name));
 		}
 	}
@@ -208,8 +212,9 @@ export function projectFolder(base: string, name: string, params: Pick<CleanReci
 	const own = join(base, `${name}-${createHash("sha256").update(process.platform === "win32" ? project.toLowerCase() : project).digest("hex").slice(0, 12)}`);
 	const resumed = params.sessionId?.trim();
 	if (!resumed || !existsSync(shared) || (existsSync(own) && holdsSession(own, resumed))) return own;
-	// Not found by its name in any of them: before this project had its own, it can only be in the shared one.
-	return holdsSession(shared, resumed) || !existsSync(own) ? shared : own;
+	// Not found by its name in any of them: before this project had its own, it can only be in the shared one. Nor is it said not to be
+	// there when it was not looked at whole.
+	return holdsSession(shared, resumed) !== false || !existsSync(own) ? shared : own;
 }
 
 function mkTmpCleanup(prefix: string): { root: string; cleanup(): void } {

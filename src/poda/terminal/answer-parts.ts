@@ -17,7 +17,12 @@ export interface AnswerPart {
 
 const TITLE = /^\s{0,3}(?:#{1,4}\s+\S|\*\*[^*]+\*\*:?\s*$)/;
 const MAX_TITLES = 6;
+/** What the list of the parts that are left may take. */
+export const PARTS_NOTE_CHARS = 3_500;
 const MAX_TITLE_CHARS = 70;
+
+/** The first `max` characters, without half of a pair at the end. */
+export const cutText = (text: string, max: number): string => text.slice(0, /[\uD800-\uDBFF]/.test(text[max - 1] ?? "") && text.length > max ? max - 1 : max);
 
 /** Where to end a part that starts at `at`: before a title, or a blank line, or a line, the last one that leaves it reasonably full. */
 function endOf(whole: string, at: number, room: number): number {
@@ -45,7 +50,7 @@ export function splitAnswer(whole: string, room: number): AnswerPart[] {
 		const end = endOf(whole, at, Math.max(2, room));
 		const text = whole.slice(at, end);
 		const breaks = text.split("\n").length - 1;
-		const titles = text.split("\n").filter((one) => TITLE.test(one)).map((one) => one.replace(/^[\s#*]+|[\s*:]+$/g, "").slice(0, MAX_TITLE_CHARS));
+		const titles = text.split("\n").filter((one) => TITLE.test(one)).map((one) => one.replace(/^[\s#*]+|[\s*:]+$/g, "")).map((one) => cutText(one, MAX_TITLE_CHARS));
 		parts.push({ text, from: line, to: line + breaks - (text.endsWith("\n") && breaks > 0 ? 1 : 0), titles });
 		line += breaks;
 		at = end;
@@ -53,15 +58,33 @@ export function splitAnswer(whole: string, room: number): AnswerPart[] {
 	return parts;
 }
 
-/** What the other parts have and how to ask for them. `given`: the ones already handed over, by their index. */
-export function partsNote(parts: readonly AnswerPart[], given: ReadonlySet<number>, runId: string): string {
+/**
+ * What the other parts have and how to ask for them, in at most `room` characters: the titles go first, and then the lines of each one.
+ * `given`: the ones already handed over, by their index.
+ */
+export function partsNote(parts: readonly AnswerPart[], given: ReadonlySet<number>, runId: string, room = PARTS_NOTE_CHARS): string {
 	const left = parts.flatMap((part, index) => (given.has(index) ? [] : [{ part, index }]));
 	if (left.length === 0) return `[All ${parts.length} parts of this answer were given.]`;
-	const lines = left.map(({ part, index }) => {
-		const titles = part.titles.slice(0, MAX_TITLES).join("; ");
-		return `part ${index + 1}: lines ${part.from}-${part.to}${titles ? ` · ${titles}${part.titles.length > MAX_TITLES ? "; …" : ""}` : ""}`;
-	});
-	return `[Not given yet, so what you conclude does not cover it:\n${lines.join("\n")}\n\`check\` with \`run\` "${runId}#${left[0]!.index + 1}" gives that part, only during this turn.]`;
+	const say = (titled: boolean): string =>
+		left
+			.map(({ part, index }) => {
+				const titles = titled ? part.titles.slice(0, MAX_TITLES).join("; ") : "";
+				return `part ${index + 1}: lines ${part.from}-${part.to}${titles ? ` · ${titles}${part.titles.length > MAX_TITLES ? "; …" : ""}` : ""}`;
+			})
+			.join("\n");
+	let lines = say(true);
+	if (lines.length > room) lines = say(false);
+	if (lines.length > room) {
+		// Together, the ones that follow one another.
+		const groups: { from: number; to: number }[] = [];
+		for (const { index } of left) {
+			const last = groups.at(-1);
+			if (last && last.to === index - 1) last.to = index;
+			else groups.push({ from: index, to: index });
+		}
+		lines = cutText(groups.map(({ from, to }) => `parts ${from + 1}-${to + 1}: lines ${parts[from]!.from}-${parts[to]!.to}`).join("\n"), room);
+	}
+	return `[Not given yet, so what you conclude does not cover it:\n${lines}\n\`check\` with \`run\` "${runId}#${left[0]!.index + 1}" gives that part, only during this turn.]`;
 }
 
 export const partHead = (parts: readonly AnswerPart[], index: number): string => `part ${index + 1} of ${parts.length}, lines ${parts[index]!.from}-${parts[index]!.to} of ${parts.at(-1)!.to}`;
