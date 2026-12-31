@@ -13,11 +13,12 @@ const RECENT = 6;
 const MAX_JOBS = 12;
 
 const FUNCTIONS: Readonly<Record<CostFunction, string>> = { orchestrator: "Orquestador", explore: "Exploración", design: "Diseño", arch: "Arquitectura", work: "Implementación", audit: "Auditorías", other: "Otros agentes", aux: "Auxiliares" };
-const REASONS: Readonly<Record<RecoveryReason, string>> = { failed: "fallidos", retry: "reintentos", correction: "correcciones" };
+const REASONS: Readonly<Record<RecoveryReason, string>> = { failed: "fallidos", retry: "reintentos", correction: "correcciones tuyas" };
 const OUTCOMES: Readonly<Record<PodaRunOutcome, string>> = { finished: "terminó", incomplete: "a medias", failed: "falló", stopped: "detenido", not_started: "no arrancó", unknown: "final sin saberse" };
 const LEGEND = [
 	"≥ mínimo conocido, falta algo · ~ incluye estimación · sin signo, informado por la CLI · — sin dato",
-	"leída, escrita: caché · % tok.: nuevos y escrita · bloqueó: el orquestador solo esperaba eso",
+	"entrada: sin caché · leída, escrita: caché · % trab.: tokens de trabajo (entrada, escrita y salida)",
+	"n: trabajos · bloqueó: el orquestador solo esperaba eso",
 ];
 
 // ------------------------------------------------------------ a task and how sure its result is
@@ -53,7 +54,7 @@ function summarize(id: string, records: readonly PodaDelegationRecord[], history
 	const defects = defectsByRun(history);
 	const verified = verifiedRuns(history);
 	const wrote = runs.filter((run) => run.wrote === true && (run.changed?.length ?? 0) > 0);
-	const edits = records.filter((record) => record.kind === "direct" && record.direct === "edit" && record.ok !== false);
+	const edits = records.filter((record) => record.kind === "direct" && (record.direct === "edit" || record.direct === "undo") && record.ok !== false);
 	const problems = wrote.reduce((sum, run) => sum + (defects.get(run.runId ?? "") ?? 0), 0) + records.reduce((sum, record) => sum + (record.orchestrator ?? 0), 0);
 	// A correction that a later turn of the task took up was dealt with there.
 	const corrected = records.some((record) => record.kind === "correction" && record.parent === last?.parent);
@@ -125,8 +126,8 @@ const known = (values: readonly (number | null | undefined)[]): number | null =>
 const tokens = (value: number | null): string => (value === null ? "—" : shortTurnTokens(value));
 const time = (ms: number | null): string => (ms === null ? "—" : shortDuration(ms));
 
-const HEAD = ["", "costo", "% costo", "nuevos", "% tok.", "leída", "escrita", "trab.", "tiempo", "bloqueó"];
-const WIDTHS = [26, 9, 9, 8, 8, 8, 8, 6, 8, 8];
+const HEAD = ["", "costo", "% costo", "entrada", "salida", "leída", "escrita", "% trab.", "n", "tiempo", "bloqueó"];
+const WIDTHS = [22, 9, 8, 8, 8, 8, 8, 8, 5, 8, 8];
 
 function cells(values: readonly string[]): string {
 	return values.map((value, index) => (index === 0 ? value.slice(0, WIDTHS[0]!).padEnd(WIDTHS[0]!) : value.padStart(WIDTHS[index]!))).join("").trimEnd();
@@ -134,7 +135,14 @@ function cells(values: readonly string[]): string {
 
 function table(title: string, rows: readonly CostRow[], nameOf: (key: string) => string): string[] {
 	if (rows.length === 0) return [];
-	return [cells([title, ...HEAD.slice(1)]), ...rows.map((row) => cells([`  ${nameOf(row.key)}`, row.usd === null ? "—" : money(row), share(row.share), tokens(known([row.newInput, row.output])), share(row.workShare), tokens(row.cacheRead), tokens(row.cacheWrite), String(row.jobs), time(row.ms), time(row.blockedMs)]))];
+	return [cells([title, ...HEAD.slice(1)]), ...rows.map((row) => cells([`  ${nameOf(row.key)}`, row.usd === null ? "—" : money(row), share(row.share), tokens(row.newInput), tokens(row.output), tokens(row.cacheRead), tokens(row.cacheWrite), share(row.workShare), String(row.jobs), time(row.ms), time(row.blockedMs)]))];
+}
+
+/** Each kind of token by its name, and the two sums that are made of them: work, and everything that went in. */
+function tokenTotals({ total }: CostBreakdown): string[] {
+	const parts = ([["entrada nueva", total.newInput], ["caché leída", total.cacheRead], ["caché escrita", total.cacheWrite], ["salida", total.output]] as const).flatMap(([name, value]) => (value === null ? [] : [`${name} ${tokens(value)}`]));
+	if (parts.length === 0) return [];
+	return wrapped("Tokens       ", `${parts.join(" · ")} · trabajo ${tokens(known([total.newInput, total.cacheWrite, total.output]))} (nueva, escrita y salida) · entrada total ${tokens(known([total.newInput, total.cacheRead, total.cacheWrite]))} (nueva, leída y escrita)`);
 }
 
 /** The total in one line: what the orchestrator spent itself, and what its agents did. */
@@ -206,14 +214,14 @@ function accounts(cost: CostBreakdown, records: readonly PodaDelegationRecord[])
 	return [
 		...wrapped("Dinero real  ", cash.length > 0 ? cash.join(" · ") : "ninguna cuenta de pago por uso lo mostró"),
 		...wrapped("Suscripción  ", quota.length > 0 ? quota.join(" · ") : "sin lecturas"),
-		...(unread.size > 0 ? wrapped("Sin lectura  ", [...unread].join(", ")) : []),
+		...(unread.size > 0 ? wrapped("Sin lectura  ", `${[...unread].join(", ")} · cobertura parcial`) : []),
 	];
 }
 
 function mainModel(cost: CostBreakdown): string[] {
 	const { main } = cost;
 	if (!main) return [];
-	return wrapped("Principal    ", `${main.key}, en todas sus funciones: ${share(main.share)} del costo conocido y ${share(main.workShare)} de los tokens nuevos`);
+	return wrapped("Principal    ", `${main.key}, en todas sus funciones: ${share(main.share)} del costo conocido y ${share(main.workShare)} de los tokens de trabajo`);
 }
 
 const MONTHS = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
@@ -239,6 +247,7 @@ export function tasksSummary(history: readonly PodaDelegationRecord[], nowMs: nu
 		`COSTO · últimos ${WINDOW_DAYS} días, equivalente de API: no es lo que cobró tu plan`,
 		...wrapped("Total        ", coverage(cost)),
 		...split(cost),
+		...tokenTotals(cost),
 		...waiting(week),
 		...table("Función", cost.byFunction, (key) => FUNCTIONS[key as CostFunction]),
 		...wrapped("Recuperación ", recovery(cost)),
@@ -278,6 +287,7 @@ export function taskDetail(history: readonly PodaDelegationRecord[], which: numb
 		...wrapped("Turnos       ", `${task.turns}${links.length > 0 ? ` (${links.join(", ")})` : ""} · ${task.wallMs === null ? "tiempo sin dato" : `${shortDuration(task.wallMs)} de trabajo`} · los tiempos de abajo se solapan`),
 		...wrapped("Costo API    ", coverage(cost)),
 		...split(cost),
+		...tokenTotals(cost),
 		...waiting(task.records),
 		...table("Función", cost.byFunction, (key) => FUNCTIONS[key as CostFunction]),
 		...table("Modelo", cost.byModel, (key) => key),

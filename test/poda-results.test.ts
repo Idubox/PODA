@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ArmarioRecord } from "../src/poda/terminal/armario.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
+import { learningSummary } from "../src/poda/terminal/learning.js";
 import { resultsSummary } from "../src/poda/terminal/results.js";
 import { tokenAccount } from "../src/poda/terminal/token-accounting.js";
 
@@ -33,6 +34,9 @@ function run(slot: string, fields: Partial<PodaDelegationRecord> = {}): PodaDele
 		...fields,
 	};
 }
+
+/** What an audit of the work of `work-2` was given to read. */
+const READ_W2 = { files: ["src/w2.ts"], coverage: "full", hashes: { "src/w2.ts": "w2" } } as const;
 
 function direct(action: string, fields: Record<string, unknown> = {}): PodaDelegationRecord {
 	return { v: 1, at: ago(10), kind: "direct", parent: "poda-terminal:t:1", asked: "", slot: null, words: [], needHash: "", files: 0, labels: [], direct: action, ...fields } as unknown as PodaDelegationRecord;
@@ -146,7 +150,7 @@ test("results: only direct edit counts, undo takes one back without going below 
 	const text = flat(out);
 	assert.doesNotMatch(text, /cambios? hechos? por el orquestador sin agente/);
 	// 3 edits + 3 undos + armario + test; predict and hit are not work.
-	assert.match(text, /Reparto 8 directos · 0 evitados por memoria · 0 evitados por repetición · 0 delegados · 0 no arrancaron/);
+	assert.match(text, /Reparto 8 directos · 0 agentes evitados por memoria · 0 agentes evitados por repetición · 0 delegados · 0 no arrancaron/);
 	assert.match(text, /de 3 archivos que PODA sugirió se usó 1/);
 	assertWidth(out);
 });
@@ -231,7 +235,7 @@ test("results: Reparto says who did the work, including direct actions, looks, h
 		run("explore-2", { at: ago(14), parent, needHash: "no", outcome: "not_started", ok: false, tokens: null, runId: null }),
 	];
 	const out = resultsSummary(history, [], NOW);
-	assert.match(flat(out), /Reparto 2 directos · 1 evitado por memoria · 1 evitado por repetición · 1 recuerdo no bastó · 1 delegado · 1 no arrancó/);
+	assert.match(flat(out), /Reparto 2 directos · 1 agente evitado por memoria · 1 agente evitado por repetición · 1 recuerdo no bastó · 1 delegado · 1 no arrancó/);
 	assertWidth(out);
 });
 
@@ -289,7 +293,7 @@ test("results: every line fits 100 columns and the whole view stays around ten l
 	assert.ok(out.split("\n").length <= 11, `view has ${out.split("\n").length} lines`);
 	assert.match(flat(out), /Eficiencia 106k tokens por trabajo terminado \(pocos datos\) · mediana 4 min \(pocos datos\)/);
 	assert.doesNotMatch(flat(out), /cambios? hechos? por el orquestador sin agente/);
-	assert.match(flat(out), /Reparto 3 directos · 0 evitados por memoria · 0 evitados por repetición · 12 delegados · 2 no arrancaron/);
+	assert.match(flat(out), /Reparto 3 directos · 0 agentes evitados por memoria · 0 agentes evitados por repetición · 12 delegados · 2 no arrancaron/);
 	assert.match(flat(out), /Eficacia 82 % terminó: 9 de 11 \(pocos datos\) · 1 a medias · 1 falló · 2 no arrancaron · 1 sin saberse/);
 	assert.match(flat(out), /Calidad 3 trabajos revisados, 1 sin problemas · 9 problemas encontrados · 0 correcciones tuyas/);
 	assert.match(flat(out), /Mochila de 5 herramientas entregadas se usó 1 \(20 %\) · 1 se pidió aparte · de 3 archivos que PODA sugirió se usó 1/);

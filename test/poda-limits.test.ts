@@ -34,7 +34,7 @@ const tempRoot = (t: { after: (fn: () => void) => void }): string => {
 	return dir;
 };
 
-const snapshot = (harness: string, plan: string | null, fiveHour: number | null, week: number | null = 50, resetsAt = "2026-12-21T23:00:00Z", capturedAt = new Date().toISOString()): QuotaSnapshot => ({
+const snapshot = (harness: string, plan: string | null, fiveHour: number | null, week: number | null = 50, resetsAt = "2099-12-21T23:00:00Z", capturedAt = new Date().toISOString()): QuotaSnapshot => ({
 	source: harness,
 	harness,
 	billingModel: "plan",
@@ -115,10 +115,10 @@ test("limits: /limite report shows plan, remaining windows, ceiling and the medi
 		],
 		deps,
 	});
-	assert.match(report, /claude\s+plan pro · 5h 88% · week 50% · máximo 20% de ventana corta por turno/);
-	assert.match(report, /codex\s+plan plus · 5h 90% · week 50% · sin máximo/);
+	assert.match(report, /claude\s+plan pro · máximo 20% de la ventana corta por turno · leída hace <1 min\n\s+5h 88% \(se renueva en \d+ d\) · semana 50%/);
+	assert.match(report, /codex\s+plan plus · sin máximo · leída hace <1 min\n\s+5h 90%/);
 	assert.match(report, /work-1\s+~4\.0 %\/ejecución \(mediana de 3 casos, aproximado\)/);
-	assert.match(report, /incluye lo que gasta el orquestador/i);
+	assert.match(report, /Al orquestador nunca lo detiene/);
 	assert.doesNotMatch(report, /explore-1\s+~.*mediana/, "two cases are not enough for a median");
 	const samples = readQuotaSamples(quotaSamplesPath(root));
 	assert.deepEqual(sampleStats(samples, "work-1", { account: "claude" }), { cases: 3, medianPercent: 4 });
@@ -208,7 +208,7 @@ test("limits: a delegation is measured before and after, and once the turn ceili
 	assert.match(say(second), /claude already used ~40% of its short quota window this turn \(limit 20%\/turn\); not starting explore-1\. Use work-2 on another account instead\./);
 });
 
-test("limits: no ceiling blocks nothing, and a named slot is allowed past its account ceiling", async (t) => {
+test("limits: no ceiling blocks nothing, and naming a slot does not lift its account ceiling", async (t) => {
 	const none = delegatingSetup(t, { limits: {}, values: { claude: [90, 80, 70, 60] } });
 	assert.equal((await callDelegateTool({ need: "a", agent: "work-1" }, none.options)).isError, undefined);
 	assert.equal((await callDelegateTool({ need: "b", agent: "work-1" }, none.options)).isError, undefined);
@@ -216,9 +216,10 @@ test("limits: no ceiling blocks nothing, and a named slot is allowed past its ac
 
 	const named = delegatingSetup(t, { limits: { claude: 20 }, values: { claude: [90, 70, 60, 50] }, namedSlots: ["explore-1"] });
 	assert.equal((await callDelegateTool({ need: "a", agent: "work-1" }, named.options)).isError, undefined);
-	const allowed = await callDelegateTool({ need: "b", agent: "explore-1" }, named.options);
-	assert.equal(allowed.isError, undefined, "the user named this slot in the turn message");
-	assert.equal(named.sent.length, 2);
+	const held = await callDelegateTool({ need: "b", agent: "explore-1" }, named.options);
+	assert.equal(held.isError, true);
+	assert.match(held.content[0]!.text, /The user named explore-1, which does not lift their limit\. Only the user can decide it: tell them\./, "without a screen nobody else tells them");
+	assert.equal(named.sent.length, 1);
 });
 
 test("limits: when quota cannot be read, the ceiling does not block and says so", async (t) => {
@@ -278,7 +279,7 @@ test("limits: /limite is a conversation command that shows the report and sets o
 		for (let tries = 0; tries < 20; tries++) await new Promise((resume) => setImmediate(resume));
 		return state.entries.at(-1)!.text;
 	};
-	assert.match(await run("/limite"), /LÍMITE POR TURNO[\s\S]*claude\s+plan pro · 5h 88%/);
+	assert.match(await run("/limite"), /LÍMITE POR TURNO[\s\S]*claude\s+plan pro · sin máximo[\s\S]*5h 88%/);
 	assert.match(await run("/limite claude 20"), /Límite de claude: 20% de la ventana corta por turno\./);
 	assert.equal(readQuotaLimits(quotaLimitsPath(root)).claude, 20);
 	assert.match(await run("/limite claude no"), /Límite de claude quitado\./);

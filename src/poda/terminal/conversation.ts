@@ -24,7 +24,7 @@ import { needHash, outcomeOf, podaHistoryDays, sessionKey, type PodaDelegationLe
 import { isCorrection, turnLink } from "./intent.js";
 import { within } from "./run-stop.js";
 import { sharedPriceBook, turnCost as turnCostOf } from "./costs.js";
-import { freeToRead, readSpendQuota, spendSource, type PodaAccountReading, type PodaSpendSource } from "./spend.js";
+import { freeToRead, readSpendQuota, spendSource, stepBetween, type PodaAccountReading, type PodaSpendSource } from "./spend.js";
 import { accountInput, accountOutput, accountSince, type TokenAccount } from "./token-accounting.js";
 import { turnOfSession } from "./turn-usage.js";
 import { COUNTS_WHOLE_SESSION } from "../../usage.js";

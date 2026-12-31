@@ -25,8 +25,10 @@ function turn(number: number, minutes: number, fields: Partial<PodaDelegationRec
 function run(id: string, slot: string, number: number, minutes: number, fields: Partial<PodaDelegationRecord> = {}): PodaDelegationRecord {
 	return { ...base, at: at(minutes), kind: "run", parent: parent(number), asked: slot, slot, ranSlot: slot, runId: id, ok: true, outcome: "finished", harness: "opencode", model: DEEPSEEK, durationMs: 60_000, accounting: account("opencode", 300_000, 0, 1_000_000, 0.5), ...fields };
 }
-const direct = (action: "edit" | "test", number: number, minutes: number, ok = true): PodaDelegationRecord => ({ ...base, at: at(minutes), kind: "direct", direct: action, parent: parent(number), asked: "", slot: null, ok, ...(action === "edit" ? { file: "src/a.ts", changed: ["src/a.ts"], wrote: true } : { testName: "test" }) });
-const wrote = { wrote: true, changed: ["src/a.ts"] } as const;
+const direct = (action: "edit" | "test", number: number, minutes: number, ok = true): PodaDelegationRecord => ({ ...base, at: at(minutes), kind: "direct", direct: action, parent: parent(number), asked: "", slot: null, ok, ...(action === "edit" ? { file: "src/a.ts", changed: ["src/a.ts"], wrote: true } : { testName: "test", testScope: [], testRevision: { "src/a.ts": "a1" } }) });
+const wrote = { wrote: true, changed: ["src/a.ts"], fileHashes: { "src/a.ts": "a1" } } as const;
+/** What an audit of that change was given to read. */
+const read = { files: ["src/a.ts"], coverage: "full", hashes: { "src/a.ts": "a1" } } as const;
 
 test("task view: finished is not verified, and what backs a result is said", () => {
 	const evidence = (records: PodaDelegationRecord[]) => {
@@ -63,10 +65,12 @@ test("task view: the list groups the turns of a task, newest first, and every li
 	assert.match(text, /Total ≥\$3,50 · informado \$0,500 · estimado \$3,00 con tarifa de hoy · faltan 1 de 5 trabajos/);
 	assert.match(text, /Reparto ≥\$3,50 = orquestador ~\$3,00 \+ agentes ≥\$0,500 /);
 	assert.doesNotMatch(text, /Espera /, "no turn says how long it waited");
-	assert.match(text, /Orquestador ~\$3,00 85,7 % 300k 50 % 0 0 3 6 min —/, "its share of the cost and of the tokens are two figures");
-	assert.match(text, /Implementación \$0,500 14,3 % 300k 50 % 1M 0 1 1 min 30 s/);
-	assert.match(text, /Arquitectura — — — 0 % — — 1 1 min 0 s/, "it worked while the orchestrator did something else");
-	assert.match(text, /Recuperación nada registrado/);
+	assert.match(text, /Orquestador ~\$3,00 85,7 % 300k 0 0 0 50 % 3 6 min —/, "its share of the cost and of the tokens are two figures");
+	assert.match(text, /Implementación \$0,500 14,3 % 300k 0 1M 0 50 % 1 1 min 30 s/);
+	assert.match(text, /Arquitectura — — — — — — 0 % 1 1 min 0 s/, "it worked while the orchestrator did something else");
+	assert.match(text, /Tokens entrada nueva 600k · caché leída 1M · caché escrita 0 · salida 0 · trabajo 600k \(nueva, escrita y salida\) · entrada total 1,6M/);
+	assert.doesNotMatch(text, /nuevos/, "it read as input without cache, and it had the output");
+	assert.match(text, /Recuperación sin fallos, reintentos o correcciones registrados/);
 	assert.match(text, /1 .{8,14} ≥\$1,00 2 min · 1 agente · terminada, sin cambios que verificar/);
 	assert.match(text, /2 .{8,14} ~\$2,50 4 min · 2 turnos · 1 agente · terminada, sin verificar/);
 	assert.equal(tasksSummary([], NOW, book), "COSTO Y TAREAS · todavía no hay tareas registradas");
