@@ -20,11 +20,38 @@ export const describeOutcome = (outcome: SummaryOutcome): string =>
  * Why the last thing the model did is not a final answer. A warning and not a
  * failure: some workers finish the job and then close with one more command.
  */
+const NO_FINAL_ANSWER = "the worker stopped after using a tool, without a final message. The text below was written before that: check the work itself";
+const CUT_ANSWER = "the model hit its length limit, so the text below is cut";
+const ABORTED_ANSWER = "the run was aborted before finishing";
+
+const EMPTY_ANSWER = "the model closed without a final message. The text below was written before that: check the work itself";
+
+/** Why an assistant closure is not a final answer, or undefined when it is one. `text`: what that closure says. */
+export function assistantClosureIncomplete(stopReason: unknown, text: string): string | undefined {
+	if (stopReason === "toolUse") return NO_FINAL_ANSWER;
+	if (stopReason === "aborted") return ABORTED_ANSWER;
+	if (stopReason === "length" || stopReason === "max_tokens") return CUT_ANSWER;
+	return stopReason === "stop" && !text.trim() ? EMPTY_ANSWER : undefined;
+}
+
+/** The text blocks of one message are one message: a later block does not erase an earlier finding. */
+export function contentText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const texts: string[] = [];
+	for (const c of content) {
+		if (c && typeof c === "object" && (c as Record<string, unknown>).type === "text") {
+			const txt = (c as Record<string, unknown>).text;
+			if (typeof txt === "string" && txt) texts.push(txt);
+		}
+	}
+	return texts.join("\n");
+}
+
 function unfinishedReason(lines: string[]): string | undefined {
-	const noFinal = "the worker stopped after using a tool, without a final message. The text below was written before that: check the work itself";
-	const cut = "the model hit its length limit, so the text below is cut";
-	const ended = (reason: unknown): string | undefined => (reason === "length" || reason === "max_tokens" ? cut : undefined);
+	const ended = (reason: unknown): string | undefined => (reason === "aborted" ? ABORTED_ANSWER : reason === "length" || reason === "max_tokens" ? CUT_ANSWER : undefined);
 	let stepReason: unknown;
+	let silent = false;
 	for (let i = lines.length - 1; i >= 0; i--) {
 		if (!lines[i].startsWith("{")) continue;
 		let event: any;
@@ -34,15 +61,26 @@ function unfinishedReason(lines: string[]): string | undefined {
 			continue;
 		}
 		// Claude and the CLIs that copy its format close with one `result`.
-		if (event?.type === "result") return ended(event.stop_reason);
-		// Pi writes whole messages.
-		if (event?.type === "message_end" && event.message?.role === "assistant") {
-			return event.message.stopReason === "toolUse" ? noFinal : ended(event.message.stopReason);
+		if (event?.type === "result") {
+			if (typeof event.result === "string" && !event.result.trim() && event.is_error !== true) silent = true;
+			else return ended(event.stop_reason);
+			const reason = ended(event.stop_reason);
+			if (reason) return reason;
+			continue;
+		}
+		// Nothing in its closure: the last thing it did says whether it had answered before.
+		if (silent && event?.type === "assistant") {
+			const blocks = Array.isArray(event.message?.content) ? event.message.content : [];
+			return blocks.at(-1)?.type === "tool_use" ? NO_FINAL_ANSWER : undefined;
+		}
+		// Pi writes whole messages and closes each turn with turn_end: the last assistant closure decides.
+		if ((event?.type === "message_end" || event?.type === "turn_end") && event.message?.role === "assistant") {
+			return assistantClosureIncomplete(event.message.stopReason, contentText(event.message.content));
 		}
 		// OpenCode closes each step after its texts and tools.
 		if (event?.type === "step_finish") stepReason ??= event.part?.reason;
-		else if (event?.type === "tool_use" && event.part) return noFinal;
-		else if (event?.type === "text" && event.part) return ended(stepReason);
+		else if (event?.type === "tool_use" && event.part) return NO_FINAL_ANSWER;
+		else if (event?.type === "text" && event.part && String(event.part.text ?? "").trim()) return ended(stepReason);
 	}
 	return undefined;
 }
@@ -54,6 +92,14 @@ interface EnvelopeErrorSignal {
 	message?: string;
 }
 
+/**
+ * Whether a limit is said of seconds or minutes: "quota exceeded for requests per minute" is asking too often, and the account
+ * still has its quota. A window of days, a credit or a plan that ran out, said in the same text, is worth more.
+ */
+export const saysShortWindow = (text: string): boolean =>
+	/\b(?:per|a|each|por|al?)[ _-]?(?:second|sec|minute|min|segundo|minuto)\b|\/\s?(?:s|sec|min|minute)\b|\b(?:rpm|tpm|rps)\b|\b(?:retry|try again|reintenta\w*)\b[^.\n]{0,24}?\b\d+(?:\.\d+)?\s?(?:ms|s|secs?|seconds?|segundos?)\b/i.test(text) &&
+	!/\b(?:dai|week|month)ly\b|\b5[- ]?h(?:ours?)?\b|\bper[ _-]?(?:day|week|month)\b|insufficient[_ ](?:quota|credit)|credit balance|billing|usage limit|out of quota|cuota agotada|sin (?:cuota|saldo)/i.test(text);
+
 export function classifyStructuredEnvelopeError(signal: EnvelopeErrorSignal): {
 	errorClass: StructuredErrorClass;
 	failureOrigin: FailureOrigin;
@@ -63,10 +109,11 @@ export function classifyStructuredEnvelopeError(signal: EnvelopeErrorSignal): {
 	const errType = (signal.type || "").toLowerCase();
 	const msg = (signal.message || "").toLowerCase();
 
+	// Context exhaustion is the provider's answer about the request size, not a quota or CLI fault.
 	if (
-		status === 429 ||
-		/rate_?limit|quota|insufficient_quota|usage_limit|credit/.test(code) ||
-		/rate_?limit|quota/.test(errType)
+		/context_length|context_window|prompt_too_long|too_many_tokens|max_tokens_exceeded/.test(code) ||
+		/context_length|context_window/.test(errType) ||
+		/\b(?:context length|context window|context_length_exceeded|prompt (?:is )?too long|too many tokens|input is too long|maximum context)\b/i.test(msg)
 	) {
 		return { errorClass: "QUOTA_EXHAUSTED", failureOrigin: "provider_or_account" };
 	}
@@ -84,10 +131,7 @@ export function classifyStructuredEnvelopeError(signal: EnvelopeErrorSignal): {
 		return { errorClass: "MODEL_NOT_IN_PLAN", failureOrigin: "provider_or_account" };
 	}
 	if (
-		status === 502 ||
-		status === 503 ||
-		status === 504 ||
-		status === 529 ||
+		(typeof status === "number" && status >= 500 && status < 600) ||
 		/overloaded|service_unavailable|bad_gateway|gateway_timeout/.test(code) ||
 		/overloaded/.test(errType)
 	) {
@@ -105,7 +149,10 @@ export function classifyStructuredEnvelopeError(signal: EnvelopeErrorSignal): {
 	if (/\b(?:model_not_in_plan|not in your plan|model not found|unsupported model|model (?:is )?(?:unavailable|not available)|no such model|unknown model|403)\b/i.test(msg)) {
 		return { errorClass: "MODEL_NOT_IN_PLAN", failureOrigin: "provider_or_account" };
 	}
-	if (/\b(?:service unavailable|overloaded|bad gateway|gateway timeout|provider not available|502|503|504|529)\b/i.test(msg)) {
+	if (
+		/\b(?:service unavailable|overloaded|bad gateway|gateway timeout|provider not available|5\d\d)\b/i.test(msg) ||
+		/\bconnection\s+(?:error|failed|lost|closed|reset|refused)\b|socket hang up|\bECONN[A-Z]*\b|\bETIMEDOUT\b|\bENOTFOUND\b|\bEAI_AGAIN\b|fetch failed|stream\s+(?:error|ended|closed|failed)/i.test(msg)
+	) {
 		return { errorClass: "PROVIDER_UNAVAILABLE", failureOrigin: "provider_or_account" };
 	}
 
@@ -232,6 +279,43 @@ function stripBomAndAnsi(text: string): string {
 	return withoutBom.replace(ANSI_CSI_RE, "");
 }
 
+/**
+ * Whether an event brings words of the model, which is what shows that it went on after an error. A command that ended, a tool or
+ * an empty message do not: after "insufficient_quota" they would hide why the run has no answer.
+ */
+function carriesAnswer(event: Record<string, unknown>): boolean {
+	const said = (value: unknown): boolean => typeof value === "string" && value.trim().length > 0;
+	const blocks = (content: unknown): boolean => said(content) || (Array.isArray(content) && content.some((one) => one && typeof one === "object" && (one as Record<string, unknown>).type === "text" && said((one as Record<string, unknown>).text)));
+	const inner = (key: string): Record<string, unknown> => (event[key] && typeof event[key] === "object" ? (event[key] as Record<string, unknown>) : {});
+	const message = inner("message");
+	if (event.type === "result") return said(event.result) || said(event.finalText);
+	if (event.type === "text") return said(event.text) || said(inner("part").text);
+	if (event.type === "agent_message") return said(event.message);
+	if (event.type === "assistant") return blocks(message.content);
+	if (event.type === "turn_end" || event.type === "message_end") return message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted" && blocks(message.content);
+	if (event.type === "item.completed") {
+		const item = inner("item");
+		return (item.type === "agent_message" || item.type === "message") && (blocks(item.text) || blocks(item.content));
+	}
+	if ((event.type === "message" || !event.type) && event.role === "assistant") return blocks(event.content);
+	if (event.type === "event") {
+		const own = inner("event");
+		const result = own.result && typeof own.result === "object" ? (own.result as Record<string, unknown>) : {};
+		return (own.type === "text_delta" && said(own.delta)) || (own.type === "run_end" && said(result.finalText));
+	}
+	if (event.type === "exec.result") return said(event.output);
+	if (event.type === "exec.completed") return said(inner("result").output);
+	return said(event.response) || (event.event === "result" && said(inner("result").response));
+}
+
+/** Drops the log header, which carries the whole prompt and can quote a worker's events. */
+export function stripLogHeader(text: string): string {
+	return (text ? stripBomAndAnsi(text) : "")
+		.trim()
+		.replace(/^=== IDU RUN START:[\s\S]*?\nRunner PID: [^\r\n]*\r?\n={20,}(?:[\r\n]+|$)/, "")
+		.replace(/^=== IDU RUN START:[^=]+===\s*[\r\n]+(?:[^\r\n]+[\r\n]+){1,6}={20,}[\r\n]+/i, "");
+}
+
 export function extractSummaryOutcome(
 	stdout: string,
 	harness = "",
@@ -249,22 +333,34 @@ export function extractSummaryOutcome(
 	}
 
 	// The log header carries the whole prompt, which can be long and can quote a worker's events.
-	const trimmed = sanitizedStdout
-		.trim()
-		.replace(/^=== IDU RUN START:[\s\S]*?\nRunner PID: [^\r\n]*\r?\n={20,}(?:[\r\n]+|$)/, "")
-		.replace(/^=== IDU RUN START:[^=]+===\s*[\r\n]+(?:[^\r\n]+[\r\n]+){1,6}={20,}[\r\n]+/i, "");
+	const trimmed = stripLogHeader(stdout);
 
 	// Try parsing NDJSON lines (OpenCode / Claude stream-json / Command Code json / Pi json / mcode stream-json / kimi stream-json)
 	const lines = trimmed.split("\n");
 	const assistantTexts: string[] = [];
-	const piTurnTexts: string[] = [];
-	const piMessageEndTexts: string[] = [];
+	const piClosureTexts: string[] = [];
+	let lastPiClosureKey: string | null = null;
 	let definitiveResult = "";
 	let protocolError: string | undefined;
 	let envelopeErrorSignal: EnvelopeErrorSignal | undefined;
+	let definitiveWasError = false;
+	// An error event is only the final cause while nothing valid comes after it.
+	const clearSupersededError = (): void => {
+		if (!protocolError) return;
+		protocolError = undefined;
+		envelopeErrorSignal = undefined;
+		if (definitiveWasError) {
+			definitiveResult = "";
+			definitiveWasError = false;
+		}
+	};
 	let reportedModel: string | undefined;
 	let sawExitPlanDenial = false;
 	let cmdcStreamedText = "";
+	// Pi closes a failed turn with message_end/turn_end stopReason=error and auto_retry_end success=false.
+	// A later successful message or a successful retry supersedes it; an intermediate error is not the end.
+	let piError: string | undefined;
+	let piAborted = false;
 	const normalizedHarness = harness.toLowerCase();
 	const isCmdc = normalizedHarness === "commandcode" || normalizedHarness === "cmdc";
 	const isAgy = normalizedHarness === "antigravity" || normalizedHarness === "agy";
@@ -277,20 +373,13 @@ export function extractSummaryOutcome(
 		if (normalizedHarness === "kimi" || normalizedHarness === "kimi-code") return "Kimi error";
 		if (normalizedHarness === "codex") return "Codex error";
 		if (normalizedHarness === "antigravity" || normalizedHarness === "agy") return "Antigravity error";
+		if (normalizedHarness === "pi") return "Pi error";
 		return "Command Code error";
 	};
 
 	const pushContentBlocks = (content: unknown, target: string[]): void => {
-		if (typeof content === "string") {
-			if (content) target.push(content);
-		} else if (Array.isArray(content)) {
-			for (const c of content) {
-				if (c && typeof c === "object" && (c as Record<string, unknown>).type === "text") {
-					const txt = (c as Record<string, unknown>).text;
-					if (typeof txt === "string" && txt) target.push(txt);
-				}
-			}
-		}
+		const text = contentText(content);
+		if (text) target.push(text);
 	};
 
 	for (const line of lines) {
@@ -298,6 +387,16 @@ export function extractSummaryOutcome(
 		if (!l.startsWith("{") || !l.endsWith("}")) continue;
 		try {
 			const parsed = JSON.parse(l);
+			const eventHasError = Boolean(
+				parsed && typeof parsed === "object" && (
+					(parsed as Record<string, unknown>).error != null ||
+					(parsed as Record<string, unknown>).is_error === true ||
+					(parsed as Record<string, unknown>).type === "error" ||
+					(parsed as Record<string, unknown>).type === "turn.failed" ||
+					((parsed as Record<string, unknown>).event as Record<string, unknown> | undefined)?.type === "error"
+				),
+			);
+			if (protocolError && parsed && typeof parsed === "object" && !eventHasError && carriesAnswer(parsed as Record<string, unknown>)) clearSupersededError();
 
 			if (parsed && typeof parsed === "object" && !reportedModel) {
 				reportedModel = extractReportedModelFromEvent(parsed as Record<string, unknown>);
@@ -317,6 +416,7 @@ export function extractSummaryOutcome(
 				} else if (typeof execResult.error === "string" && execResult.error.trim()) {
 					const errText = `minimax Code error: ${execResult.error.trim()}`;
 					definitiveResult = errText;
+					definitiveWasError = true;
 					protocolError = errText;
 					envelopeErrorSignal = { message: execResult.error.trim() };
 				}
@@ -327,9 +427,12 @@ export function extractSummaryOutcome(
 				if (parsed.is_error === true) {
 					const errText = `${errorLabelForHarness()}: ${parsed.result.trim()}`;
 					definitiveResult = errText;
+					definitiveWasError = true;
 					protocolError = errText;
 					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.error ?? parsed, parsed.result.trim());
 				} else {
+					// A real final answer supersedes an earlier one-off error event.
+					clearSupersededError();
 					definitiveResult = parsed.result.trim();
 				}
 			}
@@ -350,11 +453,13 @@ export function extractSummaryOutcome(
 				} else if (parsed.error && typeof parsed.error.message === "string" && parsed.error.message.trim()) {
 					const errText = `${errorLabelForHarness()}: ${parsed.error.message.trim()}`;
 					definitiveResult = errText;
+					definitiveWasError = true;
 					protocolError = errText;
 					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.error, parsed.error.message.trim());
 				} else if (typeof parsed.error === "string" && parsed.error.trim()) {
 					const errText = `${errorLabelForHarness()}: ${parsed.error.trim()}`;
 					definitiveResult = errText;
+					definitiveWasError = true;
 					protocolError = errText;
 					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed, parsed.error.trim());
 				} else if (parsed.is_error && Array.isArray(parsed.errors) && parsed.errors.length > 0) {
@@ -365,6 +470,7 @@ export function extractSummaryOutcome(
 					if (joined) {
 						const errText = `${errorLabelForHarness()}: ${joined}`;
 						definitiveResult = errText;
+						definitiveWasError = true;
 						protocolError = errText;
 						envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.errors[0], joined);
 					}
@@ -374,12 +480,16 @@ export function extractSummaryOutcome(
 				}
 			}
 
-			// OpenCode NDJSON top-level error event (e.g. variant/model/auth error)
-			if (parsed.type === "error" && parsed.error && typeof parsed.error === "object") {
+			// OpenCode NDJSON top-level error event (e.g. variant/model/auth error), and Codex's end of a failed turn: its reason is only here, never in stderr
+			if ((parsed.type === "error" || parsed.type === "turn.failed") && parsed.error && typeof parsed.error === "object") {
 				const errMsg = parsed.error.data?.message ?? parsed.error.message;
 				if (typeof errMsg === "string" && errMsg.trim()) {
 					const errText = `${errorLabelForHarness()}: ${errMsg.trim()}`;
-					if (!definitiveResult) definitiveResult = errText;
+					// Of several errors in a row the last one is the cause, and the summary says the same one.
+					if (!definitiveResult || (definitiveWasError && definitiveResult === protocolError)) {
+						definitiveResult = errText;
+						definitiveWasError = true;
+					}
 					protocolError = errText;
 					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.error, errMsg.trim());
 				}
@@ -393,7 +503,10 @@ export function extractSummaryOutcome(
 					const errMsg = parsed.event.error?.message ?? parsed.event.message ?? parsed.event.error;
 					if (typeof errMsg === "string" && errMsg.trim()) {
 						const errText = `${errorLabelForHarness()}: ${errMsg.trim()}`;
-						if (!definitiveResult) definitiveResult = errText;
+						if (!definitiveResult || (definitiveWasError && definitiveResult === protocolError)) {
+							definitiveResult = errText;
+							definitiveWasError = true;
+						}
 						protocolError = errText;
 						envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.event.error ?? parsed.event, errMsg.trim());
 					}
@@ -412,18 +525,40 @@ export function extractSummaryOutcome(
 			// Codex & mcode stream-json `item.completed` agent messages (skip reasoning/tool items)
 			if (parsed.type === "item.completed" && parsed.item && typeof parsed.item === "object") {
 				if (parsed.item.type === "agent_message" || parsed.item.type === "message") {
-					const itemText = parsed.item.text ?? parsed.item.content;
-					if (typeof itemText === "string" && itemText) {
-						assistantTexts.push(itemText);
-					}
+					const itemText = typeof parsed.item.text === "string" && parsed.item.text ? parsed.item.text : contentText(parsed.item.content);
+					if (itemText) assistantTexts.push(itemText);
 				}
 			}
 
 			// Pi / gentle-shell `--mode json` assistant messages (prefer turn_end, avoid agent_end duplication)
-			if (parsed.type === "turn_end" && parsed.message?.role === "assistant") {
-				pushContentBlocks(parsed.message.content, piTurnTexts);
-			} else if (parsed.type === "message_end" && parsed.message?.role === "assistant") {
-				pushContentBlocks(parsed.message.content, piMessageEndTexts);
+			if ((parsed.type === "turn_end" || parsed.type === "message_end") && parsed.message?.role === "assistant") {
+				if (parsed.message.stopReason === "error") {
+					const said = typeof parsed.message.errorMessage === "string" ? parsed.message.errorMessage.trim() : "";
+					piError = said || "the assistant turn ended with an error";
+					piAborted = false;
+				} else if (typeof parsed.message.stopReason === "string" && parsed.message.stopReason.trim() !== "") {
+					// A later assistant turn (stop, toolUse, aborted, length) shows the error was not the end.
+					piError = undefined;
+					piAborted = parsed.message.stopReason === "aborted";
+				}
+				const closureText = contentText(parsed.message.content);
+				const closureKey = JSON.stringify([parsed.message.stopReason ?? null, closureText]);
+				if (closureText && closureKey !== lastPiClosureKey) piClosureTexts.push(closureText);
+				lastPiClosureKey = closureKey;
+			}
+			if (parsed.type === "auto_retry_end") {
+				if (parsed.success === false) {
+					const said = typeof parsed.finalError === "string" ? parsed.finalError.trim() : "";
+					piError = said || piError || "the provider retry ended with an error";
+					piAborted = false;
+				} else if (parsed.success === true) {
+					piError = undefined;
+					piAborted = false;
+				}
+			}
+			if (parsed.type === "agent_settled" && parsed.aborted === true) {
+				piError = undefined;
+				piAborted = true;
 			}
 
 			// OpenCode NDJSON & Kimi stream-json events
@@ -448,10 +583,8 @@ export function extractSummaryOutcome(
 		}
 	}
 
-	if (piTurnTexts.length > 0) {
-		assistantTexts.push(...piTurnTexts);
-	} else if (piMessageEndTexts.length > 0) {
-		assistantTexts.push(...piMessageEndTexts);
+	if (piClosureTexts.length > 0) {
+		assistantTexts.push(...piClosureTexts);
 	}
 
 	if (cmdcStreamedText.trim()) {
@@ -476,10 +609,20 @@ export function extractSummaryOutcome(
 			.trim();
 
 		// If the harness is cmdc/commandcode, or output is an unparsed NDJSON stream, never leak raw NDJSON
-		const events = cleaned.replace(/^(?:\[lab\][^\n]*\n)+/, "");
+		const events = cleaned.replace(/^(?:[^\S\n]*(?:\[lab\][^\n]*)?\n)+/, "").trim();
 		const looksLikeNdjson = events.startsWith("{") && events.endsWith("}") && events.includes("\n{");
-		const looksLikeSingleJson = cleaned.startsWith("{") && cleaned.endsWith("}");
-		if (!looksLikeNdjson && !(isCmdc && looksLikeSingleJson)) {
+		const looksLikeSingleJson = events.startsWith("{") && events.endsWith("}");
+		// A lone result event with no text is empty output, never the raw JSON as the answer.
+		let emptyResultEvent = false;
+		if (looksLikeSingleJson) {
+			try {
+				const event = JSON.parse(events) as { readonly type?: unknown; readonly result?: unknown };
+				emptyResultEvent = event?.type === "result" && typeof event.result === "string" && event.result.trim() === "";
+			} catch {
+				emptyResultEvent = false;
+			}
+		}
+		if (!emptyResultEvent && !looksLikeNdjson && !(isCmdc && looksLikeSingleJson)) {
 			summary = isCmdc ? "" : cleaned;
 		}
 	}
@@ -504,6 +647,26 @@ export function extractSummaryOutcome(
 			anomalyCode: "MALFORMED_TOOL_CALL_TEXT",
 			errorClass: "MALFORMED_TOOL_CALL_TEXT",
 			failureOrigin: "cli_protocol",
+			...(reportedModel ? { reportedModel } : {}),
+			emptyOutput: false,
+		};
+	}
+	// A final structured error is not "empty output": the reason it stopped is the answer.
+	if (piError) {
+		const classified = classifyStructuredEnvelopeError({ message: piError });
+		return {
+			summary,
+			incomplete: `${errorLabelForHarness()}: ${piError}`,
+			errorClass: classified.errorClass,
+			failureOrigin: classified.failureOrigin,
+			...(reportedModel ? { reportedModel } : {}),
+			emptyOutput: false,
+		};
+	}
+	if (piAborted) {
+		return {
+			summary,
+			incomplete: "the run was aborted before finishing",
 			...(reportedModel ? { reportedModel } : {}),
 			emptyOutput: false,
 		};
