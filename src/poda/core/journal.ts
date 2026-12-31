@@ -88,8 +88,9 @@ export interface EarlierRun {
 	readonly revision: string;
 	readonly task: string;
 	readonly workingDir: string;
-	readonly answers: readonly { readonly text: string; readonly calls: readonly ToolCall[]; readonly account: TokenAccount | null }[];
-	/** What was paid for answers that were thrown away, since they were written with something that the user had just taken away. `tokens`: the most it may have been, for when nobody said it. */
+	/** `tokens`: what counted for each one, whether or not the provider said it. */
+	readonly answers: readonly { readonly text: string; readonly calls: readonly ToolCall[]; readonly account: TokenAccount | null; readonly tokens: number }[];
+	/** What was paid for answers that were thrown away, since they were written with something that the user had just taken away. */
 	readonly discarded: readonly { readonly account: TokenAccount | null; readonly tokens: number }[];
 	/** By call: what each one read, to know whether it is still the same. */
 	readonly evidence: ReadonlyMap<string, readonly CoreEvidence[]>;
@@ -117,7 +118,7 @@ const isAnswer = (value: unknown): boolean => isRecord(value) && areTexts(value,
 function isWhole(entry: unknown): boolean {
 	if (!isRecord(entry)) return false;
 	if (entry.kind === "model_request") return areTexts(entry, "request") && isCount(entry.tokens);
-	if (entry.kind === "model_answer") return areTexts(entry, "request") && isAccount(entry.account) && (entry.answer === undefined || isAnswer(entry.answer)) && (entry.tokens === undefined || isCount(entry.tokens));
+	if (entry.kind === "model_answer") return areTexts(entry, "request") && isAccount(entry.account) && (entry.answer === undefined || isAnswer(entry.answer)) && isCount(entry.tokens);
 	if (entry.kind === "model_failed") return areTexts(entry, "request") && typeof entry.uncertain === "boolean";
 	if (entry.kind === "tool_done") return areTexts(entry, "call") && Array.isArray(entry.evidence) && entry.evidence.every(isPlace);
 	return areTexts(entry, "kind") && entry.kind !== "header";
@@ -140,12 +141,15 @@ export function askedOf(runId: string, dir: string, steps = true): { readonly as
 	const waiting = new Set<unknown>();
 	let asked = false;
 	let below = false;
-	for (const line of lines) {
+	for (const [index, line] of lines.entries()) {
+		if (!line) continue;
 		let entry: unknown;
 		try {
 			entry = JSON.parse(line);
 		} catch {
-			continue;
+			// The last one was cut as it was written, before it was asked for. Any other could have been of a request.
+			if (index === lines.length - 1) break;
+			return { asked: true, waiting: true };
 		}
 		if (!isRecord(entry)) continue;
 		if (entry.kind === "model_request") {
@@ -183,17 +187,17 @@ export function readJournal(runId: string, dir = coreJournalDir(), seen: Readonl
 	// It ended while it was still taking what the one before had: it did nothing of its own, and that one has it all.
 	if (typeof header.resumes === "string" && !rest.some((entry) => entry.kind === "taken")) return readJournal(header.resumes, dir, new Set([...seen, runId]));
 	const discarded: { account: TokenAccount | null; tokens: number }[] = [];
-	const answers: { text: string; calls: readonly ToolCall[]; account: TokenAccount | null }[] = [];
+	const answers: { text: string; calls: readonly ToolCall[]; account: TokenAccount | null; tokens: number }[] = [];
 	const evidence = new Map<string, readonly CoreEvidence[]>();
 	const waiting = new Map<string, number>();
 	let finished = false;
 	for (const entry of rest) {
 		if (entry.kind === "model_request") waiting.set(entry.request, entry.tokens);
 		else if (entry.kind === "model_answer") {
-			const most = waiting.get(entry.request);
 			waiting.delete(entry.request);
-			if (entry.answer) answers.push({ ...entry.answer, account: entry.account });
-			else discarded.push({ account: entry.account, tokens: most ?? entry.tokens ?? 0 });
+			const { account, tokens } = entry;
+			if (entry.answer) answers.push({ ...entry.answer, account, tokens });
+			else discarded.push({ account, tokens });
 		} else if (entry.kind === "model_failed" && !entry.uncertain) waiting.delete(entry.request);
 		else if (entry.kind === "tool_done") evidence.set(`${answers.length}:${entry.call}`, entry.evidence);
 		else if (entry.kind === "ended") finished = entry.outcome === "finished";

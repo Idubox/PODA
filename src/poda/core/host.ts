@@ -15,6 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { killChildTreeAsync, PodaLineBuffer } from "../terminal/process-kill.js";
 import { podaProjectMemoryRoot } from "../terminal/project-memory.js";
+import { within } from "../terminal/run-stop.js";
 import { memoryDisabled } from "../terminal/task-recovery.js";
 import { PLAN_ALIAS, SYSTEM_ENV } from "./config.js";
 import { known, unknown, type CoreEvent, type CoreOutcome, type CoreResult, type CoreRun, type CoreSnapshot } from "./contract.js";
@@ -138,15 +139,16 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 		};
 	};
 
+	/** Nothing more of what it said is to come. */
+	let allHeard: () => void = () => {};
+	const closed = new Promise<void>((resolve) => (allHeard = resolve));
 	let out = false;
 	let left: () => void = () => {};
 	const gone = new Promise<void>((resolve) => (left = resolve)).then(() => void (out = true));
 	/** Ends it, and says whether it is gone. It starts nothing of its own, so that is known by its own exit, which comes a little after it is ended. */
 	const end = async (): Promise<boolean> => {
 		const ended = await (deps.end ?? killChildTreeAsync)(child).catch(() => false);
-		let late: NodeJS.Timeout | undefined;
-		await Promise.race([gone, new Promise((resolve) => (late = setTimeout(resolve, ended ? EXIT_MS : EXIT_MS / 10)))]);
-		clearTimeout(late);
+		await within(gone, ended ? EXIT_MS : EXIT_MS / 10);
 		return out;
 	};
 	let settled = false;
@@ -164,6 +166,8 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 	const strike = async (because = "no se detuvo solo"): Promise<void> => {
 		struck = true;
 		const ended = await end();
+		// Its answer may still be on its way here.
+		if (ended && !given) await within(closed, DRAIN_MS);
 		if (given) return finish(ended ? given : { ...given, outcome: "uncertain", unconfirmed: true, notes: [...given.notes, "dio su respuesta, pero no pude confirmar que su proceso terminara"] });
 		finish(lost(ended ? `Tuve que cerrar su proceso, porque ${because}.` : "No pude confirmar que su proceso terminara: puede seguir y gastar.", ended ? {} : { unconfirmed: true }));
 	};
@@ -228,7 +232,10 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 			left();
 			if (!settled) drain = setTimeout(() => conclude(code, signal), DRAIN_MS);
 		});
-		made.once("close", conclude);
+		made.once("close", (code, signal) => {
+			allHeard();
+			conclude(code, signal);
+		});
 		tell({ order });
 	} catch (err) {
 		notOpened(err);

@@ -181,6 +181,8 @@ test("process: what had left is known by its record, when it could not say it", 
 	record(step, { kind: "step_started", step: "uno", runId: plan });
 	record(other, { kind: "step_started", step: "uno", runId: plan });
 	assert.deepEqual(askedOf(plan, where.logs), { asked: false, waiting: false }, "a step has no steps");
+	writeFileSync(join(where.logs, `${other}.jsonl`), `{"kind":"model_requ\n{"kind":"limit"}\n`);
+	assert.deepEqual(askedOf(plan, where.logs), { asked: true, waiting: true }, "a line of it is broken");
 	rmSync(join(where.logs, `${other}.jsonl`));
 	mkdirSync(join(where.logs, `${other}.jsonl`));
 	assert.deepEqual(askedOf(plan, where.logs), { asked: true, waiting: true }, "it is there, and cannot be read");

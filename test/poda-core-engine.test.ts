@@ -500,7 +500,7 @@ test("what an earlier run spent is not forgotten: neither an answer thrown away 
 	const mute = script(asks(call("read", { path: "src/saludo.ts" })), () => ((withdrawn = [scope]), says("Devuelve hola", { account: null })));
 	const first = await start(where, mute.provider, { withdrawn: () => withdrawn }).done;
 	const most = readJournal(first.runId, where.logs)!.discarded[0]!.tokens;
-	assert.ok(most > CORE_LIMITS.maxAnswerTokens);
+	assert.ok(most > 100, `${most}`);
 	const cut = new ProviderError("Se cortó", true, "PROVIDER_UNAVAILABLE", "provider_or_account");
 	const second = await start(where, script(cut).provider, { sessionId: first.runId }).done;
 	assert.equal(second.accountPartial, true);
@@ -515,6 +515,20 @@ test("what an earlier run spent is not forgotten: neither an answer thrown away 
 	const last = await start(where, model.provider, { sessionId: stopped.runId }).done;
 	assert.deepEqual([last.outcome, last.account?.inputTotal, model.seen[0]!.messages.filter((one) => one.role === "tool").length], ["finished", 300, 2]);
 	assert.deepEqual([readJournal(last.runId, where.logs)!.uncertain, readJournal(last.runId, where.logs)!.uncertainTokens], [1, pending]);
+});
+
+test("what an answer without a figure counted for is the same however many times the run is gone on with", async (t) => {
+	const where = folder(t);
+	const path = join(where.root, "src", "grande.txt");
+	writeFileSync(path, `${"palabra ".repeat(10)}\n`.repeat(150));
+	const cut = new ProviderError("Se cortó", true, "PROVIDER_UNAVAILABLE", "provider_or_account");
+	const mute = { account: null };
+	const first = await start(where, script({ ...asks(call("read", { path: "src/grande.txt" })), ...mute }, { ...asks(call("read", { path: "src/main.ts" }, "c2")), ...mute }, cut).provider).done;
+	const counted = (runId: string) => readJournal(runId, where.logs)!.answers.map((one) => one.tokens);
+	assert.ok(counted(first.runId)[1]! > 4_000, `${counted(first.runId)}`);
+	writeFileSync(path, "poco\n");
+	const second = await start(where, script(cut).provider, { sessionId: first.runId }).done;
+	assert.deepEqual(counted(second.runId), counted(first.runId));
 });
 
 test("what was read before still counts as read after a run that could not read it again", async (t) => {
@@ -553,9 +567,10 @@ test("of a key nothing is left, not even its ends, wherever it is written", (t) 
 	const keys = ["primera-clave-inventada-larga", FAKE_KEY];
 	const said = `API_KEY=${FAKE_KEY} y ${keys[0]}`;
 	assert.ok(!hideKeys(said, keys).includes("****"), hideKeys(said, keys));
+	assert.ok(!hideKeys(`${keys[0]}-y-su-final`, [keys[0]!, `${keys[0]}-y-su-final`]).includes("final"), "one inside another");
 	const id = newRunId("core.lectura");
 	const journal = new CoreJournal(id, where.logs, (text) => hideKeys(text, keys));
-	journal.event({ kind: "model_answer", request: "r", account: null, servedModel: { known: false, why: "" } }, { text: said, calls: [] });
+	journal.event({ kind: "model_answer", request: "r", account: null, servedModel: { known: false, why: "" }, tokens: 1 }, { text: said, calls: [] });
 	const log = readFileSync(join(where.logs, `${id}.jsonl`), "utf8");
 	assert.ok(!log.includes("****") && !log.includes(FAKE_KEY), log);
 });
