@@ -2824,6 +2824,8 @@ async function controlTest(action: string, options: DelegateToolOptions, control
 		});
 		if (stopped.kind === "timeout") return text(`The stop of test ${state.name} is not confirmed yet: it may still be running.`, true);
 		state.collected = true;
+		// Its count is let go only when nothing of it is left.
+		if (testInProgress(options)) return text(`The stop of test ${state.name} is not confirmed: something that it started may still be running, and nothing can be written until it ends.\n\n${resultText(stopped.result)}`, true);
 		return text(`test ${state.name} stopped.\n\n${resultText(stopped.result)}`, stopped.result.isError === true);
 	}
 	// wait
