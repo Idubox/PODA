@@ -55,12 +55,15 @@ test("token accounting: null stays null, unknown semantics do not subtract, and 
 	assert.equal(unknown.cacheAccounting, "unknown");
 	assert.deepEqual([unknown.newInput, unknown.cacheRead], [100, 50], "unknown semantics are not subtracted");
 	assert.equal(unknown.reasoningAccounting, "unknown");
-	for (const harness of ["kimi", "qwen", "mcode"]) {
+	for (const harness of ["kimi", "mcode"]) {
 		const account = tokenAccount(harness, usage(harness, { inputTokens: 1000, cacheReadTokens: 200, cacheWriteTokens: null }))!;
 		assert.equal(account.cacheAccounting, "unknown", harness);
 		assert.equal(account.newInput, 1000, `${harness} does not subtract`);
 		assert.equal(account.cacheWrite, null);
 	}
+	// Seen in Qwen 0.35.0 with a provider of PODA: three requests of 1200, of which 1000 come from cache, are said as 3600 and 3000.
+	const qwen = tokenAccount("qwen", usage("qwen", { inputTokens: 3600, cacheReadTokens: 3000, outputTokens: 120 }))!;
+	assert.deepEqual([qwen.cacheAccounting, qwen.newInput, qwen.cacheRead], ["inclusive", 600, 3000]);
 	// Even a harness that usually includes the cache must treat a bigger cache as apart.
 	const fold = tokenAccount("codex", usage("codex", { inputTokens: 100, cacheReadTokens: 5000 }))!;
 	assert.deepEqual([fold.cacheAccounting, fold.newInput, fold.cacheRead], ["separate", 100, 5000]);

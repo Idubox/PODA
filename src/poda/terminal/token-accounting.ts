@@ -2,8 +2,9 @@
  * One accounting of what a harness reported, shared by the screen, the history and the orchestrator.
  *
  * Harnesses report the same things differently: Claude, OpenCode, Pi and gentle-shell give cache apart from input;
- * Codex and Command Code count cache inside input; OpenCode gives reasoning apart while Codex and Pi count it inside
- * output. Every category here is either the reported number or null: a missing number is never turned into zero.
+ * Codex, Command Code and Qwen count cache inside input (Qwen 0.35.0: input_tokens 3600 with cache_read_input_tokens 3000 for three
+ * 1200-token requests); OpenCode gives reasoning apart while Codex and Pi count it inside output. Every category here is either the
+ * reported number or null: a missing number is never turned into zero.
  */
 import { canonicalHarnessName } from "../../session-policy.js";
 import type { ReasoningAccountingMode, UsageReport } from "../../types.js";
@@ -40,7 +41,7 @@ export interface TokenAccount {
 }
 
 const SEPARATE_CACHE = new Set(["claude", "opencode", "pi", "gentle-shell"]);
-const INCLUSIVE_CACHE = new Set(["codex", "commandcode"]);
+const INCLUSIVE_CACHE = new Set(["codex", "commandcode", "qwen"]);
 const SEPARATE_REASONING = new Set(["opencode"]);
 const INCLUSIVE_REASONING = new Set(["claude", "codex", "pi", "gentle-shell"]);
 

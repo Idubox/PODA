@@ -20,7 +20,7 @@ import { collectDoctorReport, compareVersions, defaultDoctorDeps, findOnPath, gi
 import { getIduConfigPath } from "./config-defaults.js";
 import { captureCliFingerprint } from "./cli-fingerprint.js";
 import { unwrapCmdExecutable } from "./cmdline.js";
-import { installedCapabilityFrom, loadCapabilityReports, type CapabilityReport, type InstalledCapability } from "./cli-capabilities.js";
+import { installedCapabilityFrom, loadCapabilityReports, wrapHumanText, type CapabilityReport, type InstalledCapability } from "./cli-capabilities.js";
 import { contractForPackage } from "./harness-contract.js";
 import type { CliBinaryFingerprint } from "./types.js";
 
@@ -168,19 +168,57 @@ export interface WingetRow {
  */
 export function parseWingetUpgrade(text: string): WingetRow[] {
 	const lines = text.split(/\r?\n/).map((l) => l.replace(/^.*[\b\r]/, ""));
+	const rows: WingetRow[] = [];
+	let starts: number[] | null = null;
+	for (let index = 0; index < lines.length; index++) {
+		const line = lines[index]!;
+		if (/^-{10,}\s*$/.test(line.trim())) {
+			// Each table has its own header and column positions; a separator is never a row.
+			const header = lines[index - 1] ?? "";
+			const found: number[] = [];
+			const re = /\S+/g;
+			for (let m = re.exec(header); m; m = re.exec(header)) found.push(m.index);
+			starts = found.length >= 4 ? found : null;
+			continue;
+		}
+		if (!line.trim()) {
+			starts = null;
+			continue;
+		}
+		if (!starts) continue;
+		if (/^-+\s*$/.test(line.trim()) || line.length < starts[3]!) continue;
+		const columns = starts;
+		const col = (i: number) => line.slice(columns[i], i + 1 < columns.length ? columns[i + 1] : undefined).trim();
+		const row = { name: col(0), id: col(1), installed: col(2), available: col(3) };
+		if (!row.id || /\s/.test(row.id) || /^-+$/.test(row.id) || /^-+$/.test(row.available) || !row.available) continue;
+		rows.push(row);
+	}
+	return rows;
+}
+
+export interface WingetInstalledRow {
+	name: string;
+	id: string;
+	installed: string;
+}
+
+/** Parses `winget list`: installed apps, including the ones `winget upgrade` no longer lists because they are current. */
+export function parseWingetInstalled(text: string): WingetInstalledRow[] {
+	const lines = text.split(/\r?\n/).map((l) => l.replace(/^.*[\b\r]/, ""));
 	const sep = lines.findIndex((l) => /^-{10,}\s*$/.test(l.trim()));
 	if (sep < 1) return [];
 	const header = lines[sep - 1];
 	const starts: number[] = [];
 	const re = /\S+/g;
 	for (let m = re.exec(header); m; m = re.exec(header)) starts.push(m.index);
-	if (starts.length < 4) return [];
-	const rows: WingetRow[] = [];
+	if (starts.length < 3) return [];
+	const rows: WingetInstalledRow[] = [];
 	for (const line of lines.slice(sep + 1)) {
-		if (line.length < starts[3]) continue;
+		if (line.length < starts[2]) continue;
 		const col = (i: number) => line.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : undefined).trim();
-		const row = { name: col(0), id: col(1), installed: col(2), available: col(3) };
-		if (!row.id || /\s/.test(row.id) || !row.available) continue;
+		const row = { name: col(0), id: col(1), installed: col(2) };
+		if (!row.id || /\s/.test(row.id) || !row.installed) continue;
+		if (/^-+$/.test(row.id) || row.id.toLowerCase() === "id") continue;
 		rows.push(row);
 	}
 	return rows;
@@ -464,11 +502,16 @@ export async function collectInventory(deps: InventoryDeps = defaultInventoryDep
 	const watch = [...WINGET_ANCHORS, ...deps.wingetWatch];
 	if (deps.platform === "win32" || deps.which("winget")) {
 		const winget = deps.run("winget", ["upgrade", "--include-unknown", "--disable-interactivity", "--accept-source-agreements"]);
+		const upgradeUnavailable =
+			winget.status !== 0 ||
+			/sin\s+conexi[oó]n|offline|no\s+(?:hay\s+)?(?:internet|conexi[oó]n)|without\s+internet|network|could\s+not\s+connect|conexi[oó]n|couldn['’]t\s+connect|0x80072efd|0x80073d1f/i.test(`${winget.stdout}\n${winget.stderr}`);
 		for (const row of parseWingetUpgrade(winget.stdout)) {
 			if (!watch.some((w) => row.id.toLowerCase().startsWith(w.toLowerCase()))) continue;
 			const scope = wingetScopeOf(row.id, deps);
 			const requiresAdmin = scope === "machine";
-			const installed = row.installed.replace(/^<\s*/, "");
+			// "< 2.45.0" is not exactly 2.45.0: keep the marker so it cannot compare as that exact version.
+			const installed = row.installed.trim();
+			const approximate = /^</.test(installed);
 			add(
 				item({
 					id: `winget:${row.id}`,
@@ -478,9 +521,39 @@ export async function collectInventory(deps: InventoryDeps = defaultInventoryDep
 					installed,
 					latest: row.available,
 					// winget also lists the ones whose version it does not know: that is not a newer version.
-					updateAvailable: isNewerThan(installed, row.available),
+					updateAvailable: approximate ? null : isNewerThan(installed, row.available),
 					update: ["winget", "upgrade", "--id", row.id, "--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"],
 					...(requiresAdmin ? { requiresAdmin: true, notes: ["requiere administrador: está instalada para todo el equipo (ámbito máquina)"] } : {}),
+				}),
+			);
+		}
+		// `winget upgrade` stops listing an app once it is current: read installed anchored apps too, or updating Node, Git,
+		// gh or an anchored app makes it disappear from the inventory although it is still installed.
+		const listed = deps.run("winget", ["list", "--disable-interactivity", "--accept-source-agreements"]);
+		for (const row of parseWingetInstalled(listed.stdout)) {
+			if (!watch.some((w) => row.id.toLowerCase().startsWith(w.toLowerCase()))) continue;
+			const id = `winget:${row.id}`;
+			if (items.has(id)) continue;
+			const installed = row.installed.trim();
+			const approximate = /^</.test(installed);
+			const known = !upgradeUnavailable && !approximate;
+			add(
+				item({
+					id,
+					name: row.name,
+					kind: "app",
+					source: "winget",
+					installed,
+					latest: known ? installed : null,
+					updateAvailable: known ? isNewerThan(installed, installed) : null,
+					update: null,
+					notes: [
+						known
+							? "está al día; winget no ofrece una versión nueva"
+							: upgradeUnavailable
+								? "no se pudo comprobar si hay una versión nueva: winget upgrade falló o está sin conexión"
+								: "winget no conoce la versión exacta instalada",
+					],
 				}),
 			);
 		}
@@ -632,42 +705,43 @@ export async function readReleaseNotes(it: InventoryItem, deps: Pick<InventoryDe
 
 // ---------------------------------------------------------------- output
 
-const capabilityLabel = (capability: InstalledCapability | undefined): string =>
-	!capability
-		? ""
-		: capability.state === "works"
-			? "works as agent (as orchestrator: sin comprobar)"
-			: capability.state === "not-operational"
-				? capability.doubtful
-					? "doubtful"
-					: "not operational"
-				: capability.reason === "sin comprobación local"
-					? "sin comprobación local"
-					: "not checked";
+const capabilityLabel = (capability: InstalledCapability | undefined): string => {
+	if (!capability) return "";
+	if (capability.state === "works") return "funciona como agente · como orquestador: sin comprobar";
+	if (capability.state === "not-operational") {
+		if (capability.doubtful) return capability.reason.startsWith("fallo") ? capability.reason : `fallo dudoso: ${capability.reason}`;
+		return capability.reason.startsWith("fallo") ? capability.reason : `falló: ${capability.reason}`;
+	}
+	if (capability.reason === "sin comprobación local") return "sin comprobación local";
+	if (capability.reason.startsWith("comprobación caducada")) return capability.reason;
+	return capability.reason && capability.reason !== "no comprobado" ? `no comprobado: ${capability.reason}` : "no comprobado";
+};
 
-export function formatInventory(items: InventoryItem[], options: { all?: boolean } = {}): string {
+export function formatInventory(items: InventoryItem[], options: { all?: boolean; width?: number } = {}): string {
+	const width = options.width ?? 88;
 	const shown = items.filter((i) => options.all || i.updateAvailable === true || i.status === "broken" || i.capability?.state === "not-operational");
-	if (shown.length === 0) return `All ${items.length} tracked items are current. Use --all to list them.`;
+	if (shown.length === 0) return `Los ${items.length} componentes vigilados (CLIs, servidores MCP y apps ancladas) están al día. Usa --all para verlos todos.`;
 	const rows = shown.map((i) => [
 		i.name,
 		i.kind,
 		i.installed ?? "-",
 		i.latest ?? "-",
-		i.status === "broken" ? "broken" : i.updateAvailable === true ? "update" : i.updateAvailable === false ? "current" : "unknown",
+		i.status === "broken" ? "roto" : i.updateAvailable === true ? "actualizar" : i.updateAvailable === false ? "al día" : "sin dato",
 		capabilityLabel(i.capability),
 		i.usedBy.join("; "),
 	]);
-	const header = ["item", "kind", "installed", "latest", "state", "works", "used by"];
+	const header = ["componente", "tipo", "instalada", "candidata", "estado", "papel", "lo usa"];
 	const widths = header.map((h, c) => Math.max(h.length, ...rows.map((r) => r[c].length)));
 	const line = (r: string[]) => r.map((v, c) => v.padEnd(widths[c])).join("  ").trimEnd();
 	const notes = shown.flatMap((i) => [
-		...i.notes.map((n) => `  ${i.name}: ${n}`),
+		...i.notes.flatMap((n) => wrapHumanText(`${i.name}: ${n}`, width)),
 		...(i.capability?.state === "not-operational"
-			? [
-					`  ${i.name}: ${i.capability.doubtful ? "dudoso" : "not operational"}: ${i.capability.reason}${i.capability.version ? ` · checked ${i.capability.version}` : ""}${i.capability.at ? ` · ${i.capability.at}` : ""}`,
-				]
+			? wrapHumanText(
+					`${i.name}: ${i.capability.reason.startsWith("fallo") ? i.capability.reason : `${i.capability.doubtful ? "fallo dudoso" : "falló"}: ${i.capability.reason}`}${i.capability.version ? ` · comprobada la versión ${i.capability.version}` : ""}${i.capability.at ? ` · ${i.capability.at}` : ""}`,
+					width,
+				)
 			: []),
 	]);
 	const hidden = items.length - shown.length;
-	return [line(header), ...rows.map(line), ...notes, ...(hidden > 0 ? [`(${hidden} current items hidden; --all lists them)`] : [])].join("\n");
+	return [line(header), ...rows.map(line), ...notes, ...(hidden > 0 ? [`(${hidden} componentes al día ocultos; --all los lista. El recuento vigilado incluye CLIs, servidores MCP y apps ancladas instaladas.)`] : [])].join("\n");
 }

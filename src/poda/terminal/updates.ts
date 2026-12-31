@@ -182,12 +182,19 @@ export function podaUpdateUsers(item: PodaUpdateItem, processes: readonly PodaPr
 export type PodaUpdateState =
 	| { readonly kind: "checking" }
 	| { readonly kind: "verdict"; readonly verdict: PodaUpdateVerdict; readonly reason: string }
-	| { readonly kind: "waiting"; readonly users: readonly string[] }
+	| { readonly kind: "waiting"; readonly users: readonly string[]; readonly since?: string }
 	| { readonly kind: "installing"; readonly since: string }
 	| { readonly kind: "applied"; readonly version: string | null }
 	| { readonly kind: "failed"; readonly reason: string };
 
-export function podaUpdateStateText(state: PodaUpdateState | undefined): string {
+const elapsedSeconds = (since: string | undefined, nowMs: number): number | null => {
+	if (!since) return null;
+	const started = Date.parse(since);
+	if (!Number.isFinite(started)) return null;
+	return Math.max(0, Math.floor((nowMs - started) / 1000));
+};
+
+export function podaUpdateStateText(state: PodaUpdateState | undefined, nowMs = Date.now()): string {
 	if (!state) return "";
 	switch (state.kind) {
 		case "checking":
@@ -196,16 +203,21 @@ export function podaUpdateStateText(state: PodaUpdateState | undefined): string 
 			return state.verdict === "compatible"
 				? "compatible como agente (como orquestador: sin comprobar)"
 				: state.verdict === "review"
-					? `revisar: ${state.reason}`
+					? `revisar: ${sanitizeCliReason(state.reason)}`
 					: "sin comprobar: idu-pi no maneja su línea de comandos";
-		case "waiting":
-			return `esperando: lo usa ${state.users.slice(0, 3).join(", ")}${state.users.length > 3 ? ` y ${state.users.length - 3} más` : ""}`;
-		case "installing":
-			return "instalando…";
+		case "waiting": {
+			const seconds = elapsedSeconds(state.since, nowMs);
+			const elapsed = seconds === null ? "" : ` (${seconds} s)`;
+			return `esperando${elapsed}: lo usa ${state.users.slice(0, 3).join(", ")}${state.users.length > 3 ? ` y ${state.users.length - 3} más` : ""}`;
+		}
+		case "installing": {
+			const seconds = elapsedSeconds(state.since, nowMs);
+			return `instalando${seconds === null ? "" : ` (${seconds} s)`}…`;
+		}
 		case "applied":
-			return `aplicada${state.version ? ` (${state.version})` : ""}`;
+			return state.version ? `terminó: versión ${state.version} instalada` : "terminó: versión no informada";
 		case "failed":
-			return `falló: ${state.reason}`;
+			return `falló: ${sanitizeCliReason(state.reason)}`;
 	}
 }
 
@@ -320,10 +332,10 @@ export class PodaUpdater {
 		}
 	}
 
-	/** Checks when the last list is old, and then looks once a minute at what is due. */
+	/** Checks when the last list is old, looks at what is due, and repaints elapsed seconds while installing or waiting. */
 	public start(): void {
 		if (this.timer || this.stopped) return;
-		this.timer = setInterval(() => void this.tick(), 60_000);
+		this.timer = setInterval(() => void this.tick(), 1_000);
 		this.timer.unref();
 		void this.tick();
 	}
@@ -377,6 +389,8 @@ export class PodaUpdater {
 		const age = this.feed ? now - Date.parse(this.feed.checkedAt) : Number.POSITIVE_INFINITY;
 		if (!this.checking && !(age < this.refreshMs) && now >= this.retryAt) await this.check(true);
 		if (this.queue.length > 0 && now - this.lastRecheck >= this.recheckMs) await this.drain();
+		// Reuse the timer that already exists: while something installs or waits, repaint so elapsed seconds move.
+		if ([...this.states.values()].some((state) => state.kind === "installing" || state.kind === "waiting")) this.onChange();
 	}
 
 	/** Reads the list again. `quiet` is the check that PODA makes by itself: it says only what changed. */
@@ -393,7 +407,7 @@ export class PodaUpdater {
 			const degraded = this.notOperational().length;
 			if (!quiet || fresh.length > 0)
 				this.onEvent(
-					`Actualizaciones: ${this.pending().length} pendientes de ${this.feed!.tracked} cosas que usa PODA.${degraded ? ` ${degraded} no operativas (aparte).` : ""}${quiet && fresh.length ? ` Nuevas: ${fresh.map((item) => item.name).join(", ")}.` : ""} /actualizaciones para verlas.`,
+					`Actualizaciones: ${this.pending().length} pendientes de ${this.feed!.tracked} componentes vigilados (CLIs, servidores MCP y apps ancladas).${degraded ? ` ${degraded} no operativas (aparte).` : ""}${quiet && fresh.length ? ` Nuevas: ${fresh.map((item) => item.name).join(", ")}.` : ""} /actualizaciones para verlas.`,
 					"system",
 				);
 		} catch (err) {
@@ -590,7 +604,11 @@ export class PodaUpdater {
 				// PODA itself is always running: a list without it was not read, and nothing can be said to be free.
 				if (!processes.some((process) => process.pid === this.ownPid)) throw new Error("la lista de procesos no trae ni a PODA");
 			} catch (err) {
-				for (const id of this.queue) this.setState(id, { kind: "waiting", users: [`no pude ver los procesos (${shortError(err)})`] });
+				for (const id of this.queue) {
+					const prev = this.states.get(id);
+					const since = prev?.kind === "waiting" && prev.since ? prev.since : new Date(this.now()).toISOString();
+					this.setState(id, { kind: "waiting", users: [`no pude ver los procesos (${shortError(err)})`], since });
+				}
 				return;
 			}
 			if (this.stopped) return;
@@ -605,7 +623,9 @@ export class PodaUpdater {
 				}
 				const users = podaUpdateUsers(item, processes, this.ownPid);
 				if (users.length > 0) {
-					this.setState(id, { kind: "waiting", users: [...new Set(users.map((user) => `${user.name} (${user.pid})`))] });
+					const prev = this.states.get(id);
+					const since = prev?.kind === "waiting" && prev.since ? prev.since : new Date(this.now()).toISOString();
+					this.setState(id, { kind: "waiting", users: [...new Set(users.map((user) => `${user.name} (${user.pid})`))], since });
 					continue;
 				}
 				next = { item, plan };
@@ -628,7 +648,8 @@ export class PodaUpdater {
 			// The list may be hours old and another terminal may have updated it since: what counts is what is there now.
 			const before = await this.port.installedVersion(listed).catch(() => null);
 			if (this.stopped) return;
-			const unread = before === null && listed.installed !== null && listed.id.startsWith("npm:");
+			// npm always has a command of its own; winget apps only when one is mapped. A command that was there but could not be read is not installed over.
+			const unread = before === null && listed.installed !== null && hasOwnCommand(listed);
 			if (unread || (before !== null && isNewerThan(before, listed.latest) !== true)) {
 				const reason = unread ? "no pude leer qué versión hay instalada ahora; no instalé nada, búscalas de nuevo" : `ahora está en ${before} y la lista era antigua; no instalé nada, búscalas de nuevo`;
 				this.setState(listed.id, { kind: "failed", reason });
@@ -672,9 +693,10 @@ export class PodaUpdater {
 			this.feed = feed;
 		}
 		const current = (this.feed ?? feed).items;
+		const fresh = current.find((candidate) => candidate.id === item.id);
 		let actual: string | null | undefined;
 		let versionKnown = false;
-		if (this.port.installedVersion) {
+		if (this.port.installedVersion && hasOwnCommand(item)) {
 			try {
 				actual = await this.port.installedVersion(item);
 				versionKnown = true;
@@ -684,8 +706,8 @@ export class PodaUpdater {
 			}
 		}
 		if (!versionKnown) {
-			const fresh = current.find((candidate) => candidate.id === item.id);
-			actual = fresh ? fresh.installed : item.latest;
+			// A winget app with no command of its own is read from the list just fetched; never assume the wanted version.
+			actual = fresh ? fresh.installed : null;
 		}
 		const rollback = podaUpdateRollbackCommand(item, plan, item.installed);
 		if (actual === null || actual === undefined) {
@@ -853,16 +875,12 @@ const WINGET_COMMANDS: readonly (readonly [string, string])[] = [
 	["github.cli", "gh"],
 	["openjs.nodejs", "node"],
 	["python.python", "python"],
-	["anthropic.claude", "claude"],
+	// anthropic.claude is the desktop app, not Claude Code: only the CLI package owns the `claude` command.
+	["anthropic.claudecode", "claude"],
 	["google.antigravity", "agy"],
 ];
 
 function commandForItem(item: PodaUpdateItem): string | null {
-	if (item.id.startsWith("npm:")) {
-		const contract = contractForPackage(item.name);
-		if (contract) return contract.bin;
-		return item.name.split("/").pop() || null;
-	}
 	if (item.id.startsWith("family:")) return item.name;
 	if (item.id.startsWith("winget:")) {
 		const id = item.id.slice("winget:".length).toLowerCase();
@@ -871,28 +889,44 @@ function commandForItem(item: PodaUpdateItem): string | null {
 	return null;
 }
 
-/** The version there is now: what its program says or, for a package of npm, what npm has installed. `run` only for the tests. */
-export async function installedVersionOf(item: PodaUpdateItem, run: typeof capture = capture): Promise<string | null> {
-	const command = commandForItem(item);
-	if (command) {
-		try {
-			const resolved = unwrapCmdExecutable(command, ["--version"]);
-			const result = await run(resolved.command, resolved.args);
-			// One that fails may name the version of anything else.
-			const version = result.ok ? parseVersion(`${result.stdout}\n${result.stderr}`) : null;
-			if (version) return version;
-		} catch {
-			// Not a program, or one that does not start: what npm installed says it too.
-		}
+/** Whether this item's version can be read from a command it owns, as npm packages always can. */
+const hasOwnCommand = (item: PodaUpdateItem): boolean => item.id.startsWith("npm:") || commandForItem(item) !== null;
+
+/** The npm beside this Node: the one that installs, whatever other npm the PATH finds first. On Windows npm is a .cmd, and its JavaScript needs no shell. */
+function installerNpm(): string {
+	const beside = [["node_modules"], ["..", "lib", "node_modules"]].map((folder) => join(dirname(process.execPath), ...folder, "npm", "bin", "npm-cli.js"));
+	return beside.find((path) => existsSync(path)) ?? beside[0]!;
+}
+
+/** The version a program says of itself, or null when its lines name more than one: a notice of a new version is not the installed one. */
+export function spokenVersion(output: string): string | null {
+	const said = new Set<string>();
+	for (const line of output.split(/\r?\n/)) {
+		// Every version on a line counts: a notice naming another version must not be taken for the installed one.
+		for (const match of line.matchAll(/v?(\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/gi)) said.add(match[1]!);
 	}
-	if (!item.id.startsWith("npm:")) return null;
+	return said.size === 1 ? [...said][0]! : null;
+}
+
+/**
+ * The version there is now. Of a package of npm, the one in the folder where the installer would write: the program of the PATH may be
+ * another copy, and an older one there would let a newer package be replaced. Of the rest, what its program says. `run` only for the tests.
+ */
+export async function installedVersionOf(item: PodaUpdateItem, run: typeof capture = capture): Promise<string | null> {
 	try {
-		const npm = unwrapCmdExecutable("npm", ["root", "-g"]);
-		const root = await run(npm.command, npm.args);
-		const folder = root.stdout.trim();
-		if (!root.ok || !isAbsolute(folder)) return null;
-		const found = JSON.parse(readFileSync(join(folder, ...item.name.split("/"), "package.json"), "utf8")) as { version?: unknown };
-		return typeof found.version === "string" ? parseVersion(found.version) : null;
+		if (item.id.startsWith("npm:")) {
+			const root = await run(process.execPath, [installerNpm(), "root", "-g"]);
+			const folder = root.stdout.trim();
+			if (!root.ok || !isAbsolute(folder)) return null;
+			const found = JSON.parse(readFileSync(join(folder, ...item.name.split("/"), "package.json"), "utf8")) as { version?: unknown };
+			return typeof found.version === "string" ? parseVersion(found.version) : null;
+		}
+		const command = commandForItem(item);
+		if (!command) return null;
+		const resolved = unwrapCmdExecutable(command, ["--version"]);
+		const result = await run(resolved.command, resolved.args);
+		// One that fails may name the version of anything else.
+		return result.ok ? (spokenVersion(result.stdout) ?? (result.stdout.trim() ? null : spokenVersion(result.stderr))) : null;
 	} catch {
 		return null;
 	}
@@ -915,11 +949,13 @@ async function recheckItemCapability(item: PodaUpdateItem): Promise<PodaInstalle
 	};
 }
 
-export function idupiUpdatesPort(root = join(getIduHome(), "runtime", "poda-terminal")): PodaUpdatesPort {
+/** `ask` only for the tests: what the installed idu-pi answers. */
+export function idupiUpdatesPort(root = join(getIduHome(), "runtime", "poda-terminal"), ask: typeof idupi = idupi): PodaUpdatesPort {
 	const statePath = join(root, "updates.json");
 	return {
 		check: async () => {
-			const result = await idupi(["updates", "--json"]);
+			// Without --all, what is current is hidden: an app that was just updated would be missing, and its version unknown.
+			const result = await ask(["updates", "--all", "--json"]);
 			if (!result.ok && !result.stdout.trim()) throw new Error(sanitizeCliReason(result.stderr.trim().slice(-300)) || "idu-pi updates falló");
 			const parsed = parseJsonOutput(result.stdout);
 			return { items: podaUpdateItems(parsed.items), tracked: typeof parsed.tracked === "number" ? parsed.tracked : 0, checkedAt: new Date().toISOString() };
@@ -958,8 +994,7 @@ export function idupiUpdatesPort(root = join(getIduHome(), "runtime", "poda-term
 		},
 		run: async (plan) => {
 			if (plan.kind === "npm") {
-				// npm on Windows is a .cmd: its JavaScript runs under this same Node, without a shell.
-				const npmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+				const npmCli = installerNpm();
 				if (!existsSync(npmCli)) return { ok: false, output: `no encontré npm junto a Node (${npmCli})` };
 				const result = await capture(process.execPath, [npmCli, ...plan.args]);
 				return { ok: result.ok, output: `${result.stdout}\n${result.stderr}` };
