@@ -448,8 +448,8 @@ export function extractUsage(stdout: string, harness = ""): UsageReport {
 	};
 }
 
-/** CLIs that report the whole conversation in each run instead of that run (Codex: seen by `idu-pi updates --check`). */
-export const COUNTS_WHOLE_SESSION: ReadonlySet<string> = new Set(["codex"]);
+/** CLIs that report the whole conversation in each run instead of that run (Codex and Qwen: seen by `idu-pi updates --check`). */
+export const COUNTS_WHOLE_SESSION: ReadonlySet<string> = new Set(["codex", "qwen"]);
 
 /**
  * What one run spent, when its CLI reports the total of the conversation and `earlier` holds what each run before it spent. Without

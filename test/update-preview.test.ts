@@ -114,14 +114,14 @@ test("preview tries the new version whole: only what the installed one does bett
 		assert.doesNotMatch(worse.reason, /about cost/);
 		const repaired = await preview(["tokens"], ["start"]);
 		assert.equal(repaired.verdict, "review");
-		assert.match(repaired.reason, /it starts and the installed one does not, but it still fails: tokens/);
+		assert.match(repaired.reason, /la candidata falló, pero la instalada tampoco arranca, así que no hay base para comparar: tokens/);
 		asked.length = 0;
 		await preview([], []);
 		assert.deepEqual(asked, ["candidate"], "the installed one is not tried when nothing failed");
 		// Fixed: a candidate that cannot start is never compatible just because its install scripts were not run.
 		const cannotStart = await preview(["start"], []);
 		assert.deepEqual([cannotStart.verdict, cannotStart.tried], ["review", 3]);
-		assert.match(cannotStart.reason, /the candidate did not start here/);
+		assert.match(cannotStart.reason, /la candidata no arrancó aquí/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -142,19 +142,19 @@ test("preview separates no regressions from the installed CLI working, and never
 		const cannotStart = await withCap(["start"], []);
 		assert.equal(cannotStart.verdict, "review", "both broken is not compatible");
 		assert.deepEqual(cannotStart.installedCapability, broken);
-		assert.match(cannotStart.reason, /the installed version is not operational \(it did not finish/);
-		assert.match(formatPreview(cannotStart), /installed: not operational \(it did not finish/);
+		assert.match(cannotStart.reason, /la versión instalada no es operativa \(it did not finish/);
+		assert.match(formatPreview(cannotStart), /instalada 2\.4\.6: falló \(it did not finish/);
 
 		const fixed = await withCap([], []);
 		assert.equal(fixed.verdict, "compatible");
-		assert.match(fixed.reason, /the installed version is not operational/);
+		assert.match(fixed.reason, /la versión instalada no es operativa/);
 
 		const unchecked = await previewUpdate(codexItem(), {
 			...deps(dir, OLD_HELP),
 			installedCapability: () => ({ state: "not-checked", reason: "not checked" }),
 		});
-		assert.match(formatPreview(unchecked), /installed: not checked/);
-		assert.doesNotMatch(formatPreview(unchecked), /installed: works/);
+		assert.match(formatPreview(unchecked), /instalada 2\.4\.6: no comprobado/);
+		assert.doesNotMatch(formatPreview(unchecked), /funciona como agente/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -178,4 +178,35 @@ test("breakingLines treats a Breaking heading as a section and matches used flag
 		{ line: "- `getShellConfig()` returns env", relevant: false },
 		{ line: "- removed `--tools` alias", relevant: true },
 	]);
+});
+
+test("preview is never compatible with unknown or failed necessary checks, even when the installed one fails too", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "idu-preview-test-"));
+	try {
+		const report = (checks: Array<{ id: string; state: "ok" | "failed" | "unknown"; detail: string }>, version: string): CapabilityReport =>
+			({ harness: "opencode", version, sha: "s", contract: "c", at: "", tookMs: 1, checks }) as CapabilityReport;
+		for (const id of ["isolation", "readonly"] as const) {
+			const unknown = await previewUpdate(codexItem(), {
+				...deps(dir, OLD_HELP),
+				installedCapability: () => ({ state: "works", reason: "" }),
+				tryCli: async () => report([{ id: "start", state: "ok", detail: "" }, { id, state: "unknown", detail: "not probed" }], "2.5.0"),
+			});
+			assert.equal(unknown.verdict, "review", `${id} unknown must not be compatible`);
+			assert.match(unknown.reason, /sin comprobar/i);
+			const failed = await previewUpdate(codexItem(), {
+				...deps(dir, OLD_HELP),
+				installedCapability: () => ({ state: "not-operational", reason: "fallo: old also failed" }),
+				tryCli: async (_h, _c, which) =>
+					report([{ id: "start", state: "ok", detail: "" }, { id, state: "failed", detail: "hole" }], which === "candidate" ? "2.5.0" : "2.4.6"),
+			});
+			assert.equal(failed.verdict, "review", `${id} failed must not be compatible even when installed fails it`);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("breakingLines: headings that deny breaking changes do not open a section", () => {
+	const found = breakingLines("## Non-breaking changes\n- new helper\n## No breaking changes\n- faster\n## Breaking Changes\n- dropped `--fork`", ["--fork"]);
+	assert.deepEqual(found, [{ line: "- dropped `--fork`", relevant: true }]);
 });

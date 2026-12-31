@@ -205,14 +205,14 @@ test("#871(3): preview never calls a candidate that does not start or is another
 			previewDeps(dir, { tryCli: async (_h, _c, which) => capReport(which === "candidate" ? "2.8.0" : "2.7.0", [{ id: "start", state: "failed", detail: "did not start" }]) }),
 		);
 		assert.equal(cannotStart.verdict, "review");
-		assert.match(cannotStart.reason, /did not start|the candidate did not start/);
+		assert.match(cannotStart.reason, /no arrancó/);
 
 		const wrongVersion = await previewUpdate(
 			OPENCODE_ITEM,
 			previewDeps(dir, { tryCli: async (_h, _c, which) => capReport(which === "candidate" ? "2.7.0" : "2.7.0", [{ id: "start", state: "ok", detail: "" }]) }),
 		);
 		assert.equal(wrongVersion.verdict, "review");
-		assert.match(wrongVersion.reason, /not the requested candidate 2\.8\.0/);
+		assert.match(wrongVersion.reason, /no la candidata pedida 2\.8\.0/);
 
 		const helpOnly = await previewUpdate(OPENCODE_ITEM, previewDeps(dir));
 		assert.equal(helpOnly.verdict, "review", "its help alone proves nothing, and automatic mode installs what is compatible");
@@ -258,7 +258,7 @@ test("#871(4): the six start-failure classes are structured and saved with count
 		assert.equal(report.diagnosis?.responses, 0);
 		assert.equal(report.diagnosis?.exitCode, 0);
 		assert.ok((report.diagnosis?.tookMs ?? -1) >= 0);
-		assert.match(report.checks.find((check) => check.id === "start")!.detail, /code 0; 0 requests, 0 responses/);
+		assert.match(report.checks.find((check) => check.id === "start")!.detail, /código 0; 0 peticiones, 0 respuestas/);
 		assert.match(report.checks.find((check) => check.id === "start")!.detail, /fetch failed/);
 		const saved = JSON.stringify(report);
 		for (const forbidden of ["11111111-2222-4333-8444-555555555501", "11111111-2222-4333-8444-555555555502", "private-user", "{\"type\"", "session_id"]) {
@@ -540,10 +540,74 @@ test("#871(7): a program that fails does not say its version; npm says the one i
 		writeFileSync(join(dir, "@qwen-code", "qwen-code", "package.json"), JSON.stringify({ version: "3.0.0" }));
 		assert.equal(await installedVersionOf(QWEN(), said(true)), "3.0.0");
 		assert.equal(await installedVersionOf(QWEN(), said(false)), null);
-		assert.equal(await installedVersionOf(QWEN(), async () => ({ ok: true, stdout: "v2.5.0", stderr: "" })), "2.5.0");
+		// Another copy in the PATH says another version: what the installer would replace is the one of its own npm.
+		const asked: string[] = [];
+		const otherCopy = async (command: string, args: readonly string[]) => {
+			asked.push(command);
+			return args.includes("--version") ? { ok: true, stdout: "1.0.0", stderr: "" } : { ok: true, stdout: `${dir}\n`, stderr: "" };
+		};
+		assert.equal(await installedVersionOf(QWEN(), otherCopy), "3.0.0", "an older copy in the PATH never opens the way to a downgrade");
+		assert.deepEqual(asked, [process.execPath], "it is asked to the npm of this Node, not to the one of the PATH");
 	} finally {
 		cleanup();
 	}
+});
+
+test("#871: a winget app without its own command takes the freshly listed version, never the wanted one, and refuses an unread own command", async () => {
+	const wingetTail = ["--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"];
+	const wingetNoCommand: PodaUpdateItem = { ...QWEN(), id: "winget:BlenderFoundation.Blender", name: "Blender", source: "winget", installed: "4.0.0", latest: "4.1.0", update: ["winget", "upgrade", "--id", "BlenderFoundation.Blender", ...wingetTail] };
+	const missingFresh = fakePort([wingetNoCommand], { afterInstall: () => [] });
+	const missingUpdater = new PodaUpdater(missingFresh.port, () => undefined, () => undefined, { ownPid: process.pid });
+	await missingUpdater.request(wingetNoCommand.id);
+	assert.equal(missingFresh.state.runs.length, 1);
+	assert.equal(missingUpdater.state(wingetNoCommand.id)?.kind, "failed", "without the fresh version it is unknown, not the wanted version");
+
+	const fresh = fakePort([wingetNoCommand], { afterInstall: (items) => items.map((item) => ({ ...item, installed: "4.1.0" })), installedVersion: async () => null });
+	const freshUpdater = new PodaUpdater(fresh.port, () => undefined, () => undefined, { ownPid: process.pid });
+	await freshUpdater.request(wingetNoCommand.id);
+	assert.equal(freshUpdater.state(wingetNoCommand.id)?.kind, "applied");
+	assert.equal(freshUpdater.lastAttempt(wingetNoCommand.id)?.to, "4.1.0");
+
+	const withCommand: PodaUpdateItem = { ...wingetNoCommand, id: "winget:Git.Git", name: "Git", update: ["winget", "upgrade", "--id", "Git.Git", ...wingetTail] };
+	const unread = fakePort([withCommand], { installedVersion: async () => null, versionBefore: null });
+	const unreadUpdater = new PodaUpdater(unread.port, () => undefined, () => undefined, { ownPid: process.pid });
+	await unreadUpdater.request(withCommand.id);
+	assert.equal(unread.state.runs.length, 0, "an own command that existed but could not be read is not installed over");
+	assert.match(podaUpdateStateText(unreadUpdater.state(withCommand.id)!), /no pude leer/);
+});
+
+test("#871: the list that PODA reads keeps what is current, so an app without its own command that was updated is applied", async () => {
+	const { dir, cleanup } = folder();
+	try {
+		const tail = ["--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"];
+		let blender: PodaUpdateItem = QWEN({ id: "winget:BlenderFoundation.Blender", name: "Blender", source: "winget", installed: "4.0.0", latest: "4.1.0", update: ["winget", "upgrade", "--id", "BlenderFoundation.Blender", ...tail] });
+		// As idu-pi does: without --all, only what has something to do is listed.
+		const real = idupiUpdatesPort(dir, async (args) => {
+			const items = [blender].filter((item) => args.includes("--all") || item.updateAvailable === true);
+			return { ok: true, stdout: JSON.stringify({ items, tracked: 1 }), stderr: "" };
+		});
+		const { port } = fakePort([blender], { installedVersion: async () => null, versionBefore: null });
+		const run = async () => {
+			blender = { ...blender, installed: "4.1.0", updateAvailable: false, update: null };
+			return { ok: true, output: "" };
+		};
+		const updater = new PodaUpdater({ ...port, check: real.check, run }, () => undefined, () => undefined, { ownPid: process.pid });
+		await updater.request(blender.id);
+		assert.deepEqual(updater.state(blender.id), { kind: "applied", version: "4.1.0" });
+		assert.equal(updater.pending().length, 0, "what is current is not offered");
+	} finally {
+		cleanup();
+	}
+});
+
+test("#871(7): a notice of a new version is not the installed one", async () => {
+	const git: PodaUpdateItem = { ...QWEN(), id: "winget:Git.Git", name: "Git" };
+	const says = (stdout: string, stderr = "") => async () => ({ ok: true, stdout, stderr });
+	assert.equal(await installedVersionOf(git, says("git version 2.56.1.windows.2\n")), "2.56.1");
+	assert.equal(await installedVersionOf(git, says("gh version 2.108.0 (2026-12-10)\nhttps://github.com/cli/cli/releases/tag/v2.108.0\n")), "2.108.0");
+	assert.equal(await installedVersionOf(git, says("2.1.0\n", "New version 2.2.0 available")), "2.1.0");
+	assert.equal(await installedVersionOf(git, says("New version 2.2.0 available\n2.1.0\n")), null, "two versions: nobody knows which one is installed");
+	assert.equal(await installedVersionOf(git, says("ready\n", "New version 2.2.0 available")), null);
 });
 
 test("#871(4): a CLI whose answer cannot be read is not operational, and its candidate is never compatible", async () => {
