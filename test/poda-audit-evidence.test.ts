@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
 import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from "../src/poda/terminal/agents.js";
-import { asksForChanges, auditEvidence, type AuditEvidence } from "../src/poda/terminal/audit-evidence.js";
+import { asksForChanges, auditEvidence, chunksOf, type AuditEvidence } from "../src/poda/terminal/audit-evidence.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { agentStandings, AUDIT_COMPLETE, auditVerdict, learningSummary, verifiedRuns } from "../src/poda/terminal/learning.js";
@@ -76,7 +76,7 @@ test("audit evidence: the diff and the new files are handed over; ignored, forbi
 	assert.equal(found.coverage, "partial", "something that changed was not shown");
 	assert.match(found.text, /Who made each change is not known/);
 	// The auditor is told the only line that PODA takes and when not to write it: PODA cannot understand every way of doubting.
-	assert.ok(found.text.includes(`with nothing after it: ${AUDIT_COMPLETE}\n`));
+	assert.ok(found.text.includes(`with nothing before or after it: ${AUDIT_COMPLETE}\n`));
 	assert.match(found.text, /do not write that line: say "Audit incomplete" and why/);
 	for (const end of ["", "\nNo problems found.", `\n${AUDIT_COMPLETE}`]) assert.equal(auditVerdict(`Audit incomplete: two files were too large.${end}`, true, "full"), "inconclusive", end);
 });
@@ -130,6 +130,11 @@ test("audit evidence: a commit or a range named in the request is what is review
 	assert.deepEqual([hashed("audita el último commit"), hashed(`revisa los cambios de ${second}..${third}`), hashed("audita los cambios")], [[], [], ["a.ts"]]);
 	write("a.ts", "tres\n");
 	assert.deepEqual([hashed("audita el último commit"), hashed(`revisa los cambios de ${second}..${third}`), hashed(`audita el commit ${second}`), hashed(`audita los commits ${second} y ${third}`)], [["a.ts"], ["a.ts"], [], ["a.ts"]]);
+	// Of several, what counts is what the last of them left, whatever the order they were named in.
+	assert.deepEqual(hashed(`audita los commits ${third} y ${second}`), ["a.ts"]);
+	assert.ok(ready(evidence(dir, { need: `audita los commits ${third} y ${second}` })).text.search(/\+dos/) < ready(evidence(dir, { need: `audita los commits ${third} y ${second}` })).text.search(/\+tres/));
+	write("a.ts", "dos\n");
+	assert.deepEqual([hashed(`audita los commits ${second} y ${third}`), hashed(`audita los commits ${third} y ${second}`), hashed(`audita el commit ${second}`)], [[], [], ["a.ts"]]);
 	write("a.ts", "sin commit\n");
 	assert.match(ready(evidence(dir, { need: "audita los cambios desde el último commit" })).text, /-tres\n\+sin commit/);
 	assert.match(blocked(evidence(dir, { need: "audita el commit abcdef1234" })), /commit abcdef1234 is not in this repository/);
@@ -156,6 +161,14 @@ test("audit evidence: what deletes a file says nothing of another one written th
 	rmSync(join(dir, "c.ts"));
 	write("nuevo.ts", "x".repeat(1_000_001));
 	assert.equal(ready(evidence(dir, { files: [join(dir, "nuevo.ts")] })).coverage, "partial", "nothing was given");
+});
+
+test("audit evidence: a diff is of the file it says, although others began or stopped being changed since the names were asked", () => {
+	const part = (path: string): string => `diff --git a/${path} b/${path}\nindex 1..2 100644\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-diff --git a/x b/x\n+2`;
+	assert.deepEqual(chunksOf(["a.ts", "dir con espacio/ñ.ts"], `${part("a.ts")}\n${part("dir con espacio/ñ.ts")}\n`)?.length, 2);
+	// `a.ts` was undone and `c.ts` written: two and two, and none is the one it seems.
+	for (const paths of [["a.ts", "b.ts"], ["b.ts"], ["c.ts", "b.ts"]]) assert.equal(chunksOf(paths, `${part("b.ts")}\n${part("c.ts")}\n`), null, paths.join());
+	assert.deepEqual(chunksOf([], ""), []);
 });
 
 test("audit evidence: a fingerprint is of what was shown, also while somebody writes the file", async (t) => {
@@ -277,7 +290,7 @@ test("audit: a blocked, inconclusive or partial audit never verifies the work, a
 	write("a.ts", "d\n");
 	// What it changed is known: without that, an audit leaves the work audited and no more.
 	f.records[0] = { ...f.records[0]!, changed: ["a.ts"] };
-	const clean = await audit(`Leí a.ts entero.\n\n${AUDIT_COMPLETE}`);
+	const clean = await audit(AUDIT_COMPLETE);
 	assert.deepEqual([clean.entry.verdict, clean.entry.clean], ["clean", true]);
 	assert.equal(verifiedRuns(f.records).size, 0, "the run did not say what it left");
 	f.records[0] = { ...f.records[0]!, fileHashes: { "a.ts": clean.entry.evidence!.hashes!["a.ts"]! } };
@@ -327,7 +340,7 @@ test("audit verdict: what three real auditors answered on 2026-12-29 to a review
 test("audit verdict: a review that speaks of blocked audits is not a blocked one", () => {
 	assert.equal(auditVerdict(BLOCKED_REPLY, true, "full"), "blocked");
 	assert.equal(auditVerdict("Audit blocked: the files cannot be opened.", true, null), "blocked");
-	assert.equal(auditVerdict("El código registra la auditoría bloqueada como incompleta.\n" + AUDIT_COMPLETE, true, "full"), "clean");
+	assert.equal(auditVerdict("El código registra la auditoría bloqueada como incompleta.\n" + AUDIT_COMPLETE, true, "full"), "inconclusive");
 	assert.equal(auditVerdict("- High: la clave queda en el registro", true, "full"), "defects");
 	assert.equal(auditVerdict(AUDIT_COMPLETE, false, "full"), "inconclusive");
 	assert.equal(auditVerdict(AUDIT_COMPLETE, true, "none"), "inconclusive");
