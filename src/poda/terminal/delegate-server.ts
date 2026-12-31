@@ -1692,7 +1692,7 @@ function lookExternalFile(raw: string, options: DelegateToolOptions): OutsideRea
 	const path = parsed?.path ?? raw;
 	const file = parsed ? externalFile(absolute(path)) : literal;
 	const task = sourceTask(options);
-	const grant = grantOf(task, fileScope("real" in file ? file.real : absolute(path)));
+	const grant = grantOf(task, fileScope("real" in file ? file.real : (file.place ?? absolute(path))));
 	// The same words whether it exists or not: what there is outside the project is not for a model to find out by asking.
 	if (!grant?.mark) return notAuthorized(options, kind, path, "real" in file ? fileScope(file.real) : null, `Solo se lee el archivo exacto que el usuario pide por su ruta completa. Si hace falta, díselo: puede pedirlo o escribir /fuentes permitir ${path}, que también le dice si no se puede (una clave, una base de datos, una carpeta privada).`);
 	const reused = isReused(options, grant) ? { reused: true as const } : {};
