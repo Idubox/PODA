@@ -1,4 +1,18 @@
-# Referencias externas: borg, dracula y batatui
+# Referencias externas
+
+## Para PODA Core (2026-12-30)
+
+| Referencia | Qué se toma | Relación con PODA |
+| --- | --- | --- |
+| Norma, de Autumn-27 y de BaaRai (v0.4.15) | Nada. El plan los cita, pero no se han leído: PODA no tenía permiso para abrirlos | Ninguna |
+| ARTEX: presupuestos y grafos | Nada, por la misma razón | Ninguna |
+| dracula, analizado abajo | La idea de que una petición sin respuesta queda «desconocida» y no se repite sola | Solo la idea |
+| borg, analizado abajo | La idea de comprobar el presupuesto antes de cada paso | Solo la idea |
+| Formato «chat completions» | La forma de pedir y de recibir por partes, que comparten varios proveedores | Protocolo; el adaptador es propio |
+
+PODA Core no copia código de nadie ni añade dependencias. Si más adelante se incorpora algo, aquí constarán su versión y su licencia.
+
+## borg, dracula y batatui
 
 Lectura estática de tres clones (solo datos; no se ejecutó, compiló ni instaló nada). Fecha de lectura: 2026-12-23.
 
