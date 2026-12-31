@@ -184,3 +184,35 @@ test("passive project telemetry isolates projects, deduplicates repeated bad bri
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("audit-2: an interrupted completed run is not counted as a success", () => {
+	const root = mkdtempSync(join(tmpdir(), "idu-proj-tel-incomplete-"));
+	const iduHome = join(root, "idu-home");
+	const sessionsDir = join(iduHome, "sessions");
+	const project = join(root, "app");
+	mkdirSync(sessionsDir, { recursive: true });
+	mkdirSync(project, { recursive: true });
+	try {
+		const now = new Date().toISOString();
+		writeSession(sessionsDir, {
+			runId: "cut-1",
+			sessionId: "s-cut-1",
+			request: { profile: "work-1", workingDir: project, task: "cut task" },
+			profile: { harness: "pi", model: "m" },
+			briefHash: "cut-brief",
+			status: "completed",
+			exitCode: 0,
+			incomplete: true,
+			startedAt: now,
+			completedAt: now,
+		});
+		const report = collectProjectTelemetry({ projectPath: project, iduHome, days: 7 });
+		const profile = report.profiles.find((one) => one.profile === "work-1")!;
+		assert.equal(profile.completedRuns, 0, "incomplete is not a completed success");
+		// Neither a success nor a failure of its quality: it is left out of both, as a run that says nothing of the agent.
+		assert.equal(profile.totalRuns, 0);
+		assert.equal(profile.qualityFailures, 0);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
