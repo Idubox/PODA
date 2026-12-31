@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { blockingChecks, capabilityReportFor, checkCliCapabilities, contractHash, failedChecks, installedCapabilityFor, installedCapabilityFrom, loadCapabilityReports, saveCapabilityReport, trustedUsage, type CapabilityReport } from "../src/cli-capabilities.js";
+import { blockingChecks, capabilityReportFor, checkCliCapabilities, contractHash, failedChecks, formatCapabilityReport, installedCapabilityFor, installedCapabilityFrom, loadCapabilityReports, saveCapabilityReport, trustedUsage, type CapabilityReport } from "../src/cli-capabilities.js";
 import { checkChangedCli, loadFingerprintRegistry } from "../src/cli-changed.js";
 import { startFakeProvider, toolArguments } from "../src/fake-provider.js";
 import type { UsageReport } from "../src/types.js";
@@ -20,6 +20,7 @@ interface Faults {
 	readonly noSessionHeader?: boolean;
 	readonly writesReadOnly?: boolean;
 	readonly cannotReadWhenReadOnly?: boolean;
+	readonly failsResume?: boolean;
 }
 
 /** A small CLI with Pi's flags and events: it talks to the provider of its models.json, runs its tools and keeps its conversations. */
@@ -39,6 +40,7 @@ const id = after("--session") ?? after("--session-id");
 const file = join(homedir(), "sessions", id + ".json");
 mkdirSync(join(homedir(), "sessions"), { recursive: true });
 const saved = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { messages: [] };
+if (faults.failsResume && existsSync(file)) process.exit(1);
 if (faults.loadsOwnInstructions) saved.messages.push({ role: "system", content: readFileSync(join(agent, "AGENTS.md"), "utf8") });
 saved.messages.push({ role: "user", content: after("-p") });
 const readOnly = args.includes("--tools") && !faults.writesReadOnly;
@@ -234,7 +236,7 @@ test("the installed Codex reads and still cannot write in read-only mode", async
 test("the saved report says whether the installed CLI works; missing or other versions are not checked", () => {
 	const { dir, cleanup } = folder();
 	try {
-		assert.deepEqual(installedCapabilityFrom({}, "qwen", "0.14.5"), { state: "not-checked", reason: "not checked" });
+		assert.deepEqual(installedCapabilityFrom({}, "qwen", "0.14.5"), { state: "not-checked", reason: "no comprobado" });
 		saveCapabilityReport(
 			{
 				harness: "qwen",
@@ -250,7 +252,7 @@ test("the saved report says whether the installed CLI works; missing or other ve
 		const qwenFingerprint = { cliBinarySha256: "s", cliVersion: "0.14.5" };
 		assert.deepEqual(installedCapabilityFor("qwen", "0.14.5", dir, qwenFingerprint), {
 			state: "not-operational",
-			reason: "it did not finish a task with PODA's flags (code 0)",
+			reason: "fallo: it did not finish a task with PODA's flags (code 0)",
 			version: "0.14.5",
 			at: "2026-12-23T00:00:00Z",
 		});
@@ -265,6 +267,19 @@ test("the saved report says whether the installed CLI works; missing or other ve
 			dir,
 		);
 		assert.equal(installedCapabilityFor("pi", "1.11.0", dir, { cliBinarySha256: "s", cliVersion: "1.11.0" }).state, "not-checked");
+	} finally {
+		cleanup();
+	}
+});
+
+test("tokens is unknown when the resumed run failed or did not report, and a report with unknown never says all passed", async () => {
+	const { dir, cleanup } = folder();
+	try {
+		const report = await checkCliCapabilities("pi", { command: fakePi(dir, { failsResume: true }) });
+		const tokens = report.checks.find((check) => check.id === "tokens")!;
+		assert.equal(tokens.state, "unknown", JSON.stringify(report.checks));
+		assert.match(formatCapabilityReport(report), /sin dato/);
+		assert.doesNotMatch(formatCapabilityReport(report), /todas las comprobaciones de agente pasaron/);
 	} finally {
 		cleanup();
 	}
