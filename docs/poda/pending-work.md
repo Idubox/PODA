@@ -31,6 +31,7 @@ Ninguno pierde trabajo. Los tres primeros son límites de la protección y no so
 | Paradas | Los procesos que dejó un agente ya terminado pueden no constar: se dice que no se pudo confirmar |
 | Historial | Con la máquina muy saturada (24 procesos de carga) aún puede rechazarse algún evento con `task store lock busy`: 2 de 1125. PODA lo avisa |
 | Delegación | Un agente que acaba diciendo solo que espera a otro consta ya como incompleto (#885). Si lo dice de una forma poco común, o junto a otra cosa, sigue constando como terminado |
+| Pantalla | Dos pantallas del mismo proyecto con `mcode`, Kimi o Qwen comparten un archivo de configuración: lo que haga un turno podría quedar apuntado en la tarea de la otra. Entre proyectos distintos está corregido (#885, `cli-events.md`) |
 | Delegación | El orquestador no puede hablar con un agente en marcha: solo esperarlo o pararlo. Mientras uno escribe, tampoco puede editar ni probar |
 | Consumo | En `mcode`, Kimi y Antigravity no se sabe si los tokens de entrada incluyen la caché: PODA los suma y puede contar de más |
 | Permisos | Un `.npmrc` o `bunfig.toml` puede cambiar de dónde se descarga context7 sin que PODA lo vea |

@@ -299,6 +299,20 @@ cambia de CLI por su cuenta tras una detención de este tipo.
 
 Solo Codex se probó de nuevo en esta revisión con la CLI real. Lo demás sale de leer la receta y de las mediciones anteriores de `p08-terminal.md`.
 
+### Dos proyectos a la vez (2026-12-31, #885)
+
+`mcode`, Kimi y Qwen leen de un archivo suyo qué proyecto atiende `idu_do`. Ese archivo era el mismo para todos los proyectos: con dos pantallas que enviaban a la vez, el turno de una podía abrir `idu_do` en la carpeta de la otra. Se encontró leyendo las recetas y se reproduce sin abrir ninguna CLI (`poda-two-projects-885.test.ts`); no consta que haya ocurrido.
+
+| Qué | Ahora |
+| --- | --- |
+| Carpeta de `mcode`, Kimi y Qwen | Una por proyecto: `home-<cli>-<huella>`. Las memorias de Qwen tampoco pasan de un proyecto a otro |
+| Conversaciones ya empezadas | Siguen en la carpeta común de antes, que es donde su CLI las guardó |
+| Inicios de sesión enlazados | No se vuelven a enlazar si ya son el mismo archivo. Antes faltaban un momento en cada turno, también para otro que estuviera en marcha |
+
+Las demás no tenían ese problema: reciben el proyecto por argumentos, por variables o en una carpeta de cada turno.
+
+**Límites.** Dos pantallas del **mismo** proyecto con la misma de esas tres CLI siguen compartiendo el archivo: trabajan en la carpeta correcta, pero lo que haga un turno podría quedar apuntado en la tarea de la otra. Y una conversación antigua, mientras siga en la carpeta común, conserva el riesgo de antes; se quita empezando una nueva.
+
 ## Coste
 
 | Medida | Resultado |
