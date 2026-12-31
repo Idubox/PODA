@@ -15,7 +15,7 @@ import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { killChildTreeAsync } from "./process-kill.js";
 import { confineProjectPath, decideServer, isCodegraphLaunch, sourceGuard, suspensionMessage, type ServerDecision, type SourceGuard } from "./source-isolation.js";
 import { checkedMochilaServerLaunch, mochilaItemFor } from "./mochila.js";
-import { definitionOf, listTools, requiredOf } from "./tool-list.js";
+import { definitionOf, listTools, missingFor } from "./tool-list.js";
 
 export const ARMARIO_SERVER = "poda";
 export const ARMARIO_TOOL_NAME = "armario";
@@ -768,13 +768,13 @@ export class ArmarioBroker {
 					return textResult(cut(listTools(name, tools, (tool) => this.spec.readOnly && !this.readable(name, tool))));
 				}
 				const tool = tools.find((entry) => entry.name === toolName);
-				if (!tool) return textResult(`${name} has no tool "${toolName}". Its tools: ${tools.map((entry) => entry.name).join(", ")}.`, true);
+				if (!tool) return textResult(`${name} has no tool "${toolName}". Its tools: ${tools.filter((entry) => !this.spec.readOnly || this.readable(name, entry)).map((entry) => entry.name).join(", ")}.`, true);
 				if (this.spec.readOnly && !this.readable(name, tool))
 					return textResult(`${name}.${toolName} does not say it only reads, and this agent only reads.`, true);
 				const toolArgs = typeof scopedArguments === "object" && scopedArguments !== null && !Array.isArray(scopedArguments) ? scopedArguments : {};
-				// Without any of what it needs it could only fail: its definition is what a long list left out.
-				const needed = Object.keys(toolArgs).length === 0 ? requiredOf(tool.inputSchema) : [];
-				if (needed.length > 0) return textResult(cut(`${name}.${toolName} was not called: it needs ${needed.join(", ")}. Its definition:\n${definitionOf(tool)}`), true);
+				// Without all that it needs it could only fail: its definition is what a long list left out.
+				const lacks = missingFor(tool.inputSchema, toolArgs as Record<string, unknown>, input.arguments !== undefined);
+				if (lacks) return textResult(cut(`${name}.${toolName} was not called: ${lacks}. Its definition:\n${definitionOf(tool)}`), true);
 				// The child that is about to be used: what was withdrawn for the launch it was started with is checked before asking.
 				const since = this.decision(name, child.launch);
 				if (since.use === "suspend") {

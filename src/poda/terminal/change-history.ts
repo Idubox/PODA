@@ -5,8 +5,9 @@
  * It only joins what is written already (the record of delegations, the tasks of this project and git). It keeps nothing of its own, starts
  * nobody, and says what those records cannot tell: PODA notes changes by file, never by line, so whose a line is only git can say.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { redactSecretsInText } from "../../security-scan.js";
+import { cutText } from "./answer-parts.js";
 import { gitIn } from "./audit-evidence.js";
 import { outcomeOf, type PodaDelegationRecord } from "./delegations.js";
 import { fileKey } from "./file-key.js";
@@ -32,7 +33,8 @@ export interface HistoryFacts {
 const MAX_CHANGES = 10;
 const MAX_REVIEWS = 3;
 const when = (at: string): string => at.slice(0, 16).replace("T", " ");
-const short = (text: string, max: number): string => { const flat = text.replace(/\s+/g, " ").trim(); return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat; };
+/** Without keys before it is cut: half of one no longer looks like one. */
+const short = (text: string, max: number): string => { const flat = redactSecretsInText(text.replace(/\s+/g, " ").trim()); return flat.length > max ? `${cutText(flat, max - 1)}…` : flat; };
 const known = (hash: string | undefined): hash is string => hash !== undefined && hash !== "unknown" && !hash.endsWith(":truncated64m");
 
 /** The records that changed a file of this project, oldest first, and how many of a file of that name do not say of which project it was. */
@@ -72,8 +74,15 @@ function verdictOf(audit: PodaDelegationRecord, runId: string | null | undefined
 	const outcome = outcomeOf(audit);
 	if (outcome !== "finished") return `did not finish its review (${outcome.replace("_", " ")})`;
 	if (audit.verdict === "blocked") return "could not see the changes";
-	const found = (runId ? audit.attributed?.[runId] : undefined) ?? audit.defects ?? 0;
-	if (found > 0) return `found ${found} problem${found === 1 ? "" : "s"}${runId && audit.attributed?.[runId] !== undefined ? " in this work" : ""}`;
+	const say = (count: number): string => `${count} problem${count === 1 ? "" : "s"}`;
+	const mine = runId ? audit.attributed?.[runId] : undefined;
+	if (mine) return `found ${say(mine)} in this work`;
+	// Of a review of several works, the problems of another one are not of this, and those of nobody may be.
+	const others = Object.values(audit.attributed ?? {}).reduce((sum, count) => sum + count, 0);
+	const loose = (audit.unattributed ?? 0) + (audit.orchestrator ?? 0);
+	if (loose > 0) return `found ${say(loose)} that it did not put down to any agent's work`;
+	if (others > 0) return `found ${say(others)} in other work, and none put down to this`;
+	if (audit.defects) return `found ${say(audit.defects)}`;
 	if (audit.verdict === "partial") return "found nothing, but did not see all the changes";
 	return audit.clean ? "found nothing" : "left it inconclusive";
 }
@@ -91,8 +100,9 @@ export function historyText(facts: HistoryFacts): string {
 		const left = hashOf(own.at(-1)!.fileHashes, file);
 		if (known(left) && known(facts.now)) lines.push(left === facts.now ? "The file is now as the newest one left it." : "The file has changed since the newest one: by hand, with git, or by something that PODA did not record.");
 	}
-	const audits = history.filter((one) => one.kind === "run" && (one.verdict !== undefined || one.audited !== undefined) && (!one.project || one.project === project));
-	const tests = testChecksOf(history, facts.events, project).filter((test) => (!test.project || test.project === project) && testScopeCovers(test.scope, file));
+	const audits = history.filter((one) => one.kind === "run" && (one.verdict !== undefined || one.audited !== undefined) && one.project === project);
+	// The record is one for all the projects: what does not say of which it was may be of another with a file of the same name.
+	const tests = testChecksOf(history, facts.events, project).filter((test) => test.project === project && testScopeCovers(test.scope, file));
 	for (let index = own.length - 1; index >= Math.max(0, own.length - MAX_CHANGES); index--) {
 		const record = own[index]!;
 		const at = Date.parse(record.at);
@@ -112,20 +122,30 @@ export function historyText(facts: HistoryFacts): string {
 		});
 		for (const audit of reviews.slice(-MAX_REVIEWS)) {
 			const read = hashOf(audit.evidence?.hashes, file);
-			lines.push(`  review: ${when(audit.at)} · ${audit.ranSlot ?? audit.slot ?? "an auditor"}${audit.runId ? ` · run ${audit.runId}` : ""} ${verdictOf(audit, record.runId)}${known(read) && known(content) && read !== content ? "; it read another content than the one this left" : ""}`);
+			// It may have been of the same work and of its other files.
+			const given = !audit.evidence?.files || audit.evidence.files.some((one) => fileKey(one) === wanted);
+			lines.push(`  review: ${when(audit.at)} · ${audit.ranSlot ?? audit.slot ?? "an auditor"}${audit.runId ? ` · run ${audit.runId}` : ""} ${verdictOf(audit, record.runId)}${given ? sameContent(read, content, "it read") : "; PODA did not give it this file"}`);
 		}
-		const ran = tests.filter((test) => Date.parse(test.at) >= at && Date.parse(test.at) < until).at(-1);
-		if (ran) lines.push(`  test: ${sayTest(ran, file, content)}`);
-		if (reviews.length === 0 && !ran) lines.push("  no review or test of it is on record");
+		// The last one, and what fails in another of them: that one passing does not make up for it.
+		const last = new Map(tests.filter((test) => Date.parse(test.at) >= at && Date.parse(test.at) < until).map((test) => [test.name, test]));
+		const ran = [...last.values()].sort((a, b) => a.at.localeCompare(b.at)).filter((test, place, all) => !test.ok || place === all.length - 1).slice(-MAX_REVIEWS);
+		for (const one of ran) lines.push(`  test: ${sayTest(one, file, content)}`);
+		if (reviews.length === 0 && ran.length === 0) lines.push("  no review or test of it is on record");
 	}
 	if (unsure > 0) lines.push("", `${unsure} older record${unsure === 1 ? "" : "s"} of a file with this name do not say of which project: left out.`);
 	if (facts.git?.length) lines.push("", ...facts.git);
 	return redactSecretsInText(lines.join("\n"));
 }
 
+/** What it says of this content, when it cannot be told that it was the one that it saw. */
+function sameContent(read: string | undefined, content: string | undefined, how: string): string {
+	if (!known(read)) return `; which content ${how} is not known`;
+	if (!known(content)) return "; which content this left is not on record";
+	return read === content ? "" : `; ${how} another content than the one this left`;
+}
+
 function sayTest(test: TestCheck, file: string, content: string | undefined): string {
-	const read = hashOf(test.revision, file);
-	const same = !known(read) ? "; which content it ran on is not known" : known(content) && read !== content ? "; it ran on another content than the one this left" : "";
+	const same = sameContent(hashOf(test.revision, file), content, "it ran on");
 	return `${when(test.at)} · ${test.name}${test.scope.length > 0 ? ` (${test.scope.length} file${test.scope.length === 1 ? "" : "s"})` : " (whole project)"} ${test.ok ? "passed" : "failed"}${same}`;
 }
 
@@ -145,6 +165,7 @@ export function declarationLines(file: string, text: string, name: string): { re
 
 const GIT_MS = 5_000;
 const MAX_COMMITS = 6;
+const MAX_READ_BYTES = 4_000_000;
 
 /** What git says of the file: its last commits, or those of the lines of one declaration. Null when that declaration is not in it. */
 export function gitHistory(workingDir: string, file: string, target: string, symbol: string | null): { readonly lines: readonly string[] } | { readonly missing: string } {
@@ -157,6 +178,7 @@ export function gitHistory(workingDir: string, file: string, target: string, sym
 	}
 	let text: string;
 	try {
+		if (statSync(target).size > MAX_READ_BYTES) return { missing: `${file} is too big to look for ${symbol} in it. Without \`?${symbol}\` its history is given.` };
 		text = readFileSync(target, "utf8");
 	} catch {
 		return { missing: `${file} cannot be read now, so ${symbol} cannot be looked for in it.` };
@@ -193,6 +215,6 @@ export function gitHistory(workingDir: string, file: string, target: string, sym
 
 /** `src/a.ts@history` and `src/a.ts@history?name`. */
 export function historyRequest(raw: string): { readonly file: string; readonly symbol: string | null } | null {
-	const found = /^(.+)@history(?:\?(.+))?$/.exec(raw);
+	const found = /^(.+?)@history(?:\?(.+))?$/.exec(raw);
 	return found ? { file: found[1]!, symbol: found[2]?.trim() || null } : null;
 }

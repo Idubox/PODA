@@ -653,7 +653,7 @@ export interface DelegateToolResult {
 const text = (value: string, isError = false): DelegateToolResult => ({ content: [{ type: "text", text: value.length > MAX_REPLY_CHARS ? `${value.slice(0, MAX_REPLY_CHARS)}\n\n[cut: ${value.length - MAX_REPLY_CHARS} characters more]` : value }], ...(isError ? { isError: true } : {}) });
 
 /** The answers that did not fit in one result, by run, and which of their parts the orchestrator has. */
-const longAnswers = new WeakMap<DelegatedRun, { readonly parts: readonly AnswerPart[]; readonly given: Set<number> }>();
+const longAnswers = new WeakMap<DelegatedRun, { readonly parts: readonly AnswerPart[]; readonly given: Set<number>; readonly first: () => DelegateToolResult }>();
 /** The runs that `check` can name. Of any other, the rest could not be asked for: its answer is cut, and that is what is said. */
 const nameable = new WeakSet<DelegatedRun>();
 /** For the lists of parts and the lines that PODA adds after an answer. */
@@ -663,11 +663,13 @@ const PARTS_NOTE_ROOM = 4_000;
 function runText(run: DelegatedRun, head: string, wrote: string, end = "", isError = false): DelegateToolResult {
 	longAnswers.delete(run);
 	if (!nameable.has(run) || head.length + wrote.length + end.length + 2 <= MAX_REPLY_CHARS) return text(`${head}\n\n${wrote}${end}`, isError);
-	const parts = splitAnswer(wrote, Math.max(10_000, MAX_REPLY_CHARS - head.length - end.length - PARTS_NOTE_ROOM));
+	const parts = splitAnswer(wrote, Math.max(1_000, MAX_REPLY_CHARS - head.length - end.length - PARTS_NOTE_ROOM));
 	if (parts.length === 1) return text(`${head}\n\n${wrote}${end}`, isError);
 	const given = new Set([0]);
-	longAnswers.set(run, { parts, given });
-	return text(`${head}\nPODA: this answer is long: ${partHead(parts, 0)}.\n\n${parts[0]!.text.trimEnd()}\n\n${partsNote(parts, given, run.id)}${end}`, isError);
+	// Asked for again, it says which parts are left by then.
+	const first = (): DelegateToolResult => text(`${head}\nPODA: this answer is long: ${partHead(parts, 0)}.\n\n${parts[0]!.text}\n\n${partsNote(parts, given, run.id)}${end}`, isError);
+	longAnswers.set(run, { parts, given, first });
+	return first();
 }
 
 /** One part of a long answer, by its number from 1. */
@@ -676,7 +678,8 @@ function partOf(run: DelegatedRun, number: number): DelegateToolResult {
 	const long = longAnswers.get(run);
 	if (!long?.parts[number - 1]) return text(`The answer of ${run.id} ${long ? `has ${long.parts.length} parts` : "is in one piece: `check` gives it whole"}. There is no part ${number}.`, true);
 	long.given.add(number - 1);
-	return text(`${run.id} (${run.who}) · ${partHead(long.parts, number - 1)}\n\n${long.parts[number - 1]!.text.trimEnd()}\n\n${partsNote(long.parts, long.given, run.id)}`);
+	if (number === 1) return long.first();
+	return text(`${run.id} (${redactSecretsInText(run.who)}) · ${partHead(long.parts, number - 1)}\n\n${long.parts[number - 1]!.text}\n\n${partsNote(long.parts, long.given, run.id)}`);
 }
 
 function offerOf(port: PodaAgentPort, harness: string): readonly string[] {
@@ -1649,6 +1652,17 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 	}
 }
 
+/** A file of the project with the capitals that it has on disk: Windows finds it with any, and git only with those. */
+function namedAsOnDisk(workingDir: string, target: string): string {
+	const asked = relative(resolve(workingDir), target).replace(/\\/g, "/");
+	try {
+		const real = relative(realpathSync.native(resolve(workingDir)), realpathSync.native(target)).replace(/\\/g, "/");
+		return fileKey(real) === fileKey(asked) ? real : asked;
+	} catch {
+		return asked;
+	}
+}
+
 /** `look` with `file@history`: who changed it, for what, who reviewed it and what test ran on it. Null when it asks for something else. */
 function lookHistory(raw: string, options: DelegateToolOptions): DelegateToolResult | null {
 	const asked = historyRequest(raw);
@@ -1659,7 +1673,7 @@ function lookHistory(raw: string, options: DelegateToolOptions): DelegateToolRes
 	if (!target) return text(`${asked.file} is not inside the project.`, true);
 	try {
 		if (existsSync(target) && !statSync(target).isFile()) return text(`${asked.file} is not a file: its history is of one file.`, true);
-		const file = relative(resolve(options.workingDir), target).replace(/\\/g, "/");
+		const file = namedAsOnDisk(options.workingDir, target);
 		const git = gitHistory(options.workingDir, file, target, asked.symbol);
 		if ("missing" in git) return text(redactSecretsInText(git.missing), true);
 		// An agent is told nothing of the tasks of the user.
@@ -2923,10 +2937,10 @@ async function controlRuns(action: string, input: Record<string, unknown>, optio
 	if (testRun) return controlTest(action, options, control);
 	if (action === "list") return text(runList(options));
 	if (action === "wait" && isEmpty(input.run)) return waitAny(options, control);
-	// `work-1-ab12cd#2`: the second part of a long answer. The first one is the answer as it was given.
+	// `work-1-ab12cd#2`: the second part of a long answer. The first one of any other is the answer as it was given.
 	const part = action === "stop" ? null : /^(.+)#(\d{1,4})$/.exec(id);
 	const run = options.runs?.get(part?.[1] ?? id);
-	if (run && part && Number(part[2]) !== 1) return partOf(run, Number(part[2]));
+	if (run && part && (Number(part[2]) !== 1 || (run.finished && run.answerGiven && longAnswers.has(run)))) return partOf(run, Number(part[2]));
 	if (!run) return text(`${id ? `There is no run ${id} in this turn` : `\`${action}\` needs \`run\``}. An agent ends with the turn that started it.\n${runList(options)}`, true);
 	// One that the user stopped is told whole, whatever the orchestrator asks of it.
 	if (action === "check" && !(run.finished && run.stoppedByUser)) {
@@ -4455,7 +4469,9 @@ async function runAgent(params: {
 			}
 		}
 		// One that ended to wait for another delivered nothing, however well its CLI closed. One that changed files did something.
-		const waits = !cut && reply.ok && ended === "finished" && !changed?.length && onlyWaits(reply.text);
+		// With everything in a commit there is nothing changed to see: the commit it is on now says it.
+		const committed = workBefore !== null && workAfter !== null && SNAPSHOT_HEADS.get(workBefore) !== SNAPSHOT_HEADS.get(workAfter);
+		const waits = !cut && reply.ok && ended === "finished" && !changed?.length && !committed && onlyWaits(reply.text);
 		if (waits) ended = "incomplete";
 		// An audit that could not see the changes did not do its task, however well it ended.
 		const verdict = !cut && reply.ok && roleOf(ranSlot) === "audit" ? auditVerdict(reply.text, ended === "finished", params.evidence?.coverage ?? null) : null;
