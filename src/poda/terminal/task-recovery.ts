@@ -30,6 +30,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { renameOver } from "../../json-file.js";
+import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
 import { askStartTime, linuxProcessStart, parseStart, sameStart, startText, windowsPowerShell, type ProcessStart } from "../../process-start.js";
 import { redactSecretsInText } from "../../security-scan.js";
@@ -87,8 +88,12 @@ export const LIVE_MSG_RANK: Readonly<Record<LiveMessageState, number>> = {
 	cancelled: 3,
 	cli_received: 4,
 };
-/** An event that gives up on the lock is lost, and the lock is held for some milliseconds: only a stuck one is not waited for. */
+/**
+ * An event that gives up on the lock is lost, and the lock is held for some milliseconds: only a stuck one is not waited for. This is how
+ * long the same owner may keep it; while it passes from one to another the others are getting on, and the wait goes on up to so many times it.
+ */
 const LOCK_WAIT_MS = 1_000;
+const LOCK_BUSY_TIMES = 5;
 const STALE_LOCK_MS = 10_000;
 /** A lock without an owner is only seen on disks without hard links, or left by an earlier version that died writing it. */
 const EMPTY_LOCK_MS = 10 * 60_000;
@@ -143,6 +148,10 @@ export interface TaskOperation {
 	readonly model?: string | null;
 	readonly writes?: boolean;
 	readonly files?: readonly string[];
+	/** MCP servers handed directly to the agent when it started. */
+	readonly deliveredServers?: readonly string[];
+	/** MCP servers the CLI confirmed it received. */
+	readonly confirmedServers?: readonly string[];
 	readonly startedAt: string;
 	readonly updatedAt: string;
 	readonly note?: string;
@@ -152,6 +161,10 @@ export interface TaskOperation {
 	readonly effect?: { readonly file: string; readonly before: string; readonly after: string };
 	/** rejected: never reached an effect; failed: known failure. */
 	readonly outcome?: "rejected" | "failed";
+	/** Its stop was not confirmed: it may still be running and writing. */
+	readonly endUnconfirmed?: true;
+	/** It ended without PODA looking at the project again: `files` may not be all that it changed. */
+	readonly filesUncertain?: true;
 }
 
 export interface TaskTestResult {
@@ -432,7 +445,7 @@ export interface PodaTaskStoreOptions {
 
 let ownStartCache: ProcessStart | null = process.platform === "linux" ? linuxProcessStart(process.pid) : null;
 let ownStartAsked = ownStartCache !== null;
-/** Exact owner tokens created by this process and not yet confirmed released (synchronous locks: a leftover one is abandoned). */
+/** Exact owner tokens of this process whose release failed (synchronous locks: a leftover one is abandoned). Never one still at work. */
 const ownLockTokens = new Set<string>();
 /** This process's start, asked once in the background so the normal uncontended lock path never waits for it. */
 function ownProcessStart(): ProcessStart | null {
@@ -1294,6 +1307,85 @@ function defaultIsPidAlive(pid: number): boolean {
 	}
 }
 
+/** idu-pi's run record, read without starting anything. Null when it cannot be read. */
+function defaultReadRun(runId: string): RunProcessSnapshot | null {
+	if (!runId || !/^[A-Za-z0-9._-]+$/.test(runId)) return null;
+	try {
+		const path = join(getIduHome(), "sessions", `${runId}.json`);
+		if (!existsSync(path)) return null;
+		const record = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+		if (typeof record.runId === "string" && record.runId.trim() && record.runId !== runId) return null;
+		const num = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
+		const str = (value: unknown): string | null => (typeof value === "string" ? value : null);
+		return {
+			runId,
+			status: typeof record.status === "string" ? record.status : "unknown",
+			pid: num(record.pid),
+			pidStartedAt: str(record.pidStartedAt),
+			runnerPid: num(record.runnerPid),
+			runnerPidStartedAt: str(record.runnerPidStartedAt),
+		};
+	} catch {
+		return null;
+	}
+}
+
+function probeWith(overrides: ReconcileProbe = {}): ReconcileProbe {
+	return {
+		readRun: overrides.readRun ?? defaultReadRun,
+		isPidAlive: overrides.isPidAlive ?? defaultIsPidAlive,
+		readProcessStart: overrides.readProcessStart ?? ((pid) => processStartSync(pid)),
+		...overrides,
+	};
+}
+
+/** Whether a still-open writer is known to have no process left, and what state closes it. */
+function writerClosure(op: TaskOperation, probe: ReconcileProbe): { readonly state: OperationState; readonly outcome?: "failed"; readonly reason: string } | null {
+	const rec = op.runId ? probe.readRun?.(op.runId) ?? null : null;
+	const finish = (state: OperationState, reason: string): { readonly state: OperationState; readonly outcome?: "failed"; readonly reason: string } => {
+		const reconciled = reconcileOperation(op, [], probe);
+		const resolved = reconciled.resolvedState === "completed" || reconciled.resolvedState === "failed" || reconciled.resolvedState === "cancelled" ? reconciled.resolvedState : state;
+		return { state: resolved, ...(resolved === "failed" ? { outcome: "failed" as const } : {}), reason };
+	};
+	const byRecord =
+		rec?.status === "completed" ? finish("completed", `run ${op.runId} completed`)
+		: rec?.status === "failed" || rec?.status === "timeout" ? finish("failed", `run ${op.runId} ended as ${rec.status}`)
+		: null;
+	// Each process with its own start: the start of the runner says nothing of the process of the agent.
+	const known = new Map<number, string | null>();
+	for (const [pid, start] of [[rec?.pid, rec?.pidStartedAt], [op.pid, op.pidStartedAt], [rec?.runnerPid, rec?.runnerPidStartedAt], [op.runnerPid, op.runnerPidStartedAt]] as const) if (pid) known.set(pid, known.get(pid) ?? start ?? null);
+	// With no process recorded, only a record that says that it ended proves it.
+	if (known.size === 0) return byRecord;
+	let reason = "";
+	// All of them: with the agent gone, its runner may still start another one.
+	for (const [pid, start] of known) {
+		if (!(probe.isPidAlive ?? defaultIsPidAlive)(pid)) {
+			reason ||= `its process ${pid} is gone`;
+			continue;
+		}
+		// Alive, it may still write whatever its record says: a run whose stop failed is recorded as failed too.
+		const recordedStart = parseStart(start ?? undefined);
+		if (recordedStart === null || !probe.readProcessStart) return null;
+		const actual = probe.readProcessStart(pid);
+		if (actual === null || sameStart(recordedStart, actual) !== false) return null;
+		reason ||= `process ${pid} was reused by another one`;
+	}
+	return byRecord ?? finish("unknown", reason);
+}
+
+function closedWriterOp(op: TaskOperation, closure: { readonly state: OperationState; readonly outcome?: "failed"; readonly reason: string }): TaskOperation {
+	const { endUnconfirmed: _end, ...rest } = op;
+	return {
+		...rest,
+		state: closure.state,
+		// What it wrote after the last look is in no list.
+		filesUncertain: true,
+		...(closure.outcome ? { outcome: closure.outcome } : {}),
+		updatedAt: new Date().toISOString(),
+		note: [op.note, closure.reason].filter(Boolean).join(" · ").slice(0, 240),
+	};
+}
+
 /**
  * Reconciles an operation after interruption or restart without blindly repeating side effects
  * and without confusing a reused Windows PID for the original worker.
@@ -1712,10 +1804,14 @@ const isValidOperation = (value: unknown): boolean =>
 	isString(value.startedAt) &&
 	isString(value.updatedAt) &&
 	(value.files === undefined || isStringArray(value.files)) &&
+	(value.deliveredServers === undefined || isStringArray(value.deliveredServers)) &&
+	(value.confirmedServers === undefined || isStringArray(value.confirmedServers)) &&
 	[value.runId, value.slot, value.note, value.authorizationId, value.pidStartedAt, value.runnerPidStartedAt].every(isOptionalString) &&
 	(value.effect === undefined ||
 		(isRecord(value.effect) && isString(value.effect.file) && isString(value.effect.before) && isString(value.effect.after))) &&
-	(value.outcome === undefined || value.outcome === "rejected" || value.outcome === "failed");
+	(value.outcome === undefined || value.outcome === "rejected" || value.outcome === "failed") &&
+	(value.endUnconfirmed === undefined || value.endUnconfirmed === true) &&
+	(value.filesUncertain === undefined || value.filesUncertain === true);
 
 const isValidConstraint = (value: unknown): boolean =>
 	isRecord(value) &&
@@ -1898,6 +1994,13 @@ function endsInCutLine(path: string): boolean {
 }
 
 type Evidence = Pick<TaskCheckpoint, "evidence" | "lastVerifiedState" | "tests"> & { readonly pendingFailures?: readonly TaskTestResult[] };
+/** Writing agents whose end is not confirmed: a started one or one that recorded an unconfirmed stop. */
+export function openWriters(operations: readonly TaskOperation[]): TaskOperation[] {
+	return operations.filter((op) => op.kind === "agent" && op.writes === true && (op.state === "started" || op.endUnconfirmed === true));
+}
+const WRITER_NOTE = "; an agent may still be writing: ";
+const writerName = (op: TaskOperation): string => op.slot || op.label || op.id;
+const writerNames = (writers: readonly TaskOperation[]): string => [...new Set(writers.map(writerName))].join(", ");
 const changedFilesOf = (operations: readonly TaskOperation[]): string[] => {
 	const files = new Set<string>();
 	for (const op of operations) {
@@ -2021,16 +2124,35 @@ function evidenceAfter(current: Evidence, event: TaskEvent, operations: readonly
 	const pendingField = pending.length > 0 ? pending : undefined;
 	const was: Evidence = { evidence, lastVerifiedState, tests, ...(pendingField ? { pendingFailures: pendingField } : {}) };
 	const text = typeof event.data.text === "string" ? event.data.text : "";
+	const writers = openWriters(operations);
+	const writerBlocked = writers.length > 0;
+	// Said once, with those that are open now.
+	const writerBlockText = (base: string | null): string => `${(base ?? "checked").split(WRITER_NOTE)[0]}${WRITER_NOTE}${writerNames(writers)}`;
 	switch (event.type) {
 		case "verified":
 			if (pending.length > 0) return { ...was, evidence: "failed_checks", pendingFailures: pendingField };
+			if (writerBlocked) return { ...was, evidence: evidence === "verified" ? "none" : evidence, lastVerifiedState: writerBlockText(text || lastVerifiedState) };
 			return { ...was, evidence: "verified", lastVerifiedState: text || lastVerifiedState, pendingFailures: undefined };
+		case "audit":
+			if (writerBlocked) return { ...was, evidence: evidence === "verified" ? "none" : evidence, lastVerifiedState: writerBlockText(text || lastVerifiedState || "audit") };
+			return was;
 		case "declared":
 			return text && evidence === "none" ? { ...was, evidence: "declared_only" } : was;
 		case "op_update": {
 			const op = event.data.op as TaskOperation | undefined;
-			if (!op?.id || evidence !== "verified") return was;
+			if (!op?.id) return was;
 			const seen = lastVerifiedState?.startsWith(TEST_PASSED) ? tests.filter((one) => one.ok && TEST_SCRIPT_RE.test(one.name)).at(-1)?.revision : undefined;
+			if (writerBlocked) {
+				return evidence === "verified" || leftChanges(op, seen)
+					? { ...was, evidence: "none", lastVerifiedState: writerBlockText(lastVerifiedState ?? "checked") }
+					: was;
+			}
+			if (evidence !== "verified") {
+				if (lastVerifiedState?.includes(WRITER_NOTE) && op.kind === "agent" && op.writes === true) {
+					return { ...was, lastVerifiedState: `${lastVerifiedState.split(WRITER_NOTE)[0]}; changed after it, no longer current` };
+				}
+				return was;
+			}
 			return leftChanges(op, seen) ? { ...was, evidence: "none", lastVerifiedState: `${lastVerifiedState ?? "checked"}; changed after it, no longer current` } : was;
 		}
 		case "test": {
@@ -2045,17 +2167,20 @@ function evidenceAfter(current: Evidence, event: TaskEvent, operations: readonly
 				// It proves what it ran, with the content it had: a test of other files says nothing of what was changed.
 				const scope = testScopeOf(result);
 				// An agent that wrote and did not say what: only one of the whole project may have run it.
-				const untold = operations.some((op) => op.writes === true && !op.effect && !op.files?.length && leftChanges(op, undefined));
+				const untold = operations.some((op) => op.writes === true && !op.effect && (!op.files?.length || op.filesUncertain === true) && leftChanges(op, undefined));
 				if (scope.includes(UNKNOWN_SCOPE) || !revisionCoversFiles(result.revision, changedFiles) || (scope.length > 0 && (untold || !changedFiles.every((file) => scope.includes(file))))) {
 					return { ...was, tests: all, ...(evidence === "failed_checks" ? { evidence: "none" as const, lastVerifiedState: `${TEST_PASSED}${result.name}; not of all that was changed` } : {}), pendingFailures: undefined };
 				}
+				if (writerBlocked) return { tests: all, evidence: "none", lastVerifiedState: `${TEST_PASSED}${result.name}${WRITER_NOTE}${writerNames(writers)}`, pendingFailures: undefined };
 				return { tests: all, evidence: "verified", lastVerifiedState: TEST_PASSED + result.name, pendingFailures: undefined };
 			}
 			if (nextPending.length > 0) return { tests: all, evidence: "failed_checks", lastVerifiedState: `test failed: ${nextPending.at(-1)!.name}`, pendingFailures: nextPendingField };
+			if (writerBlocked) return { ...was, tests: all, ...(evidence === "verified" ? { evidence: "none" as const, lastVerifiedState: writerBlockText(lastVerifiedState) } : {}), pendingFailures: undefined };
 			if (evidence !== "failed_checks") return { ...was, tests: all, pendingFailures: undefined };
 			return { tests: all, evidence: "none", lastVerifiedState: `check passed: ${result.name}; it is not a test`, pendingFailures: undefined };
 		}
 		default:
+			if (writerBlocked && evidence === "verified") return { ...was, evidence: "none", lastVerifiedState: writerBlockText(lastVerifiedState) };
 			return was;
 	}
 }
@@ -2084,7 +2209,7 @@ function evidenceNow(task: TaskCheckpoint, log: { readonly log: LogRead; readonl
 		const op = event.type === "op_update" ? (event.data.op as TaskOperation | undefined) : undefined;
 		// One that started and never said how it ended may have reached the file.
 		const open = op?.state === "started" && ends.get(op.id) === event;
-		const effective: TaskOperation | undefined = open && op ? { ...op, state: "unknown" } : op;
+		const effective: TaskOperation | undefined = open && op ? { ...op, state: "unknown", ...(op.kind === "agent" && op.writes === true ? { endUnconfirmed: true as const } : {}) } : op;
 		if (effective?.id) operations = [...operations.filter((one) => one.id !== effective.id), effective];
 		now = evidenceAfter(now, open ? { ...event, data: { op: effective } } : event, operations);
 	}
@@ -2808,6 +2933,7 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 		try {
 			if (readFileSync(lockPath, "utf8") !== owner) return;
 		} catch {
+			if (existsSync(lockPath)) ownLockTokens.add(owner.trim());
 			return;
 		}
 		const released = `${lockPath}.release.${process.pid}.${randomUUID()}`;
@@ -2815,6 +2941,7 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 			atomicRenameWithRetry(lockPath, released, options.renameFile);
 		} catch {
 			// Antivirus may hold it for an instant: retried above; if still there, the same process can take it again.
+			ownLockTokens.add(owner.trim());
 			return;
 		}
 		let moved: string | null = null;
@@ -2823,14 +2950,17 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 		} catch {
 			moved = null;
 		}
-		ownLockTokens.delete(owner.trim());
 		if (moved === owner) {
 			try {
 				rmSync(released, { force: true });
 			} catch {
 				// Best effort.
 			}
-		} else restoreTakenLock(released);
+			return;
+		}
+		// Not read: it may be its own that is put back, and then the next one here has to be able to take it.
+		if (moved === null) ownLockTokens.add(owner.trim());
+		restoreTakenLock(released);
 	};
 	const withLock = <T>(work: () => T): { readonly ran: boolean; readonly value?: T; readonly error?: string } => {
 		try {
@@ -2841,11 +2971,13 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 		const own = ownProcessStart();
 		const owner = `${process.pid}:${randomUUID()}${own !== null ? `|${startText(own)}` : ""}`;
 		const staleMs = options.lockStaleMs ?? STALE_LOCK_MS;
-		const deadline = Date.now() + (options.lockWaitMs ?? LOCK_WAIT_MS);
+		const waitMs = options.lockWaitMs ?? LOCK_WAIT_MS;
+		const lastMoment = Date.now() + waitMs * LOCK_BUSY_TIMES;
+		let deadline = Date.now() + waitMs;
+		let holder: string | null = null;
 		for (;;) {
 			try {
 				createExclusive(lockPath, owner);
-				ownLockTokens.add(owner.trim());
 				break;
 			} catch (err) {
 				const code = (err as { code?: unknown })?.code;
@@ -2862,6 +2994,10 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 					} catch {
 						raw = null;
 					}
+					if (raw !== null && raw.trim() !== "" && raw !== holder) {
+						if (holder !== null) deadline = Math.min(Date.now() + waitMs, lastMoment);
+						holder = raw;
+					}
 					// withLock is synchronous: a lock that this same thread wrote is abandoned (its release failed), even when fresh.
 					// The pid alone does not say it: another thread of this process may hold it right now.
 					if (raw !== null && raw.trim() !== "" && ownLockTokens.has(raw.trim()) && takeOverStale(raw)) continue;
@@ -2876,7 +3012,8 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 					// Lock vanished between checks.
 				}
 				if (Date.now() > deadline) return { ran: false, error: "task store lock busy" };
-				sleepSync(15);
+				// Not all at the same pace: two that ask in step would always find it taken by a third one.
+				sleepSync(5 + Math.floor(Math.random() * 15));
 			}
 		}
 		try {
@@ -3262,6 +3399,17 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 		appendEvent: (taskId, type, data, evOpts = {}) => {
 			if (!enabled) return { ok: true, skipped: true };
 			let loggedSeq: number | null = null;
+			// With a check or an audit, the writers whose process is known to be gone are closed. Asked before taking the lock: the system
+			// may take seconds to say when a process started, and the others only wait one for the lock. Not with `verified`: what verifies
+			// had to be looked at with every writer already closed.
+			const closures = new Map<string, { readonly seen: string; readonly closure: NonNullable<ReturnType<typeof writerClosure>> }>();
+			if (type === "audit" || type === "test") {
+				const probe = probeWith();
+				for (const op of openWriters(readStoreFile(taskId).tasks.find((t) => t.id === taskId)?.operations ?? [])) {
+					const closure = writerClosure(op, probe);
+					if (closure) closures.set(op.id, { seen: JSON.stringify(op), closure });
+				}
+			}
 			const locked = withLock(() => {
 				const store = readStoreFile(taskId);
 				if (readFailure) throw new Error(readFailure);
@@ -3271,6 +3419,26 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 				const task = store.tasks.find((t) => t.id === taskId);
 				if (!task) throw new Error(`unknown task ${taskId}`);
 				if (unreadableEnds.has(taskId)) throw new Error(`the end of the log of ${taskId} cannot be read now: its last number is not known`);
+				let working = task;
+				const appendLocked = (eventType: TaskEventType, eventData: Record<string, unknown>, dedupHash?: string): TaskEvent => {
+					const event: TaskEvent = {
+						seq: working.lastEventSeq + 1,
+						at: nowIso(),
+						taskId,
+						type: eventType,
+						...(dedupHash ? { dedupHash } : {}),
+						data: sanitizeEventData(eventData),
+					};
+					appendRawEvent(taskId, event);
+					loggedSeq = event.seq;
+					working = applyEvent(working, event, resolve(workingDir))!;
+					return event;
+				};
+				for (const op of closures.size > 0 ? openWriters(working.operations) : []) {
+					const known = closures.get(op.id);
+					// One that changed meanwhile was not the one asked about.
+					if (known && known.seen === JSON.stringify(op)) appendLocked("op_update", { op: closedWriterOp(op, known.closure) });
+				}
 				const cleanData = sanitizeEventData(data);
 				const shouldDedup = evOpts.dedup ?? !NON_DEDUP_EVENTS.has(type);
 				const dedupHash = shouldDedup ? sha256Short(`${type}:${JSON.stringify(cleanData)}`, 12) : undefined;
@@ -3278,17 +3446,8 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 					const prev = readLastEvent(taskId);
 					if (prev?.dedupHash === dedupHash) return prev.seq;
 				}
-				const event: TaskEvent = {
-					seq: task.lastEventSeq + 1,
-					at: nowIso(),
-					taskId,
-					type,
-					...(dedupHash ? { dedupHash } : {}),
-					data: cleanData,
-				};
-				appendRawEvent(taskId, event);
-				loggedSeq = event.seq;
-				const updated = applyEvent(task, event, resolve(workingDir))!;
+				const event = appendLocked(type, data, dedupHash);
+				const updated = working;
 				const nextTasks = [updated, ...store.tasks.filter((t) => t.id !== taskId)];
 				const nextActive =
 					updated.state === "completed" || updated.state === "cancelled"
@@ -3437,7 +3596,21 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 			);
 		},
 		buildRecoveryPacket: (taskId, packetOpts) => {
-			const stored = effectiveTask(readStoreFile(taskId).tasks.find((t) => t.id === taskId) ?? null, extractCriticalConstraints);
+			const callerProbe = packetOpts.probe ?? {};
+			const probe: ReconcileProbe = {
+				...probeWith(callerProbe),
+				...(callerProbe.readFileState ? { readFileState: callerProbe.readFileState } : { readFileState: (file) => hashTaskFiles(workingDir, [file])[file] ?? null }),
+			};
+			let stored = effectiveTask(readStoreFile(taskId).tasks.find((t) => t.id === taskId) ?? null, extractCriticalConstraints);
+			if (!stored) return null;
+			let closedAny = false;
+			for (const op of openWriters(stored.operations)) {
+				const closure = writerClosure(op, probe);
+				if (!closure) continue;
+				const written = api.appendEvent(taskId, "op_update", { op: closedWriterOp(op, closure) });
+				if (written.ok || written.logged) closedAny = true;
+			}
+			if (closedAny) stored = effectiveTask(readStoreFile(taskId).tasks.find((t) => t.id === taskId) ?? null, extractCriticalConstraints);
 			if (!stored) return null;
 			const inspected = inspectLog(taskId, stored.lastEventSeq);
 			const task: TaskCheckpoint = { ...stored, ...evidenceNow(stored, inspected) };
@@ -3445,10 +3618,6 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 				quotaExhausted: packetOpts.quotaExhausted,
 				alternativePaidOptions: packetOpts.alternativePaidOptions,
 			});
-			const callerProbe = packetOpts.probe ?? {};
-			const probe: ReconcileProbe = callerProbe.readFileState
-				? callerProbe
-				: { ...callerProbe, readFileState: (file) => hashTaskFiles(workingDir, [file])[file] ?? null };
 			const history = inspected.log.events;
 			const operationHistory = operationsOf(task, history);
 			const allOperations = [...operationHistory.values()].sort((a, b) => a.first - b.first || a.last - b.last).map((entry) => entry.op);
