@@ -300,7 +300,14 @@ function pollControl() {
       } else if (cmd.cmd === 'close') {
         closeRequested = true;
         stopInFlight('broker_close');
-        setTimeout(() => { if (statusPending) writeStatus(); process.exit(0); }, 120);
+        // On Windows whoever reads the status keeps it from being replaced: it leaves once its last one is written, or after 2 s.
+        const giveUp = Date.now() + 2000;
+        const leave = () => {
+          if (statusPending) writeStatus();
+          if (statusPending && Date.now() < giveUp) setTimeout(leave, 20);
+          else process.exit(0);
+        };
+        setTimeout(leave, 120);
       }
       writeStatus();
     }
