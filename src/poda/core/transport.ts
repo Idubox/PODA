@@ -29,10 +29,16 @@ export class WireError extends Error {
 /** No connection was made: there was nobody to charge for anything. */
 const NEVER_LEFT = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "bad port"]);
 
-export function hideKey(text: string, key: string): string {
+function withoutKey(text: string, key: string): string {
 	const clean = key.length >= 4 ? text.replaceAll(key, "[REDACTED]").replaceAll(encodeURIComponent(key), "[REDACTED]") : text;
-	return redactSecretsInText(clean);
+	return clean;
 }
+/**
+ * All the keys first, and then whatever looks like a secret: that one leaves the ends of what it hides, and a key that went by it is no
+ * longer found. The longest first, since one may have another inside.
+ */
+export const hideKeys = (text: string, keys: readonly string[]): string => redactSecretsInText([...keys].sort((a, b) => b.length - a.length).reduce(withoutKey, text));
+export const hideKey = (text: string, key: string): string => hideKeys(text, [key]);
 
 /** `key` empty: a provider of this machine that asks for none. */
 export function httpTransport(key: string): Transport {

@@ -24,7 +24,9 @@ export function newRunId(alias: string, now = new Date()): string {
 /** What has to be there to go on with a run, beside its events. */
 export type JournalEntry =
 	| (CoreEvent & { readonly answer?: { readonly text: string; readonly calls: readonly ToolCall[] } })
-	| { readonly kind: "header"; readonly runId: string; readonly resumes: string | null; readonly revision: string; readonly task: string; readonly workingDir: string; /** Requests without an answer of the runs that it goes on from, and the most that they may have cost. */ readonly pending: number; readonly pendingTokens: number; /** Answers that it takes from the run that it goes on from, before anything of its own. */ readonly copies: number };
+	| { readonly kind: "header"; readonly runId: string; readonly resumes: string | null; readonly revision: string; readonly task: string; readonly workingDir: string; /** Requests without an answer of the runs that it goes on from, and the most that they may have cost. */ readonly pending: number; readonly pendingTokens: number; /** All the files that those runs had read: what the model said since then may come from any of them. */ readonly read: readonly string[] }
+	/** It has all that the run before had: from here on it does something of its own. */
+	| { readonly kind: "taken" };
 
 /** Every text of a value, the names of its fields included, changed; its shape stays. */
 export function eachText<T>(value: T, change: (text: string) => string): T {
@@ -55,7 +57,7 @@ export class RunLog {
 	/** The line is whole on disk before going on, or this throws: the same way of writing as the broker of the missions. */
 	protected write(value: object): void {
 		if (!this.#open) throw new Error("el registro de esta ejecución ya se cerró");
-		podaDurableAppend({ openSync, fstatSync, readSync, writeSync, fsyncSync, closeSync }, this.path, JSON.stringify(eachText(redactSecretsDeep(value), this.hide)));
+		podaDurableAppend({ openSync, fstatSync, readSync, writeSync, fsyncSync, closeSync }, this.path, JSON.stringify(redactSecretsDeep(eachText(value, this.hide))));
 	}
 
 	close(): void {
@@ -70,6 +72,10 @@ export class CoreJournal extends RunLog {
 		this.write({ kind: "header", ...value } satisfies JournalEntry);
 	}
 
+	taken(): void {
+		this.write({ kind: "taken" } satisfies JournalEntry);
+	}
+
 	/** Throws when it cannot be written: what is not written down does not go on. */
 	event(body: CoreEventBody, answer?: { readonly text: string; readonly calls: readonly ToolCall[] }): CoreEvent {
 		const event = { seq: ++this.#seq, at: new Date().toISOString(), ...body } as CoreEvent;
@@ -82,11 +88,14 @@ export interface EarlierRun {
 	readonly revision: string;
 	readonly task: string;
 	readonly workingDir: string;
-	readonly answers: readonly { readonly text: string; readonly calls: readonly ToolCall[]; readonly account: TokenAccount | null }[];
-	/** What was paid for answers that were thrown away, since they were written with something that the user had just taken away. `tokens`: the most it may have been, for when nobody said it. */
+	/** `tokens`: what counted for each one, whether or not the provider said it. */
+	readonly answers: readonly { readonly text: string; readonly calls: readonly ToolCall[]; readonly account: TokenAccount | null; readonly tokens: number }[];
+	/** What was paid for answers that were thrown away, since they were written with something that the user had just taken away. */
 	readonly discarded: readonly { readonly account: TokenAccount | null; readonly tokens: number }[];
 	/** By call: what each one read, to know whether it is still the same. */
 	readonly evidence: ReadonlyMap<string, readonly CoreEvidence[]>;
+	/** The paths of all that it had read, and of what those before it had, also when it could not be read again. */
+	readonly read: readonly string[];
 	/** Requests that left and never had an answer, also those of the runs that it went on from. */
 	readonly uncertain: number;
 	/** The most that those may have cost: whoever goes on has that much less to spend. */
@@ -99,14 +108,17 @@ export const isCount = (value: unknown): value is number => typeof value === "nu
 export const isPlace = (value: unknown): value is CoreEvidence =>
 	isRecord(value) && typeof value.path === "string" && Number.isInteger(value.from) && Number.isInteger(value.to) && (value.from as number) >= 1 && (value.to as number) >= (value.from as number) && typeof value.sha256 === "string";
 const areTexts = (value: Record<string, unknown>, ...names: readonly string[]): boolean => names.every((name) => typeof value[name] === "string");
-export const isAccount = (value: unknown): boolean => value === null || (isRecord(value) && ["newInput", "inputTotal", "cacheRead", "cacheWrite", "outputVisible", "reasoning"].every((name) => value[name] === null || isCount(value[name])));
+const MODES: ReadonlySet<unknown> = new Set(["separate", "inclusive", "unknown"]);
+export const isAccount = (value: unknown): boolean =>
+	value === null ||
+	(isRecord(value) && areTexts(value, "harness") && isCount(value.version) && MODES.has(value.cacheAccounting) && MODES.has(value.reasoningAccounting) && (value.costOrigin === null || typeof value.costOrigin === "string") && ["newInput", "inputTotal", "cacheRead", "cacheWrite", "outputVisible", "reasoning", "costUsd"].every((name) => value[name] === null || isCount(value[name])));
 const isAnswer = (value: unknown): boolean => isRecord(value) && areTexts(value, "text") && Array.isArray(value.calls) && value.calls.every((call) => isRecord(call) && areTexts(call, "id", "name", "args"));
 
 /** Whether a line has all that going on from it takes: with one that has not, the whole record is left alone. */
 function isWhole(entry: unknown): boolean {
 	if (!isRecord(entry)) return false;
 	if (entry.kind === "model_request") return areTexts(entry, "request") && isCount(entry.tokens);
-	if (entry.kind === "model_answer") return areTexts(entry, "request") && isAccount(entry.account) && (entry.answer === undefined || isAnswer(entry.answer)) && (entry.tokens === undefined || isCount(entry.tokens));
+	if (entry.kind === "model_answer") return areTexts(entry, "request") && isAccount(entry.account) && (entry.answer === undefined || isAnswer(entry.answer)) && isCount(entry.tokens);
 	if (entry.kind === "model_failed") return areTexts(entry, "request") && typeof entry.uncertain === "boolean";
 	if (entry.kind === "tool_done") return areTexts(entry, "call") && Array.isArray(entry.evidence) && entry.evidence.every(isPlace);
 	return areTexts(entry, "kind") && entry.kind !== "header";
@@ -114,34 +126,39 @@ function isWhole(entry: unknown): boolean {
 
 /**
  * Whether a run, or the steps of a plan, asked a provider for anything, and whether something of it is without an answer: for one that ended
- * without saying it. It is written down before it is asked for, so what is not here was not asked. Null: there is no record that can be read.
+ * without saying it. It is written down before it is asked for, so what is not here was not asked; with a record that cannot be read, it may all have been. Null: there is none.
+ * `steps`: also what the steps of a plan did, each in a record of its own.
  */
-export function askedOf(runId: string, dir: string): { readonly asked: boolean; readonly waiting: boolean } | null {
+export function askedOf(runId: string, dir: string, steps = true): { readonly asked: boolean; readonly waiting: boolean } | null {
 	if (!RUN_ID.test(runId)) return null;
+	const path = join(dir, `${runId}.jsonl`);
 	let lines: string[];
 	try {
-		lines = readFileSync(join(dir, `${runId}.jsonl`), "utf8").split("\n");
+		lines = readFileSync(path, "utf8").split("\n");
 	} catch {
-		return null;
+		return existsSync(path) ? { asked: true, waiting: true } : null;
 	}
 	const waiting = new Set<unknown>();
 	let asked = false;
 	let below = false;
-	for (const line of lines) {
+	for (const [index, line] of lines.entries()) {
+		if (!line) continue;
 		let entry: unknown;
 		try {
 			entry = JSON.parse(line);
 		} catch {
-			continue;
+			// The last one was cut as it was written, before it was asked for. Any other could have been of a request.
+			if (index === lines.length - 1) break;
+			return { asked: true, waiting: true };
 		}
 		if (!isRecord(entry)) continue;
 		if (entry.kind === "model_request") {
 			asked = true;
 			waiting.add(entry.request);
 		} else if (entry.kind === "model_answer" || (entry.kind === "model_failed" && entry.uncertain === false)) waiting.delete(entry.request);
-		else if (entry.kind === "step_started" && typeof entry.runId === "string" && entry.runId !== runId) {
+		else if (steps && entry.kind === "step_started" && typeof entry.runId === "string") {
 			// Of a step without a record nothing had left yet.
-			const step = askedOf(entry.runId, dir);
+			const step = askedOf(entry.runId, dir, false);
 			asked ||= step?.asked === true;
 			below ||= step?.waiting === true;
 		}
@@ -150,8 +167,8 @@ export function askedOf(runId: string, dir: string): { readonly asked: boolean; 
 }
 
 /** A run as its journal tells it, or null when it is not there or cannot be trusted. A last line cut by a sudden end is left out. */
-export function readJournal(runId: string, dir = coreJournalDir()): EarlierRun | null {
-	if (!RUN_ID.test(runId)) return null;
+export function readJournal(runId: string, dir = coreJournalDir(), seen: ReadonlySet<string> = new Set()): EarlierRun | null {
+	if (!RUN_ID.test(runId) || seen.has(runId)) return null;
 	const path = join(dir, `${runId}.jsonl`);
 	if (!existsSync(path)) return null;
 	const lines = readFileSync(path, "utf8").split("\n");
@@ -166,26 +183,25 @@ export function readJournal(runId: string, dir = coreJournalDir()): EarlierRun |
 		}
 	}
 	const [header, ...rest] = entries;
-	if (header?.kind !== "header" || header.runId !== runId || !areTexts(header, "revision", "task", "workingDir") || !Number.isInteger(header.pending) || header.pending < 0 || !isCount(header.pendingTokens) || !isCount(header.copies) || !rest.every(isWhole)) return null;
+	if (header?.kind !== "header" || header.runId !== runId || !areTexts(header, "revision", "task", "workingDir") || !Number.isInteger(header.pending) || header.pending < 0 || !isCount(header.pendingTokens) || !Array.isArray(header.read) || !header.read.every((path) => typeof path === "string") || !rest.every(isWhole)) return null;
+	// It ended while it was still taking what the one before had: it did nothing of its own, and that one has it all.
+	if (typeof header.resumes === "string" && !rest.some((entry) => entry.kind === "taken")) return readJournal(header.resumes, dir, new Set([...seen, runId]));
 	const discarded: { account: TokenAccount | null; tokens: number }[] = [];
-	const answers: { text: string; calls: readonly ToolCall[]; account: TokenAccount | null }[] = [];
+	const answers: { text: string; calls: readonly ToolCall[]; account: TokenAccount | null; tokens: number }[] = [];
 	const evidence = new Map<string, readonly CoreEvidence[]>();
 	const waiting = new Map<string, number>();
 	let finished = false;
-	let copied = 0;
 	for (const entry of rest) {
 		if (entry.kind === "model_request") waiting.set(entry.request, entry.tokens);
 		else if (entry.kind === "model_answer") {
-			const most = waiting.get(entry.request);
-			if (most === undefined) copied += 1;
 			waiting.delete(entry.request);
-			if (entry.answer) answers.push({ ...entry.answer, account: entry.account });
-			else discarded.push({ account: entry.account, tokens: most ?? entry.tokens ?? 0 });
+			const { account, tokens } = entry;
+			if (entry.answer) answers.push({ ...entry.answer, account, tokens });
+			else discarded.push({ account, tokens });
 		} else if (entry.kind === "model_failed" && !entry.uncertain) waiting.delete(entry.request);
 		else if (entry.kind === "tool_done") evidence.set(`${answers.length}:${entry.call}`, entry.evidence);
 		else if (entry.kind === "ended") finished = entry.outcome === "finished";
 	}
-	// It ended while it was still taking what the one before had: it did nothing of its own, and that one has it all.
-	if (copied < header.copies) return typeof header.resumes === "string" && header.resumes !== runId ? readJournal(header.resumes, dir) : null;
-	return { revision: header.revision, task: header.task, workingDir: header.workingDir, answers, discarded, evidence, uncertain: waiting.size + header.pending, uncertainTokens: [...waiting.values()].reduce((sum, tokens) => sum + tokens, header.pendingTokens), finished };
+	const read = [...new Set([...header.read, ...[...evidence.values()].flat().map((one) => one.path)])];
+	return { revision: header.revision, task: header.task, workingDir: header.workingDir, answers, discarded, evidence, read, uncertain: waiting.size + header.pending, uncertainTokens: [...waiting.values()].reduce((sum, tokens) => sum + tokens, header.pendingTokens), finished };
 }

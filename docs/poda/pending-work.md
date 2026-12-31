@@ -20,7 +20,7 @@ Al día del 2026-12-25. Cada uno se aborda por separado y ninguno está empezado
 | Revisión voluntaria de secretos en datos antiguos | Diseñada | Decidir si se implementa; no se ha tocado ningún dato |
 | Respuestas de un servidor MCP que habla directamente con el agente | Límite conocido | PODA no pasa por ahí: solo se evita dándole esas herramientas mediante el armario |
 
-**PODA Core (2026-12-30), experimental y apagado por defecto:** #883 y #884 están en dos PR encima de la serie de la 2.6.0. Qué hace y sus límites, en [poda-core.md](poda-core.md).
+**PODA Core (2026-12-30), experimental y apagado por defecto:** #883, #884 y los planes de #885 están en borradores encima de la serie de la 2.6.0, y no forman parte de ella. Cada agente corre en un proceso aparte. Falta probarlo con un proveedor real, y eso necesita permiso para gastar. Qué hace y sus límites, en [poda-core.md](poda-core.md).
 
 | Trabajo que deja | Estado | Qué falta |
 | --- | --- | --- |

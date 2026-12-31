@@ -15,13 +15,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { killChildTreeAsync, PodaLineBuffer } from "../terminal/process-kill.js";
 import { podaProjectMemoryRoot } from "../terminal/project-memory.js";
+import { within } from "../terminal/run-stop.js";
 import { memoryDisabled } from "../terminal/task-recovery.js";
 import { PLAN_ALIAS, SYSTEM_ENV } from "./config.js";
 import { known, unknown, type CoreEvent, type CoreOutcome, type CoreResult, type CoreRun, type CoreSnapshot } from "./contract.js";
 import { askedOf, coreJournalDir, eachText, isAccount, isCount, isPlace, isRecord, newRunId } from "./journal.js";
 import type { CorePlanStart, PlannedStep } from "./plan-runner.js";
 import type { CoreApiEngine } from "./port.js";
-import { hideKey } from "./transport.js";
+import { hideKeys } from "./transport.js";
 import type { CoreTaskRef, ToWorker, WorkerOrder } from "./worker.js";
 
 export interface CoreHostDeps {
@@ -47,7 +48,9 @@ const LEAVE_MS = 3_000;
 /** It has its own clock: this is for when that one does not ring. */
 const LATE_MS = 10_000;
 /** Once it ended, for what it had said to arrive: something else may hold its output open for ever. */
-const DRAIN_MS = 2_000;
+const DRAIN_MS = 5_000;
+/** Once it was ended, for the system to say that it is gone. */
+const EXIT_MS = 5_000;
 
 export const childEnv = (env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(env).filter(([name]) => SYSTEM_ENV.test(name)));
 
@@ -100,7 +103,6 @@ interface Job {
 function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun {
 	const startedAt = Date.now();
 	const path = join(order.journalDir, `${order.runId}.jsonl`);
-	const end = deps.end ?? killChildTreeAsync;
 	let seen: CoreSnapshot = { lastActivityAt: startedAt, activity: [], signatures: [], account: null, reads: 0 };
 	/** Something was asked of a provider, and is still without an answer: as far as it was heard here. Its record says it better. */
 	let heard = { asked: false, waiting: false };
@@ -113,11 +115,11 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 	let stopTimer: NodeJS.Timeout | undefined;
 	let drain: NodeJS.Timeout | undefined;
 	const tell = (value: ToWorker): void => void (child?.stdin?.writable && child.stdin.write(`${JSON.stringify(value)}\n`));
-	const hide = (text: string): string => keys.reduce(hideKey, text);
+	const hide = (text: string): string => hideKeys(text, keys);
 
 	/** What there is to say of one that ended without its result. */
 	const lost = (what: string, over: Partial<CoreResult> = {}): CoreResult => {
-		const { asked, waiting } = askedOf(order.runId, order.journalDir) ?? (existsSync(path) ? { asked: true, waiting: true } : heard);
+		const { asked, waiting } = askedOf(order.runId, order.journalDir) ?? heard;
 		return {
 			runId: order.runId,
 			outcome: why === "cancelled" ? "cancelled" : waiting ? "uncertain" : "failed",
@@ -137,19 +139,36 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 		};
 	};
 
+	/** Nothing more of what it said is to come. */
+	let allHeard: () => void = () => {};
+	const closed = new Promise<void>((resolve) => (allHeard = resolve));
+	let out = false;
 	let left: () => void = () => {};
-	const gone = new Promise<void>((done) => (left = done));
-	let finish: (result: CoreResult) => void = () => {};
-	const done = new Promise<CoreResult>((settle) => (finish = settle)).finally(() => {
-		clearTimeout(stopTimer);
-		clearTimeout(limit);
-		clearTimeout(drain);
-	});
+	const gone = new Promise<void>((resolve) => (left = resolve)).then(() => void (out = true));
+	/** Ends it, and says whether it is gone. It starts nothing of its own, so that is known by its own exit, which comes a little after it is ended. */
+	const end = async (): Promise<boolean> => {
+		const ended = await (deps.end ?? killChildTreeAsync)(child).catch(() => false);
+		await within(gone, ended ? EXIT_MS : EXIT_MS / 10);
+		return out;
+	};
+	let settled = false;
+	let resolveDone: (result: CoreResult) => void = () => {};
+	const done = new Promise<CoreResult>((settle) => (resolveDone = settle));
+	/** Only the first counts. From then on nothing of it is waited for nor heard; if it is still there, the end of its input tells it to leave. */
+	const finish = (result: CoreResult): void => {
+		if (settled) return;
+		settled = true;
+		for (const timer of [stopTimer, limit, drain]) clearTimeout(timer);
+		for (const stream of [child?.stdin, child?.stdout, child?.stderr]) stream?.destroy();
+		resolveDone(result);
+	};
 	/** Ends it from outside. What it had said before counts; that it could not be ended is said. */
 	const strike = async (because = "no se detuvo solo"): Promise<void> => {
 		struck = true;
-		const ended = await end(child).catch(() => false);
-		if (given) return finish(ended ? given : { ...given, unconfirmed: true, notes: [...given.notes, "dio su respuesta, pero no pude confirmar que su proceso terminara"] });
+		const ended = await end();
+		// Its answer may still be on its way here.
+		if (ended && !given) await within(closed, DRAIN_MS);
+		if (given) return finish(ended ? given : { ...given, outcome: "uncertain", unconfirmed: true, notes: [...given.notes, "dio su respuesta, pero no pude confirmar que su proceso terminara"] });
 		finish(lost(ended ? `Tuve que cerrar su proceso, porque ${because}.` : "No pude confirmar que su proceso terminara: puede seguir y gastar.", ended ? {} : { unconfirmed: true }));
 	};
 	const limit = setTimeout(() => {
@@ -207,13 +226,16 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 		made.stdout.setEncoding("utf8").on("data", (text: string) => {
 			const read = lines.push(text);
 			read.lines.forEach(hear);
-			if (read.overflow) void strike("dio una respuesta demasiado grande");
+			if (read.overflow && !struck) void strike("dio una respuesta demasiado grande");
 		});
 		made.once("exit", (code, signal) => {
 			left();
-			drain = setTimeout(() => conclude(code, signal), DRAIN_MS);
+			if (!settled) drain = setTimeout(() => conclude(code, signal), DRAIN_MS);
 		});
-		made.once("close", conclude);
+		made.once("close", (code, signal) => {
+			allHeard();
+			conclude(code, signal);
+		});
 		tell({ order });
 	} catch (err) {
 		notOpened(err);
@@ -221,7 +243,7 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 	return {
 		id: order.runId,
 		cancel: () => {
-			if (why || given) return;
+			if (why || given || settled) return;
 			why = "cancelled";
 			tell({ cancel: true });
 			stopTimer = setTimeout(() => void strike(), deps.stopMs ?? STOP_MS);
@@ -229,7 +251,7 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 		done,
 		gone,
 		snapshot: () => seen,
-		endAgain: () => end(child).catch(() => false),
+		endAgain: end,
 	};
 }
 
@@ -257,11 +279,12 @@ export function childPlans(deps: CoreHostDeps = {}): (input: CorePlanStart) => C
 			had.clear();
 		};
 		const steps: [string, PlannedStep][] = [];
+		const uses = (alias: string): number => [...input.steps.values()].filter((step) => step.profile.alias === alias).length;
 		for (const [id, step] of input.steps) {
 			const { alias, limits: own } = step.profile;
 			if (!had.has(alias)) {
 				let count = 0;
-				while (count < limits.maxAtOnce && places.take(alias, own.maxAtOnce)) count += 1;
+				while (count < Math.min(limits.maxAtOnce, uses(alias)) && places.take(alias, own.maxAtOnce)) count += 1;
 				had.set(alias, count);
 				if (count === 0) {
 					free();

@@ -40,7 +40,7 @@ export interface PodaCoreOptions {
 	readonly withdrawn?: () => readonly string[] | null;
 	/** Where plans keep their record. Another one in tests. */
 	readonly journalDir?: string;
-	/** Who does a plan. By default, here, each step with `engine`. */
+	/** Who does a plan. By default, here, each step with `engine`, which then has to work here too: a step that could not be ended is not looked at. */
 	readonly plans?: (input: CorePlanStart) => CoreRun;
 	/** The least level of data of a project, by what the user set for it and not by what the work says. */
 	readonly floorOf?: (workingDir: string) => DataTier | undefined;

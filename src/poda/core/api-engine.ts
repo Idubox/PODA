@@ -72,7 +72,7 @@ const sum = (a: number | null, b: number | null): number | null => (a === null |
 export function addAccounts(a: TokenAccount | null, b: TokenAccount | null): TokenAccount | null {
 	if (!a || !b) return a ?? b;
 	// With the cache inside the input in one and apart in the other, or with a part of it that only one of them says, they are added as what they come to.
-	const alike = a.cacheAccounting === b.cacheAccounting && (a.cacheAccounting === "inclusive" || ((a.cacheRead === null) === (b.cacheRead === null) && (a.cacheWrite === null) === (b.cacheWrite === null)));
+	const alike = a.cacheAccounting === b.cacheAccounting && (a.cacheAccounting === "inclusive" || (["newInput", "cacheRead", "cacheWrite"] as const).every((part) => (a![part] === null) === (b![part] === null)));
 	if (!alike) [a, b] = [a, b].map((one): TokenAccount => ({ ...one, inputTotal: accountInput(one), cacheAccounting: "inclusive" })) as [TokenAccount, TokenAccount];
 	const output = sum(accountOutput(a), accountOutput(b));
 	const reasoning = sum(a.reasoning, b.reasoning);
@@ -303,10 +303,10 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 				refuses: refusedBy(profile),
 			});
 			// What the model said before was written with what it had read: that cannot be taken out of it.
-			const lost = [...new Set([...(earlier?.evidence.values() ?? [])].flat().map((one) => one.path))].filter((path) => !workspace.stillGranted(path));
+			const lost = (earlier?.read ?? []).filter((path) => !workspace.stillGranted(path));
 			if (lost.length > 0) return ended("refused", `No puedo seguir esa ejecución: ya había leído ${lost.join(", ")}, y ahora no tiene permiso. Hay que empezar otra.`, { refusal: "session_mismatch" });
 			journal = new CoreJournal(id, dir, hide);
-			journal.header({ runId: id, resumes: request.sessionId, revision: profile.revision, task: taskHash, workingDir: request.workingDir, pending: earlier?.uncertain ?? 0, pendingTokens: earlier?.uncertainTokens ?? 0, copies: (earlier?.answers.length ?? 0) + (earlier?.discarded.length ?? 0) });
+			journal.header({ runId: id, resumes: request.sessionId, revision: profile.revision, task: taskHash, workingDir: request.workingDir, pending: earlier?.uncertain ?? 0, pendingTokens: earlier?.uncertainTokens ?? 0, read: earlier?.read ?? [] });
 			emit({ kind: "started", destination: plan.destination });
 			takenAway = () => {
 				try {
@@ -314,7 +314,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 				} catch (err) {
 					return `Me detuve: ${err instanceof NotAllowed ? err.message : "no se pudo comprobar qué retiró el usuario"}.`;
 				}
-				const gone = [...new Set([...inherited, ...evidence].map((one) => one.path))].filter((path) => !workspace.stillGranted(path));
+				const gone = [...new Set([...(earlier?.read ?? []), ...[...inherited, ...evidence].map((one) => one.path)])].filter((path) => !workspace.stillGranted(path));
 				return gone.length > 0 ? `Me detuve: el usuario retiró ${gone.join(", ")} mientras trabajaba. Lo que ya había leído llegó al proveedor antes de la retirada.` : null;
 			};
 			const provider = deps.provider?.(input) ?? chatProvider({ endpoint: profile.provider.endpoint, transport: httpTransport(input.key), key: input.key });
@@ -330,15 +330,17 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 			let repeated = 0;
 			let useful = 0;
 			const sizeOf = (list: readonly Message[], more = 0): number => Math.ceil(((Buffer.byteLength(JSON.stringify(list)) + TOOLS_BYTES + more) / BYTES_PER_TOKEN) * scale);
-			/** `learns`: what was asked is what is estimated now, so the difference is of the estimate. */
-			const spend = (one: TokenAccount | null, asked: number, answer: { readonly text: string; readonly calls: readonly ToolCall[] }, learns: boolean): void => {
+			/** What an answer cost goes to the account, and what counts for it to the margin. */
+			const spend = (one: TokenAccount | null, tokens: number): void => {
 				account = addAccounts(account, one);
+				if (one === null || accountInput(one) === null || one.outputVisible === null) accountPartial = true;
+				usedTokens += tokens;
+			};
+			/** What counts for one that has just come: what the provider says, and what it does not say, as it is estimated. */
+			const costOf = ({ account: one, text, calls }: ModelAnswer, asked: number): number => {
 				const read = one && accountInput(one);
-				const wrote = one && accountOutput(one);
-				if (read === null || wrote === null || one?.outputVisible === null) accountPartial = true;
-				if (read !== null && learns) scale = Math.max(scale, (read / asked) * scale);
-				usedTokens += read ?? asked;
-				usedTokens += wrote ?? Math.ceil((Buffer.byteLength(answer.text + JSON.stringify(answer.calls)) / BYTES_PER_TOKEN) * scale);
+				if (read !== null) scale = Math.max(scale, (read / asked) * scale);
+				return (read ?? asked) + ((one && accountOutput(one)) ?? Math.ceil((Buffer.byteLength(text + JSON.stringify(calls)) / BYTES_PER_TOKEN) * scale));
 			};
 			// The clock cannot ring during a long reading: it is looked at too, so that nothing is done nor asked for out of time.
 			const onTime = (): void => {
@@ -388,11 +390,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 					notes.push(`peticiones anteriores que quedaron sin respuesta y pudieron cobrarse, fuera de estas cuentas y descontadas del margen por su máximo: ${earlier.uncertain}`);
 				}
 				for (const [index, { account: one, tokens }] of earlier.discarded.entries()) {
-					const read = one && accountInput(one);
-					const wrote = one && accountOutput(one);
-					account = addAccounts(account, one);
-					accountPartial ||= read === null || wrote === null;
-					usedTokens += read === null || wrote === null ? tokens : read + wrote;
+					spend(one, tokens);
 					journal.event({ kind: "model_answer", request: `descartada-${index + 1}`, account: one, servedModel: unknown("es de la ejecución anterior"), tokens });
 				}
 				// What the model had asked for is read again, since it is not kept; the model is not asked again for what it already said.
@@ -400,13 +398,15 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 					// The key may be another one by now.
 					const answer = { ...said, text: hide(said.text), calls: said.calls.map((call) => cleanCall(call, hide)) };
 					turn += 1;
-					spend(answer.account, sizeOf(messages), answer, false);
-					journal.event({ kind: "model_answer", request: `anterior-${index + 1}`, account: answer.account, servedModel: unknown("es de la ejecución anterior") }, { text: answer.text, calls: answer.calls });
+					// What counted for it then, and not what it would be now: what it had read may be shorter.
+					spend(said.account, said.tokens);
+					journal.event({ kind: "model_answer", request: `anterior-${index + 1}`, account: said.account, servedModel: unknown("es de la ejecución anterior"), tokens: said.tokens }, { text: answer.text, calls: answer.calls });
 					messages.push({ role: "assistant", content: answer.text, calls: answer.calls });
 					await doCalls(answer.calls, (call) => earlier.evidence.get(`${index + 1}:${call}`));
 				}
 				// It ended with an answer that was not enough: it goes on from there.
 				if (messages.at(-1)?.role === "assistant") messages.push({ role: "user", content: "Sigue con el encargo desde donde lo dejaste." });
+				journal.taken();
 			}
 			for (;;) {
 				onTime();
@@ -452,16 +452,17 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 					if (served !== profile.model) notes.push(`se pidió ${modelLabel(profile)} y el proveedor dice que respondió ${served}`);
 				}
 				if (answer.doubtfulUsage && !notes.includes(DOUBTFUL)) notes.push(DOUBTFUL);
-				spend(answer.account, sizeOf(messages), answer, true);
+				const tokens = costOf(answer, sizeOf(messages));
+				spend(answer.account, tokens);
 				// It may have been taken away while the model was writing with it.
 				const goneSince = takenAway();
 				if (goneSince) {
-					emit({ kind: "model_answer", request: name, account: answer.account, servedModel: served ? known(served) : unknown("el proveedor no lo dijo") });
+					emit({ kind: "model_answer", request: name, account: answer.account, servedModel: served ? known(served) : unknown("el proveedor no lo dijo"), tokens });
 					return ended("incomplete", goneSince);
 				}
 				const text = hide(answer.text).trim();
 				const calls = answer.calls.map((call) => cleanCall(call, hide));
-				emit({ kind: "model_answer", request: name, account: answer.account, servedModel: served ? known(served) : unknown("el proveedor no lo dijo") }, { text, calls: why || input.closing ? [] : calls });
+				emit({ kind: "model_answer", request: name, account: answer.account, servedModel: served ? known(served) : unknown("el proveedor no lo dijo"), tokens }, { text, calls: why || input.closing ? [] : calls });
 				if (text) written = text;
 				if (answer.finish === "tools" && !why && !input.closing) {
 					messages.push({ role: "assistant", content: text, calls });

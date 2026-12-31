@@ -16,7 +16,7 @@ import type { PlanSpec, PlanStep } from "./plan-spec.js";
 import { modelLabel } from "./planner.js";
 import type { Places } from "./places.js";
 import type { CoreApiEngine } from "./port.js";
-import { hideKey } from "./transport.js";
+import { hideKeys } from "./transport.js";
 import { Workspace } from "./workspace.js";
 
 export interface PlannedStep {
@@ -95,7 +95,7 @@ export function runPlan(deps: { readonly engine: CoreApiEngine; readonly journal
 	const dir = deps.journalDir ?? coreJournalDir();
 	const keys = [...new Set([...input.steps.values()].map((one) => one.key))];
 	/** Of every step: what one of them reads may have the key of another. */
-	const hide = (text: string): string => keys.reduce(hideKey, text);
+	const hide = (text: string): string => hideKeys(text, keys);
 	const budget = new PlanBudget(limits.maxTokens, new Map(spec.steps.filter(closes).map((step) => [step.id, Math.max(limits.reserveTokens, leastFor(step, input.steps.get(step.id)!.profile))])));
 	const done = new Map<string, Done>();
 	const running = new Map<string, { readonly run: CoreRun; readonly over: Promise<void> }>();
@@ -372,7 +372,7 @@ export function runPlan(deps: { readonly engine: CoreApiEngine; readonly journal
 			// Something of this machine: a record that cannot be written, a folder that went away. What is at work is stopped and waited for.
 			halt("cancelled");
 			await Promise.all([...running.values()].map((one) => one.over));
-			return result("failed", `PODA Core no pudo seguir el plan: ${hide(err instanceof Error ? err.message : String(err)).slice(0, 300)}.`, { failureOrigin: "host_os" });
+			return result([...done.values()].some((one) => one.outcome === "uncertain") ? "uncertain" : "failed", `PODA Core no pudo seguir el plan: ${hide(err instanceof Error ? err.message : String(err)).slice(0, 300)}.`, { failureOrigin: "host_os" });
 		})
 		.finally(() => {
 			clearTimeout(timer);

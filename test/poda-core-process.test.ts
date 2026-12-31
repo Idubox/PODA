@@ -149,7 +149,7 @@ const GOOD = (more: string) => `say({ result: { runId: order.runId, outcome: "fi
 
 test("process: nothing that it says is used as it comes, nor takes this process down", async (t) => {
 	const where = folder(t);
-	const strange = [`null`, `7`, `[]`, `{}`, `{ event: 3, snapshot: 7 }`, `{ event: null, snapshot: { activity: 1 } }`, `{ result: null }`, `{ result: { runId: order.runId, outcome: "finished" } }`, `{ result: { runId: order.runId, outcome: "otro", text: "", notes: 1 } }`];
+	const strange = [`{ event: null, snapshot: { ...snapshot, reads: 9, account: { newInput: 1, inputTotal: 1, cacheRead: 0, cacheWrite: 0, outputVisible: 1, reasoning: 0 } } }`, `null`, `7`, `[]`, `{}`, `{ event: 3, snapshot: 7 }`, `{ event: null, snapshot: { activity: 1 } }`, `{ result: null }`, `{ result: { runId: order.runId, outcome: "finished" } }`, `{ result: { runId: order.runId, outcome: "otro", text: "", notes: 1 } }`];
 	const worker = program(where, `for (const one of [${strange.join(", ")}]) say(one); ${GOOD(`text: "hecho con " + order.key, notes: [order.key], partial: 7, requested: "otro", logPath: "C:/otro.jsonl"`)} process.stdin.on("end", () => process.exit(0));`);
 	const run = start(where, "http://127.0.0.1:1/v1", { worker }, {}, () => {
 		throw new Error("fallo inventado de quien mira");
@@ -157,7 +157,7 @@ test("process: nothing that it says is used as it comes, nor takes this process 
 	const result = await run.done;
 	assert.deepEqual([result.outcome, result.text, result.notes, result.requested, result.logPath, result.partial], ["finished", "hecho con [REDACTED]", ["[REDACTED]"], "core.lectura", undefined, undefined]);
 	assert.equal(result.resolved.alias, "core.lectura");
-	assert.deepEqual(run.snapshot().activity, []);
+	assert.deepEqual([run.snapshot().activity, run.snapshot().reads], [[], 0]);
 	const broken = await start(where, "http://127.0.0.1:1/v1", { worker: program(where, `process.stderr.write("x".repeat(7_980) + "\\nError: " + order.key + "\\n", () => process.exit(1));`) }).done;
 	assert.equal(broken.outcome, "failed");
 	assert.ok(!broken.text.includes(FAKE_KEY.slice(0, 6)), broken.text);
@@ -178,6 +178,14 @@ test("process: what had left is known by its record, when it could not say it", 
 	record(other, { kind: "model_request", request: "b" }, { kind: "model_failed", request: "b", uncertain: true });
 	assert.deepEqual(askedOf(plan, where.logs), { asked: true, waiting: true });
 	assert.equal(askedOf(newRunId("core.lectura"), where.logs), null);
+	record(step, { kind: "step_started", step: "uno", runId: plan });
+	record(other, { kind: "step_started", step: "uno", runId: plan });
+	assert.deepEqual(askedOf(plan, where.logs), { asked: false, waiting: false }, "a step has no steps");
+	writeFileSync(join(where.logs, `${other}.jsonl`), `{"kind":"model_requ\n{"kind":"limit"}\n`);
+	assert.deepEqual(askedOf(plan, where.logs), { asked: true, waiting: true }, "a line of it is broken");
+	rmSync(join(where.logs, `${other}.jsonl`));
+	mkdirSync(join(where.logs, `${other}.jsonl`));
+	assert.deepEqual(askedOf(plan, where.logs), { asked: true, waiting: true }, "it is there, and cannot be read");
 });
 
 test("process: one that answers and does not leave is not taken for finished, and keeps its place until it is gone", async (t) => {
@@ -269,11 +277,11 @@ test("process: a whole plan works in one child, and its places are counted with 
 		response.once("finish", () => (now -= 1));
 		setTimeout(() => reads(body, response), 60);
 	}));
-	const spec = readPlan(JSON.stringify({ steps: [{ id: "uno", agent: agent.alias, need: "mira a" }, { id: "dos", agent: agent.alias, need: "mira a otra vez" }, { id: "junta", kind: "join", after: ["uno", "dos"] }] }));
+	const asked = [{ id: "uno", agent: agent.alias, need: "mira a" }, { id: "dos", agent: agent.alias, need: "mira a otra vez" }, { id: "junta", kind: "join", after: ["uno", "dos"] }];
 	const places = new Places();
 	const plan = { id: "p", destination: destinationOf(agent), tier: "normal" as const, tierReason: "" };
 	let steps = 0;
-	const go = () => childPlans({ journalDir: where.logs })({ request: { alias: "core.plan", task: "x", workingDir: where.root, files: [], sessionId: null, askedBy: "t" }, plan, spec, steps: new Map(["uno", "dos"].map((id) => [id, { plan, profile: agent, key: FAKE_KEY }])), limits: CORE_PLAN_LIMITS, withdrawn: () => [], places, onStep: () => (steps += 1) });
+	const go = (list: readonly { readonly id: string; readonly agent?: string }[] = asked) => childPlans({ journalDir: where.logs })({ request: { alias: "core.plan", task: "x", workingDir: where.root, files: [], sessionId: null, askedBy: "t" }, plan, spec: readPlan(JSON.stringify({ steps: list })), steps: new Map(list.filter((one) => one.agent).map(({ id }) => [id, { plan, profile: agent, key: FAKE_KEY }])), limits: CORE_PLAN_LIMITS, withdrawn: () => [], places, onStep: () => (steps += 1) });
 	assert.ok(places.take(agent.alias, agent.limits.maxAtOnce), "somebody else is at work with it");
 	const run = go();
 	assert.equal(places.busy(agent.alias), 2);
@@ -286,6 +294,10 @@ test("process: a whole plan works in one child, and its places are counted with 
 	assert.equal(together, 1, "there was one place left, and its steps took turns in it");
 	await new Promise((next) => setImmediate(next));
 	assert.equal(places.busy(agent.alias), 1, "only the other one is left");
+	places.free(agent.alias);
+	const alone = go(asked.slice(0, 1));
+	assert.equal(places.busy(agent.alias), 1, "for one step it takes one place, and not all");
+	assert.equal((await alone.done).outcome, "finished");
 });
 
 test("process: an end that nobody confirmed is said, and can be asked for again", async () => {
