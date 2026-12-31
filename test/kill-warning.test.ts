@@ -78,6 +78,19 @@ test("#882: getting around a refusal is said, also over a process of its own", (
 	assert.deepEqual(processKillWarnings(log), ['Aviso: su CLI le impidió cerrar un proceso suyo y lo ordenó de otra forma: powershell.exe -Command "Stop-Process -Id 32260"']);
 });
 
+test("#882: the log is read in its order: a later start or a later refusal does not change what an earlier order was", () => {
+	const before = processKillWarnings([commandEvent("taskkill /PID 32260 /F"), backgroundEvent("node slow.mjs", 32260)].join("\n"));
+	assert.deepEqual(before, ["Aviso: ordenó cerrar procesos que no consta que arrancara: taskkill /PID 32260 /F"]);
+	const refusedAfter = processKillWarnings([commandEvent("taskkill /PID 777 /F"), deniedEvent("taskkill /PID 777 /F")].join("\n"));
+	assert.deepEqual(refusedAfter.map((line) => /impidió/.test(line)), [false, true]);
+});
+
+test("#882: Stop-Process with several pids is looked at one by one", () => {
+	const own = backgroundEvent("node slow.mjs", 4242);
+	for (const order of ["Stop-Process -Id 4242,49328 -Force", "Stop-Process -Id 4242, 49328", "kill -Id 4242,49328", "Stop-Process -Id @(4242,49328)", "Stop-Process -Id 4242,(49328)"]) assert.equal(processKillWarnings([own, commandEvent(order)].join("\n")).length, 1, order);
+	assert.deepEqual(processKillWarnings([own, commandEvent("Stop-Process -Id 4242,4242")].join("\n")), []);
+});
+
 test("a malformed log never throws, repeated commands warn once, and long commands are cut", () => {
 	assert.deepEqual(processKillWarnings("{ broken\nnot json\n"), []);
 	const twice = processKillWarnings(logOf("pkill node", "pkill node"));
