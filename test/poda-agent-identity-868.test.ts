@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -15,7 +15,7 @@ import { PodaConversation, type PodaConversationDeps, type PodaConversationHost 
 import { callDelegateTool, stopAllRuns, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { approveTest, MANOS_ENV, runManosAction } from "../src/poda/terminal/manos.js";
-import { killChildTreeAsync } from "../src/poda/terminal/process-kill.js";
+import { killChildTreeAsync, mayExist } from "../src/poda/terminal/process-kill.js";
 import { buildTaskFingerprint, filePodaTaskStore, type PodaTaskStore } from "../src/poda/terminal/task-recovery.js";
 import { CONVERSATION_FLOOR_REASON } from "../src/data-tiers.js";
 import { routeFleetByTier } from "../src/tier-routing.js";
@@ -719,36 +719,66 @@ test("872 C: a long test finishes and stores its result/evidence once even when 
 	assert.match(say(listed), /test slow · finished/);
 });
 
-test("872 C: stop and turn close stop the long test; cancelling before the notice also stops it", async (t) => {
+test("872 C: stop, turn close and a cancelled call stop the long test: said to be stopped, nothing of it is left", { timeout: 180_000 }, async (t) => {
+	let born = "";
+	const atWork = (): number[] => (born ? readdirSync(born).map(Number).filter(mayExist) : []);
+	// Before the folders are removed: one that is left keeps them.
+	t.after(() => { for (const pid of atWork()) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } });
 	const { dir } = testProject(t);
 	const root = folder(t);
 	const store = filePodaTaskStore(dir, { root });
 	const { task } = store.startTask({ brief: "stop test", fingerprint: buildTaskFingerprint({ workingDir: dir, includeGit: false }) });
 	const records: PodaDelegationRecord[] = [];
-	const options = longTestOptions(dir, store, task!.id, records);
+	// It says who it is and stays longer than the test: one that is left cannot end by itself and pass for stopped.
+	born = join(root, "born");
+	mkdirSync(born);
+	writeFileSync(join(dir, "hang.cjs"), `require("node:fs").writeFileSync(${JSON.stringify(born)} + "/" + process.pid, ""); setTimeout(() => {}, 170000);`);
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { hang: "node hang.cjs" } }));
+	approveTest(dir, "hang", process.env.IDU_HOME!);
+	// How long a stop takes is not what is looked at: with the machine at full load it needs many seconds.
+	const patient = (): DelegateToolOptions => ({ ...longTestOptions(dir, store, task!.id, records), testTimeoutMs: 170_000, waits: { waitMs: 4_000, stopMs: 60_000 } });
+	/** Either nothing is left, or PODA says that it could not confirm it and lets nobody write until it ends. */
+	const checkStop = async (options: DelegateToolOptions, said: string | null): Promise<void> => {
+		if (options.testing!.count === 0) {
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			assert.deepEqual(atWork(), [], said ?? "turn close");
+			return;
+		}
+		if (said !== null) assert.match(said, /not confirmed/);
+		t.diagnostic("a process was born in the instant of the stop: PODA said so");
+		const until = Date.now() + 40_000;
+		while (options.testing!.count > 0 && Date.now() < until) {
+			for (const pid of atWork()) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		}
+		// Out of time there is no telling what was left: it stays unconfirmed, and nothing may be at work all the same.
+		if (options.testing!.count > 0) t.diagnostic("and could not confirm it later");
+		assert.deepEqual(atWork(), []);
+	};
+
+	const options = patient();
 	const started = await callDelegateTool({ action: "test", run: "hang" }, options);
 	assert.match(say(started), /sigue en marcha/);
-	const stopped = await callDelegateTool({ action: "stop", run: "test" }, options);
-	assert.match(say(stopped), /test hang stopped/);
-	assert.equal(options.testing!.count, 0);
+	const stopped = say(await callDelegateTool({ action: "stop", run: "test" }, options));
+	assert.match(stopped, options.testing!.count === 0 ? /test hang stopped/ : /The stop of test hang is not confirmed/);
+	await checkStop(options, stopped);
 
 	// Turn close stops the background test too.
 	const second = await callDelegateTool({ action: "test", run: "hang" }, options);
 	assert.match(say(second), /sigue en marcha/);
 	await stopAllRuns(options);
-	assert.equal(options.testing!.count, 0);
 	assert.equal(options.closed!.value, true);
+	await checkStop(options, null);
 
 	// Cancelling the call before the notice aborts the test like before.
-	const thirdOptions = longTestOptions(dir, store, task!.id, records);
-	(thirdOptions as { testDetachMs: number }).testDetachMs = 5_000;
+	const thirdOptions: DelegateToolOptions = { ...patient(), testDetachMs: 5_000 };
 	const controller = new AbortController();
 	const running = callDelegateTool({ action: "test", run: "hang" }, thirdOptions, { signal: controller.signal });
 	setTimeout(() => controller.abort(), 80);
 	const cancelled = await running;
 	assert.equal(cancelled.isError, true);
 	assert.match(say(cancelled), /cancel/i);
-	assert.equal(thirdOptions.testing!.count, 0);
+	await checkStop(thirdOptions, say(cancelled));
 });
 
 test("872 C: a stop that takes long to answer is waited for, and not said to be unconfirmed", async (t) => {
@@ -775,10 +805,37 @@ test("872 C: a stop that takes long to answer is waited for, and not said to be 
 	assert.equal(testing.count, 0);
 });
 
-test("872 C: a confirmed stop does not wait for a stranger that holds the output of the test", async (t) => {
+test("872 C: an order to end the test that fails is not a test that did not start, and its deadline does not stop it twice", async (t) => {
+	const { dir } = testProject(t);
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { longer: "node -e \"setTimeout(()=>{},60000)\"" } }));
+	approveTest(dir, "longer", process.env.IDU_HOME!);
+	const testing = { count: 0 };
+	const controller = new AbortController();
+	let asked = 0;
+	const running = runManosAction("test", { action: "test", run: "longer" }, {
+		workingDir: dir,
+		manos: true,
+		testing,
+		testTimeoutMs: 600,
+		stopTree: async (child) => {
+			asked++;
+			// As Node says that Windows did not let it end a process: twice, since it may be asked for again.
+			for (let n = 0; n < 2; n++) child.emit("error", Object.assign(new Error("kill EPERM"), { code: "EPERM" }));
+			await new Promise((resolve) => setTimeout(resolve, 1_200));
+			return killChildTreeAsync(child);
+		},
+	}, controller.signal);
+	setTimeout(() => controller.abort(), 80);
+	const reply = await running;
+	assert.equal(reply.outcome, "cancelled", reply.text);
+	assert.equal(asked, 1);
+	assert.equal(testing.count, 0);
+});
+
+for (const atOnce of [true, false]) test(`872 C: a stop is not confirmed while something that the test started holds its output, and it is once that is gone (${atOnce ? "what was seen ended at the first try" : "at a later one"})`, { timeout: 90_000 }, async (t) => {
 	const { dir } = testProject(t);
 	const pidFile = join(dir, "stranger.pid");
-	// It outlives the test and keeps its output open, as a process that Windows started at the same moment may do.
+	// It outlives the test and keeps its output open, as one does that was born while the tree was being ended and that nobody saw.
 	writeFileSync(join(dir, "hang.cjs"), [
 		`const one = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(()=>{},30000)"], { cwd: require("node:os").tmpdir(), detached: true, windowsHide: true, stdio: ["ignore", "inherit", "inherit"] });`,
 		`one.unref();`,
@@ -791,17 +848,19 @@ test("872 C: a confirmed stop does not wait for a stranger that holds the output
 	const controller = new AbortController();
 	let held = 0;
 	let stranger = 0;
+	let asked = 0;
 	try {
 		const running = runManosAction("test", { action: "test", run: "held" }, {
 			workingDir: dir,
 			manos: true,
 			testing,
 			testTimeoutMs: 60_000,
-			// All that is of the test is ended, and confirmed; the stranger is not of it.
+			// All that was seen of the test is ended, and confirmed; this one was not seen.
 			stopTree: async (child) => {
+				if (++asked > 1) return true;
 				process.kill(held, "SIGKILL");
 				child.kill("SIGKILL");
-				return true;
+				return atOnce;
 			},
 		}, controller.signal);
 		const until = Date.now() + 20_000;
@@ -813,10 +872,19 @@ test("872 C: a confirmed stop does not wait for a stranger that holds the output
 		assert.ok(stranger > 0, "the stranger holds the output");
 		controller.abort();
 		const reply = await running;
-		assert.equal(reply.outcome, "cancelled", reply.text);
-		assert.doesNotMatch(reply.text, /stop not confirmed/);
-		assert.equal(testing.count, 0);
-		assert.doesNotThrow(() => process.kill(stranger, 0), "it was still there: the stop did not wait for it");
+		assert.equal(reply.outcome, "uncertain", reply.text);
+		assert.match(reply.text, /stop not confirmed/);
+		assert.doesNotThrow(() => process.kill(stranger, 0), "it is still there");
+		// Asked again, all that was seen is gone: its output still says that something is left.
+		for (const until = Date.now() + 20_000; asked < 3 && Date.now() < until; ) await new Promise((resolve) => setTimeout(resolve, 25));
+		assert.ok(asked >= 3, "it was asked again");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		assert.equal(testing.count, 1, "nobody writes while it may be at work");
+		process.kill(stranger, "SIGKILL");
+		stranger = 0;
+		const freed = Date.now() + 20_000;
+		while (testing.count > 0 && Date.now() < freed) await new Promise((resolve) => setTimeout(resolve, 25));
+		assert.equal(testing.count, 0, "nothing is left");
 	} finally {
 		if (stranger > 0) try { process.kill(stranger, "SIGKILL"); } catch {}
 	}

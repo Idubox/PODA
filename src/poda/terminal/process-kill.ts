@@ -7,12 +7,18 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { ASCII_JSON, askStartTime, SAME_START_MS, sameStart, windowsPowerShell, type ProcessStart } from "../../process-start.js";
 
-/** Checking who a process is, ending it and seeing it gone, all in one command. */
-const STRIKE_DEADLINE_MS = 10_000;
+/**
+ * Checking who a process is, ending it and seeing it gone, all in one command. It takes about a second, and up to ten on a machine at full
+ * load. Running out of time costs more than waiting: once the process ended, nobody can say any more what it had left at work, and the stop
+ * is never confirmed.
+ */
+const STRIKE_DEADLINE_MS = 20_000;
 /** Ticks of 100 ns: the list of processes of Windows gives the moment of creation cut to the microsecond. */
 const SAME_TICKS = 20;
 /** The clock of Node on Windows may be some milliseconds behind the one that dates a process: a child just started would look born later. */
 const CLOCK_SKEW_MS = 50;
+/** Ticks of 100 ns: the clock that PowerShell reads advances some 16 ms at a time, and the one that dates a process does not. */
+const CLOCK_STEP_TICKS = 300_000;
 
 /**
  * Processes shared by the machine or the user, which never belong to one run: even when a run started one, or it hangs below
@@ -55,19 +61,25 @@ export function runProcessKind(commandLine: string, belowLauncher = false): RunP
 const STRUCK = "struck";
 
 /** Runs the script of a stop to its end: its code, null when it could not start or took too long, and whether it reached the process. Never rejects. */
-function strikeOnce(command: string, args: readonly string[], deadlineMs: number): Promise<{ readonly code: number | null; readonly struck: boolean }> {
+function strikeOnce(command: string, args: readonly string[], deadlineMs: number): Promise<{ readonly code: number | null; readonly struck: boolean; readonly out: string }> {
 	return new Promise((done) => {
 		let out = "";
-		const end = (code: number | null): void => done({ code, struck: out.includes(STRUCK) });
+		const end = (code: number | null): void => done({ code, struck: out.includes(STRUCK), out });
 		try {
 			const killer = spawn(command, [...args], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
 			killer.stdout.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
+			killer.stdout.on("error", () => undefined);
 			const hung = setTimeout(() => {
-				killer.kill();
 				end(null);
+				try {
+					killer.kill();
+				} catch {
+					// It ends by itself: its script has a deadline too.
+				}
 			}, deadlineMs);
 			hung.unref();
-			killer.once("error", () => end(null));
+			// Also the one that says that it could not be ended: with nobody listening it would end PODA.
+			killer.on("error", () => end(null));
 			killer.once("close", (code) => {
 				clearTimeout(hung);
 				end(code);
@@ -153,6 +165,12 @@ export async function processStartTime(pid: number): Promise<ProcessStart | null
 	return found.state === "running" ? found.startedAt : null;
 }
 
+/** A process that may be of a tree that was ended, with the moment when it began. */
+interface Suspect {
+	readonly pid: number;
+	readonly startedAt: number;
+}
+
 /**
  * On Windows one command does it all: it opens the process, compares when it began and ends it while it still holds it open. The system
  * does not give the number to another process in the meantime, so what is ended is what was checked. `began` null: a child of this process
@@ -169,8 +187,14 @@ export async function processStartTime(pid: number): Promise<ProcessStart | null
  * from it later: that is left alone, and the result is unconfirmed too. `struck`: the process itself was ended, but it could not be
  * confirmed that all that hangs from it was. `gone`: nothing is left, but it had ended by itself and not by this stop. `lookMs`: for how long the tree is looked at; on a slow machine it may end with no look done,
  * and what is held is ended all the same.
+ *
+ * Reading the list takes from a tenth of a second to several. What starts meanwhile is looked for again by number, which takes a moment, and
+ * only then is anything ended. In the instant that is left a process of the tree may start another and be ended with its parent before anyone
+ * saw it: npm does that as it begins. The one that it started is of the tree and nothing links them. So what was born from the first look to
+ * the one that follows the last end, of a parent that nobody saw and is not there, is not ended, because it may be a stranger's; but the stop
+ * is not confirmed, and `onDoubt` says which ones they are: when they are gone, so is the doubt.
  */
-async function strikeOnWindows(pid: number, began: number | null, parent: number | null = null, lookMs = STRIKE_DEADLINE_MS - 2_500): Promise<"ended" | "gone" | "stranger" | "struck" | "unconfirmed"> {
+async function strikeOnWindows(pid: number, began: number | null, parent: number | null = null, lookMs = STRIKE_DEADLINE_MS - 2_500, onDoubt?: (suspects: readonly Suspect[]) => void): Promise<"ended" | "gone" | "stranger" | "struck" | "unconfirmed"> {
 	const shared = SHARED_SERVICE_RULES.map((rule) => `'${rule.source.replace(/'/g, "''")}'`).join(",");
 	const script = `$ErrorActionPreference='Stop'
 $shared=@(${shared})
@@ -180,16 +204,22 @@ try { $root=[Diagnostics.Process]::GetProcessById(${pid}) } catch { if ($_.Excep
 try { $h=$root.Handle; $t=($root.StartTime.ToUniversalTime()-(New-Object DateTime 1970,1,1,0,0,0,([DateTimeKind]::Utc))).TotalMilliseconds } catch { exit 4 }
 if (${began === null ? `$t -gt ${Date.now() + CLOCK_SKEW_MS}` : `[Math]::Abs($t-(${began})) -gt ${SAME_START_MS}`}) { exit 5 }
 if ($root.HasExited) { exit 3 }
-$rootCl=''; $rootBy=${parent ?? 0}
+$rootCl=''; $rootBy=-1
 try { foreach ($o in (New-Object Management.ManagementObjectSearcher "SELECT CommandLine,ParentProcessId FROM Win32_Process WHERE ProcessId=${pid}").Get()) { $rootCl=[string]$o.CommandLine; $rootBy=[int]$o.ParentProcessId } } catch { exit 6 }
+if ($rootBy -lt 0) { if ($root.HasExited) { exit 3 }; exit 6 }
 if (${parent === null ? "" : `$rootBy -ne ${parent} -or `}(Is-Shared $rootCl)) { exit 5 }
 $ErrorActionPreference='Continue'
 $born=@{ ${pid}=$root.StartTime.ToUniversalTime().Ticks }; $order=New-Object Collections.ArrayList; [void]$order.Add(${pid}); $gone=@{}; $held=@{ ${pid}=$root }
-$list=New-Object Management.ManagementObjectSearcher 'SELECT ProcessId,ParentProcessId,CreationDate,CommandLine,Name FROM Win32_Process'
-$until=[DateTime]::UtcNow.AddMilliseconds(${lookMs}); $lost=@{}; $quiet=0; $looks=0
-while ([DateTime]::UtcNow -lt $until) {
-  $all=@{}; $unsure=$false; $looks++; $known=$order.Count
-  try { foreach ($o in $list.Get()) { if ($o.CreationDate) { $d=[Management.ManagementDateTimeConverter]::ToDateTime([string]$o.CreationDate).ToUniversalTime(); $all[[int]$o.ProcessId]=@([int]$o.ParentProcessId,$d.Ticks,[string]$o.CommandLine,[string]$o.Name) } } } catch { End-Root; exit 6 }
+$lost=@{}; $doubt=@{}; $from=[DateTime]::UtcNow.Ticks; $to=$from; $worked=$false
+function Read-Rows([string]$where) {
+  foreach ($o in (New-Object Management.ManagementObjectSearcher ('SELECT ProcessId,ParentProcessId,CreationDate,CommandLine,Name FROM Win32_Process'+$where)).Get()) {
+    $asked[[int]$o.ProcessId]=1
+    try { if ($o.CreationDate) { $d=[Management.ManagementDateTimeConverter]::ToDateTime([string]$o.CreationDate) } else { $d=[Diagnostics.Process]::GetProcessById([int]$o.ProcessId).StartTime }; $ticks=$d.ToUniversalTime().Ticks } catch { $missed[[int]$o.ProcessId]=1; continue }
+    $all[[int]$o.ProcessId]=@([int]$o.ParentProcessId,$ticks,[string]$o.CommandLine,[string]$o.Name)
+  }
+}
+function To-Ms([long]$ticks) { [long](($ticks - 621355968000000000)/10000) }
+function Find-Tree {
   do {
     $more=$false
     foreach ($id in @($all.Keys)) {
@@ -198,9 +228,9 @@ while ([DateTime]::UtcNow -lt $until) {
       if (-not $born.ContainsKey($by)) { continue }
       $pAt=[long]$born[$by]
       if ($at -lt ($pAt - ${SAME_TICKS})) { continue }
-      if ($lost.ContainsKey($by)) { $unsure=$true; continue }
+      if ($lost.ContainsKey($by)) { $doubt[$id]=To-Ms $at; continue }
       if ($all.ContainsKey($by) -and [Math]::Abs([long]$all[$by][1] - $pAt) -gt ${SAME_TICKS}) { continue }
-      if (-not $cl -and [string]$row[3] -match '^(opencode|node)(\.exe)?$') { $unsure=$true; continue }
+      if (-not $cl -and [string]$row[3] -match '^(opencode|node)(\.exe)?$') { $doubt[$id]=To-Ms $at; continue }
       if (Is-Shared $cl) { continue }
       $born[$id]=$at; [void]$order.Add($id); $more=$true
     }
@@ -212,7 +242,29 @@ while ([DateTime]::UtcNow -lt $until) {
     if (-not $same) { $gone[$id]=1; $lost[$id]=1; continue }
     $held[$id]=$one
   }
-  if ($order.Count -gt $known -and $looks -lt 3) { continue }
+}
+function Find-Suspects {
+  foreach ($id in @($all.Keys)) {
+    if ($id -eq $PID -or $born.ContainsKey($id)) { continue }
+    $row=$all[$id]; $by=[int]$row[0]; $at=[long]$row[1]
+    if ($born.ContainsKey($by) -or (Is-Shared ([string]$row[2]))) { continue }
+    if ($asked.ContainsKey($by) -and -not $missed.ContainsKey($by) -and -not ($all.ContainsKey($by) -and [long]$all[$by][1] -gt $at)) { continue }
+    if ($at -ge ($from - ${CLOCK_STEP_TICKS}) -and $at -le ($to + ${CLOCK_STEP_TICKS})) { $doubt[$id]=To-Ms $at }
+  }
+}
+$until=[DateTime]::UtcNow.AddMilliseconds(${lookMs}); $quiet=0
+while ([DateTime]::UtcNow -lt $until) {
+  $all=@{}; $asked=@{}; $missed=@{}; $doubt=@{}
+  try { Read-Rows '' } catch { End-Root; exit 6 }
+  if ($worked) { $to=[DateTime]::UtcNow.Ticks; $worked=$false }
+  Find-Tree
+  for ($n=0; $n -lt 8; $n++) {
+    $new=@(foreach ($one in [Diagnostics.Process]::GetProcesses()) { if (-not $asked.ContainsKey($one.Id)) { $one.Id } })
+    if ($new.Count -eq 0) { break }
+    try { Read-Rows (' WHERE ProcessId='+($new -join ' OR ProcessId=')) } catch {}
+    foreach ($id in $new) { if (-not $asked.ContainsKey($id)) { $asked[$id]=1; $missed[$id]=1 } }
+    Find-Tree
+  }
   $work=0
   foreach ($id in $order) {
     if ($gone.ContainsKey($id)) { continue }
@@ -222,15 +274,22 @@ while ([DateTime]::UtcNow -lt $until) {
     try { $held[$id].Kill() } catch {}
     try { if ($held[$id].WaitForExit(1000)) { $gone[$id]=1 } } catch {}
   }
-  if ($work -eq 0) { if (-not $unsure) { exit 0 }; $quiet++; if ($quiet -ge 3) { exit 6 }; Start-Sleep -Milliseconds 200 }
+  if ($work -gt 0) { $worked=$true; continue }
+  Find-Suspects
+  if ($doubt.Count -eq 0) { exit 0 }
+  $quiet++
+  if ($quiet -ge 3) { foreach ($id in $doubt.Keys) { [Console]::Out.Write(' '+$id+':'+$doubt[$id]) }; exit 7 }
+  Start-Sleep -Milliseconds 200
 }
 if (-not $gone.ContainsKey(${pid})) { End-Root }
 foreach ($id in $order) { if ($held.ContainsKey($id) -and -not $gone.ContainsKey($id)) { try { $held[$id].Kill() } catch {} } }
 exit 6`;
 	const strike = () => strikeOnce(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", script], STRIKE_DEADLINE_MS);
-	let { code, struck } = await strike();
+	let { code, struck, out } = await strike();
 	// A code that is not of the script: PowerShell did not get to run it. Asked again it checks the same process, so nothing else is at risk.
-	if (code !== null && ![0, 3, 4, 5, 6].includes(code)) ({ code, struck } = await strike());
+	// If it did reach the process, asking again would only find it gone, and pass for a stop of all that hung from it.
+	if (code !== null && !struck && ![0, 3, 4, 5, 6, 7].includes(code)) ({ code, struck, out } = await strike());
+	if (code === 7) onDoubt?.([...out.matchAll(/(\d+):(\d+)/g)].map((one) => ({ pid: Number(one[1]), startedAt: Number(one[2]) })));
 	// 3: it was already gone. 5: the number is another process's now, or it is a shared service, which is left alone.
 	return code === 0 && struck ? "ended" : code === 0 || code === 3 ? "gone" : code === 5 ? "stranger" : struck ? "struck" : "unconfirmed";
 }
@@ -409,27 +468,66 @@ export async function probeRunDescendants(
 const striking = new WeakMap<object, Promise<boolean>>();
 /** Children that ended without it being known whether what they started did. */
 const unconfirmed = new WeakSet<object>();
+/** Of those, the ones where all that is in doubt is whether some processes were of them, and when the system was last asked. */
+const doubts = new WeakMap<object, { readonly suspects: readonly Suspect[]; readonly at: number }>();
+/** While all in doubt seem to be there, the whole list is asked for only this often: one of their numbers may be another's by now. */
+const DOUBT_LOOK_MS = 15_000;
+
+/** The ones in doubt that are still there, and what they started: that a doubtful one ended says nothing of its children. */
+export function suspectsLeft(suspects: readonly Suspect[], rows: readonly ProcessRow[]): Suspect[] {
+	const now = rows.map((row) => ({ ...row, at: createdMs(row.created) }));
+	const known = [...suspects];
+	for (let n = 0; n < known.length; n++) {
+		const one = known[n]!;
+		const holder = now.find((row) => row.pid === one.pid);
+		// Its number is another's: what was born later is of that one.
+		const until = holder && sameStart(holder.at, one.startedAt) === false ? holder.at : Infinity;
+		for (const row of now) {
+			if (row.ppid !== one.pid || row.pid === process.pid || !(row.at >= one.startedAt - SAME_START_MS) || row.at >= until) continue;
+			if (sharedServiceName(row.commandLine) || known.some((other) => other.pid === row.pid && other.startedAt === row.at)) continue;
+			known.push({ pid: row.pid, startedAt: row.at });
+		}
+	}
+	return known.filter((one) => now.some((row) => row.pid === one.pid && sameStart(row.at, one.startedAt) !== false));
+}
+
+/** Whether all that was in doubt is gone, and the doubt with it. */
+async function doubtIsOver(child: object): Promise<boolean> {
+	const doubt = doubts.get(child);
+	if (doubt && doubt.suspects.every((one) => mayExist(one.pid)) && Date.now() - doubt.at < DOUBT_LOOK_MS) return false;
+	const found = await readProcessRows();
+	if (!found.ok) return false;
+	const suspects = suspectsLeft(doubt?.suspects ?? [], found.rows);
+	if (suspects.length > 0) {
+		doubts.set(child, { suspects, at: Date.now() });
+		return false;
+	}
+	doubts.delete(child);
+	unconfirmed.delete(child);
+	return true;
+}
 
 /**
  * Ends a child of this process and what hangs from it. Once it ended nothing is sent: the system may have given its number to another.
  * While it has not, the number is its own; with the moment it began, that is checked again as it is ended. Asked again while it is at it,
- * it gives the same answer: that the child is gone does not say yet that what it started is. Never rejects.
+ * it gives the same answer: that the child is gone does not say yet that what it started is. Asked later, it looks again at what was left in
+ * doubt. Never rejects.
  */
 export function killChildTreeAsync(child: (Pick<ChildProcess, "pid" | "exitCode" | "signalCode"> & { kill?: ChildProcess["kill"] }) | null, began: ProcessStart | null = null): Promise<boolean> {
 	if (!child?.pid) return Promise.resolve(true);
 	const going = striking.get(child);
 	if (going) return going;
 	const alive = (): boolean => child.exitCode === null && child.signalCode === null;
-	if (!alive()) return Promise.resolve(!unconfirmed.has(child));
+	if (!alive()) return doubts.has(child) ? doubtIsOver(child) : Promise.resolve(!unconfirmed.has(child));
 	const { pid } = child;
 	const strike = (async (): Promise<boolean> => {
 		if (process.platform !== "win32") return began === null ? killProcessTreeAsync(pid) : killRecordedProcess(pid, began);
 		if (began !== null && typeof began !== "number") return false;
-		const struck = await strikeOnWindows(pid, began, process.pid);
+		const struck = await strikeOnWindows(pid, began, process.pid, undefined, (suspects) => void doubts.set(child, { suspects, at: Date.now() }));
 		// Nothing could be asked, not even about the child; but that one is ours for certain while it has not ended: Node holds it open.
 		if ((struck === "unconfirmed" || struck === "struck") && alive()) child.kill?.("SIGKILL");
 		return isOver(struck);
-	})().then((ended) => {
+	})().catch(() => false).then((ended) => {
 		striking.delete(child);
 		if (!ended) unconfirmed.add(child);
 		return ended;

@@ -12,7 +12,7 @@ import { callDelegateTool, PODA_DO_TOOL, podaDoTool, runDelegateServer, stopAllR
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { createStdioMcpClient } from "../src/poda/terminal/mcp-client.js";
 import podaIduDoExtension from "../src/poda/terminal/pi-idu-do.js";
-import { killChildTreeAsync, killRecordedProcess, mayExist, probeProcess, processStartTime, recordedProcessEnded, sharedServiceName, strikeOnUnix, strikeRecordedProcess, type PodaProcessState } from "../src/poda/terminal/process-kill.js";
+import { killChildTreeAsync, killRecordedProcess, mayExist, probeProcess, processStartTime, recordedProcessEnded, sharedServiceName, strikeOnUnix, strikeRecordedProcess, suspectsLeft, type PodaProcessState } from "../src/poda/terminal/process-kill.js";
 import { stopMemory, type StoppableRecord } from "../src/poda/terminal/run-stop.js";
 import { RunStartCancelledError } from "../src/process-manager.js";
 import { linuxProcessStart, parseStart, sameStart, startText, type ProcessStart } from "../src/process-start.js";
@@ -874,6 +874,45 @@ ${sleep};`);
 	assert.ok(pids().length > 0);
 	assert.deepEqual(pids().filter((pid) => mayExist(pid)), [], `of ${pids().length} started`);
 	assert.equal(bystander.alive(), true);
+});
+
+test("agent control: what is born as the tree ends, of a parent that nobody saw, is left alone, and the stop is not confirmed until it is gone", { skip: process.platform !== "win32" && "Windows only", timeout: 120_000 }, async (t) => {
+	// It is not of the tree, and that is the point: nothing tells it from one that is. Each `cmd` starts a `ping` and ends;
+	// the `ping` lasts more than a stop does, which takes some seconds with this many processes in the list.
+	const launcher = spawn(process.execPath, ["-e", `const { spawn } = require("node:child_process"); setInterval(() => spawn("cmd", ["/d", "/c", "start", "/b", "ping", "-n", "26", "127.0.0.1"], { stdio: "ignore", windowsHide: true }), 50)`], { stdio: "ignore", windowsHide: true });
+	const closed = new Promise((done) => launcher.once("close", done));
+	t.after(async () => (launcher.kill(), await closed));
+	let doubted: ReturnType<typeof sleeper>["child"] | null = null;
+	for (let tries = 0; tries < 15 && !doubted; tries++) {
+		const one = sleeper(t);
+		await settle(100);
+		const confirmed = await killChildTreeAsync(one.child);
+		await one.closed;
+		if (!confirmed) doubted = one.child;
+	}
+	launcher.kill();
+	assert.ok(doubted, "one of the stops met such a process");
+	assert.equal(await killChildTreeAsync(doubted), false, "asked again it is still there: it was not ended");
+	let over = false;
+	for (let n = 0; n < 200 && !over; n++) {
+		await settle(200);
+		over = await killChildTreeAsync(doubted);
+	}
+	assert.equal(over, true, "gone by itself, and the doubt with it");
+});
+
+test("agent control: that a doubtful process ended does not clear what it had started, and a stranger with its number adds nothing", () => {
+	const at = (second: number): { created: string; startedAt: number } => ({ created: `202612311000${String(second).padStart(2, "0")}.000000`, startedAt: Date.UTC(2026, 11, 31, 10, 0, second) });
+	const row = (pid: number, ppid: number, second: number, commandLine = "node work.js") => ({ pid, ppid, created: at(second).created, commandLine });
+	const suspects = [{ pid: 2 ** 29 + 1, startedAt: at(10).startedAt }];
+	const [one, child, grandchild] = [suspects[0]!.pid, 2 ** 29 + 2, 2 ** 29 + 3];
+	const left = (...rows: ReturnType<typeof row>[]): number[] => suspectsLeft(suspects, rows).map((found) => found.pid).sort();
+	assert.deepEqual(left(row(one, 4, 10)), [one], "it is still there");
+	assert.deepEqual(left(row(child, one, 11), row(grandchild, child, 12)), [child, grandchild], "it ended, and what it started did not");
+	assert.deepEqual(left(row(one, 4, 20), row(child, one, 11), row(grandchild, one, 21)), [child], "its number is another's, and so is what was born later");
+	assert.deepEqual(left(row(child, one, 9)), [], "born before it: not its child");
+	assert.deepEqual(left(row(child, one, 11, "opencode serve --service")), [], "a shared service is nobody's");
+	assert.deepEqual(left(), []);
 });
 
 test("agent control: a run whose owner is gone without stopping it ends by itself, and one without an owner goes on", { timeout: 60_000 }, async (t) => {

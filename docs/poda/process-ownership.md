@@ -19,6 +19,16 @@ PODA y sus workers solo terminan procesos cuya propiedad está probada. Los serv
 - El reloj de Node puede ir unos milisegundos por detrás del que fecha los procesos: se toleran 50 ms al comprobar un hijo recién arrancado, y además tiene que ser hijo directo de PODA.
 - Todos los cierres de PODA e idu-pi en Windows pasan por esta vía (`killChildTreeAsync` o `killRecordedProcess`): `runner.ts`, `compatibility.ts`, `cli-capabilities.ts`, `harness-ping.ts`, `real-executor.ts` y `ecosystem/reap.ts`. `process-utils.ts` ya no usa `/T`.
 
+## Lo que nace mientras se para (2026-12-31)
+
+`npm` arranca un `cmd`, y ese `cmd` arranca el programa. Si PODA cierra `npm` cuando el `cmd` acaba de nacer, Windows cierra también el `cmd` y el programa queda vivo, colgando de un número que nadie vio. Leer la lista de procesos tarda de una décima de segundo a varios segundos con la máquina llena, así que la ocasión no era rara: con 14 paradas a la vez quedaron vivos en 5 de 60 pruebas, y PODA decía que la parada estaba confirmada. Se vio al dar a la prueba un proceso que dura 120 s en vez de 10; antes terminaba solo y parecía parado.
+
+- **Se mira dos veces.** Después de la lista completa se buscan por su número los que han nacido mientras se leía, que es un momento, y solo entonces se cierra.
+- **Lo que nace mientras PODA mira y cierra no se da por parado.** Un proceso nacido entre la primera mirada y la que sigue al último cierre, cuyo padre no está y nadie vio, puede ser del árbol o de otro programa. PODA no lo cierra, porque no puede probar que es suyo, y dice que la parada no está confirmada. Cuando termina ese proceso, y lo que él haya arrancado, la parada sí queda confirmada.
+- **La salida que sigue abierta también cuenta.** Si todo lo que se vio de una prueba ha terminado y su salida sigue abierta, algo que ella arrancó la tiene. Nadie escribe hasta que se cierra. PODA ya no cierra esa salida por su lado: hacerlo borraba la única señal de que quedaba algo.
+- **Una parada es una sola.** Si se cancela una prueba y además vence su plazo, no se lanzan dos paradas. Un fallo al dar la orden de cierre ya no se cuenta como que la prueba no arrancó.
+- La orden de cierre tiene 20 s en lugar de 10. Con la máquina llena necesitaba casi los 10, y si se agotaban ya no había forma de saber qué quedaba.
+
 ## Servicios compartidos
 
 Tabla única en `src/poda/terminal/process-kill.ts` (`SHARED_SERVICE_RULES`), probada contra la línea de comandos propia del proceso leída del sistema:
@@ -70,8 +80,10 @@ Vale como prueba de que un proceso es suyo lo que imprimió una herramienta (un 
 - `struck` cuenta como parada alcanzada. Si después ya no existe ninguno de los procesos que constan en el registro, la ejecución figura como parada aunque no se haya podido comprobar todo su árbol. Lo que quede suelto no se busca.
 - El aviso acepta como prueba lo que imprime una herramienta («started … 4242»). Un programa podría imprimir el número de otro proceso y evitar el aviso. Es un aviso, no una barrera: no decide ningún cierre.
 - La carpeta de cápsulas no se limpia si ella o `runtime` son un enlace: no se puede saber que lo de dentro sea de PODA.
-- Entre la última lista y el cierre pasa un instante. Un nieto que nazca justo entonces, bajo un padre que Windows termina a la vez, puede quedar vivo.
+- Entre la última mirada y el cierre pasa un instante. Un nieto que nazca justo entonces, bajo un padre que Windows termina a la vez, puede quedar vivo. Ya no se da por parado: ver «Lo que nace mientras se para».
 - Si la raíz termina sola justo antes de cerrarla, se da por cerrada. Lo que hubiera dejado separado no se busca: ya nadie puede probar que es suyo.
+- Si la orden de cierre se queda sin tiempo o no puede leer la lista de procesos, y la raíz termina, no queda nada con lo que comprobarlo después: la parada sigue sin confirmar, y nadie escribe en el proyecto, hasta reiniciar PODA. Es a propósito: soltarlo por tiempo sería decir que está parado sin saberlo. No pasó en ninguna de las 624 paradas medidas.
+- Un proceso ajeno que nace mientras se para, y cuyo padre termina enseguida, se toma por dudoso y bloquea la escritura mientras viva. Con 24 pruebas a la vez hubo duda en 3 de 228 paradas, y todas se resolvieron solas.
 - Un servicio compartido que no se lanzó separado muere con quien lo lanzó, también cuando este termina con normalidad.
 - Un proceso separado (`detached`) cuyo padre intermedio ya murió antes de la sonda no es alcanzable por la cadena de padres; `IDU_RUN_ID` no se usa aquí (solo `leftover-servers.ts` para LSP).
 - El rastreador de fin de OpenCode se desactiva si el log trae una línea JSON rota; entonces no hay cierre anticipado y manda el timeout de la corrida.
