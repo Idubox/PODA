@@ -15,7 +15,7 @@ import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
 import { redactSecretsDeep, redactSecretsInText } from "../../security-scan.js";
 import { extractSummaryOutcome } from "../../summary.js";
-import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
+import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps, type WorkerMcpLaunch } from "../../worker-capsule.js";
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
@@ -42,12 +42,13 @@ import { accountReadingOf, freeToRead, readSpendQuota, spendSource, type PodaAcc
 import { KEY_FILE, MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress, type ManosBeforeEffect, type ManosReply } from "./manos.js";
 import { auditEvidence, type AuditEvidence } from "./audit-evidence.js";
 import { predictFiles, type PredictedFile } from "./need-prediction.js";
-import { addMochilaItem, readMochila, removeMochilaItem } from "./mochila.js";
-import { classifyOperationSafety, filePodaTaskStore, hashTaskFiles, type OperationState, type PodaTaskStore, type TaskAuthorization, type TaskCheckpoint, type TaskOperation } from "./task-recovery.js";
-import { adviseCapability, capabilityRequest, evaluateQuotaAdvisory, githubCall, githubTarget, givesDocs, knownRepositories, missingFromSource, readsRepositories, REPOSITORY_KINDS, resolveCapabilityRoute, startsGithub, staysLocal, type CapabilityAdvice, type CapabilityFacts, type CapabilityKind, type CapabilityRequest, type GithubTarget, type QuotaAgentState } from "./routing-policy.js";
+import { addMochilaItem, mochilaServerLaunch, readMochila, removeMochilaItem } from "./mochila.js";
+import { classifyOperationSafety, filePodaTaskStore, hashTaskFiles, openWriters, type OperationState, type PodaTaskStore, type TaskAuthorization, type TaskCheckpoint, type TaskOperation } from "./task-recovery.js";
+import { adviseCapability, capabilityRequest, evaluateQuotaAdvisory, githubCall, githubTarget, givesDocs, knownRepositories, missingFromSource, readsRepositories, REPOSITORY_KINDS, resolveCapabilityRoute, type CapabilityAdvice, type CapabilityFacts, type CapabilityKind, type CapabilityRequest, type GithubTarget, type QuotaAgentState } from "./routing-policy.js";
 import { GithubMemory, publicFetch, readGithub, type GithubTally, type PublicFetch } from "./github-public.js";
 import { filePodaReadSizes, type PodaReadMeasure, type PodaReadShape, type PodaReadSize } from "./read-sizes.js";
-import { expandHome, externalFile, fileScope, grantedRepositories, grantOf, hasWithdrawn, holdsSources, markOf, repositoryScope, revokedRepositories, sameFile, sourceGuard, sourceLabel, textsIn, withdrawnIn, withdrawnInAnswer } from "./task-sources.js";
+import { expandHome, externalFile, fileScope, grantedRepositories, grantOf, markOf, repositoryScope, revokedRepositories, sameFile, sourceLabel, textsIn } from "./task-sources.js";
+import { decideServer, launchForServer, sourceGuard, suspensionMessage, withdrawnSourcesOf, type ServerDecision } from "./source-isolation.js";
 
 export { containedPath };
 
@@ -638,6 +639,25 @@ function startableOf(port: PodaAgentPort, harness: string): readonly string[] {
 	}
 }
 
+function launchAcross(harnesses: readonly string[], name: string, workingDir: string): WorkerMcpLaunch | null {
+	for (const harness of harnesses) {
+		const launch = launchForServer(harness, name, workingDir);
+		if (launch) return launch;
+	}
+	return null;
+}
+
+/** The withdrawn sources of the task, or null when the task cannot be read. Without a task there is nothing withdrawn. */
+function currentSources(options: DelegateToolOptions): readonly { readonly scope: string; readonly label: string }[] | null {
+	if (!hasSourceTask(options)) return [];
+	const task = sourceTask(options);
+	return task ? withdrawnSourcesOf(task) : null;
+}
+
+function decisionOf(harnesses: readonly string[], name: string, options: DelegateToolOptions): ServerDecision {
+	return decideServer(currentSources(options), launchAcross(harnesses, name, options.workingDir), options.workingDir);
+}
+
 function armarioTable(agents: readonly PodaAgentInfo[], port: PodaAgentPort): string[] {
 	if (!port.offer) return [];
 	const lines: string[] = [];
@@ -834,7 +854,7 @@ function unionArmario(options: DelegateToolOptions, agents: readonly PodaAgentIn
 	if (harnesses.length === 0) harnesses.push("pi");
 	const servers = new Set<string>();
 	// Only those that can be started from here: one reached by an address would be offered to fail.
-	for (const harness of harnesses) for (const name of startableOf(options.port, harness)) servers.add(name);
+	for (const harness of harnesses) for (const name of startableOf(options.port, harness)) if (launchForServer(harness, name, options.workingDir)?.url === undefined) servers.add(name);
 	let skills: string[] = [];
 	try {
 		skills = [...new Set(options.port.skills?.(options.workingDir) ?? [])];
@@ -992,7 +1012,7 @@ async function readDirectly(need: string, request: CapabilityRequest, options: D
 	}
 	const left = blocked ? { blocked } : {};
 	const union = unionArmario(options, agents);
-	const readers = union.servers.filter(readsRepositories);
+	const readers = union.servers.filter(readsRepositories).filter((server) => decisionOf(union.harnesses, server, options).use === "keep");
 	if (readers.length !== 1) return left;
 	const server = readers[0]!;
 	const limit = AbortSignal.timeout(DIRECT_READ_MS);
@@ -1008,7 +1028,7 @@ async function readDirectly(need: string, request: CapabilityRequest, options: D
 			const said = textOfResult(outcome);
 			responseBytes += Buffer.byteLength(said);
 			responses++;
-			if (revokedIn(calls.map((one) => one!.arguments), options)) return { revoked: true as const };
+			if (decisionOf(union.harnesses, server, options).use === "suspend") return { revoked: true as const };
 			if (outcome.isError) return { failed: { server, ...(said.startsWith(ARMARIO_FAILED) ? {} : { said: said.replace(/\s+/g, " ").slice(0, 160) }) } };
 			parts.push({ tool: call!.tool, text: said });
 		}
@@ -1270,6 +1290,23 @@ type WorkSnapshot = Map<string, WorkFile>;
 const SNAPSHOT_MAX_FILES = 100;
 const SNAPSHOT_MAX_BYTES = 1_000_000;
 const SNAPSHOT_HEADS = new WeakMap<WorkSnapshot, string | null>();
+
+interface RunTaskContext {
+	readonly store: PodaTaskStore;
+	readonly taskId: string;
+	readonly workingDir: string;
+	readonly workBefore: WorkSnapshot | null;
+	readonly writes: boolean;
+	readonly label: string;
+	readonly safety: ReturnType<typeof classifyOperationSafety>;
+	readonly slot: string;
+	readonly harness: string;
+	readonly model: string;
+	readonly startedAt: string;
+	runId: string | null;
+}
+/** What is needed to close a writing run's operation in the task when its stop is confirmed later. */
+const RUN_TASK = new WeakMap<DelegatedRun, RunTaskContext>();
 
 function gitHead(dir: string): string | null {
 	try {
@@ -1584,13 +1621,6 @@ function isReused(options: DelegateToolOptions, grant: TaskAuthorization): true 
 
 const WITHDRAWN = { gap: "explicitly_denied" as const, detail: "el usuario lo retiró en esta tarea" };
 const READ_BEFORE = "Lo que ya esté en la conversación se puede citar, diciendo que se leyó antes; consultarlo de nuevo, no.";
-
-/** What the user withdrew from this task, as it is said. What was granted for one time and is over was not withdrawn by them. */
-const withdrawnSources = (options: DelegateToolOptions): string[] =>
-	(sourceTask(options)?.authorizations ?? []).filter((one) => one.revokedAt && !one.expired && /^(?:github|file):/.test(one.scope)).map((one) => sourceLabel(one.scope));
-
-/** The source withdrawn from this task that some arguments name. */
-const revokedIn = (given: unknown, options: DelegateToolOptions): string | null => withdrawnIn(sourceTask(options), given, options.workingDir);
 
 function notAuthorized(options: DelegateToolOptions, kind: CapabilityKind, what: string, scope: string | null, how: string): OutsideReading {
 	const task = sourceTask(options);
@@ -2346,6 +2376,29 @@ async function stopAgain(run: DelegatedRun): Promise<void> {
 		run.stoppedByUser = again.reply?.stoppedBy === "user";
 		resetRunAnswer(run);
 		run.finished = run.explain?.(again.outcome, again.reply) ?? run.finished;
+		const context = RUN_TASK.get(run);
+		if (context) {
+			const workAfter = context.writes ? workSnapshot(context.workingDir) : null;
+			const changed = context.workBefore && workAfter ? changedPaths(context.workBefore, workAfter) : undefined;
+			const state: OperationState = again.outcome === "stopped" ? "cancelled" : again.reply && again.reply.ok === false ? "failed" : "completed";
+			context.store.appendEvent(context.taskId, "op_update", {
+				op: {
+					id: run.id,
+					label: context.label,
+					kind: "agent",
+					safety: context.safety,
+					state,
+					runId: context.runId,
+					slot: context.slot,
+					harness: context.harness,
+					model: context.model,
+					writes: context.writes,
+					...(changed !== undefined ? { files: changed } : {}),
+					startedAt: context.startedAt,
+					updatedAt: new Date().toISOString(),
+				},
+			});
+		}
 		run.free();
 	} catch {
 		// Still not known.
@@ -2534,26 +2587,6 @@ function fitArmario(whole: string): { readonly shown: string; readonly left: num
 	return { shown: `${whole.slice(0, at)}\n\n[cut: ${least}${left} characters more, not shown. What is missing may matter: ask for something narrower, such as an exact name or fewer files]`, left };
 }
 
-/**
- * The arguments of a tool with its `projectPath`, which codegraph takes to work in another project, written in full; null when it is not in
- * this one. What the user lets a task read outside are exact files and public repositories, never another folder, so nothing allows it.
- */
-function withinProject(given: unknown, workingDir: string): Record<string, unknown> | null {
-	const args = isRecord(given) ? { ...given } : {};
-	for (const [key, value] of Object.entries(args)) {
-		if (!/^project_?path$/i.test(key)) continue;
-		if (value === undefined || value === null || (typeof value === "string" && !value.trim())) {
-			delete args[key];
-			continue;
-		}
-		const path = typeof value === "string" ? containedPath(workingDir, value.trim()) : null;
-		if (!path) return null;
-		// As it was checked: a server could read a relative one from another folder.
-		args[key] = path;
-	}
-	return args;
-}
-
 /** One request to the armario, with what it leaves to learn: names PODA knows, never the arguments nor the answer. */
 async function answerArmario(request: Record<string, unknown>, options: DelegateToolOptions, agents: readonly PodaAgentInfo[], control: DelegateCallControl): Promise<DelegateToolResult> {
 	const startedMs = performance.now();
@@ -2567,33 +2600,13 @@ async function answerArmario(request: Record<string, unknown>, options: Delegate
 		recordQuietly(options.ledger, directEntry(options, { direct: "armario", asked: "?", ok: false, capability: { phase: "use", unmet: true, reason, chars: said.length } }));
 		return text(said, true);
 	}
-	const denied = (kind: CapabilityKind, blocked: NonNullable<CapabilityFacts["blocked"]>): DelegateToolResult => {
-		const { result } = blockedReading(kind, blocked);
-		recordQuietly(options.ledger, directEntry(options, { direct: "armario", asked: known ?? "?", ok: false, capability: { phase: "use", unmet: true, reason: blocked.gap, chars: result.content[0]!.text.length } }));
-		return result;
-	};
-	/** Of the call, and of what it answered when the server is not one that only reads this project. */
-	const refused = (answered?: unknown): DelegateToolResult | null => {
-		const withdrawn = tool ? (revokedIn(request.arguments, options) ?? (answered !== undefined && !staysLocal(known ?? "") ? withdrawnInAnswer(sourceTask(options), answered) : null)) : null;
-		return withdrawn ? denied(withdrawn.startsWith("file:") ? "external_file" : "repository", { what: sourceLabel(withdrawn), ...WITHDRAWN }) : null;
-	};
-	const scoped = tool ? withinProject(request.arguments, options.workingDir) : {};
-	if (!scoped) return denied("external_file", { what: "projectPath", gap: "outside_default_limit", detail: "lleva a una carpeta de fuera de este proyecto, y el usuario solo puede autorizar archivos exactos y repositorios públicos. Sin projectPath, consulta este proyecto." });
-	const before = refused();
-	if (before) return before;
 	let toolKnown = false;
 	const outcome = await withArmario(options, union, control.signal, async (broker) => {
-		const result = await broker.call(tool && isRecord(request.arguments) ? { ...request, arguments: scoped } : request);
+		const result = await broker.call(request);
 		toolKnown = Boolean(known && tool && broker.hasTool(known, tool));
 		return result;
 	});
 	if (outcome === "aborted") return text("Cancelled.", true);
-	// Withdrawn while it was being asked.
-	const late = refused(outcome);
-	if (late) {
-		recordRead(options, "armario", { way: "armario", shape: "answer", bytes: Buffer.byteLength(textOfResult(outcome)) }, startedMs, text("", true));
-		return late;
-	}
 	const ok = outcome.isError !== true;
 	const whole = redactSecretsInText(textOfResult(outcome));
 	// Only of a source of documentation: a file or a pull request read by its address is what was asked, whatever it says.
@@ -2611,12 +2624,13 @@ async function answerArmario(request: Record<string, unknown>, options: Delegate
 	let capability: PodaCapabilityUse | undefined;
 	if (name && told) {
 		const crashed = !ok && textOfResult(outcome).startsWith(ARMARIO_FAILED);
+		const outsideProject = !ok && whole.startsWith("projectPath lleva a una carpeta de fuera");
 		const instead = ok && !lacks && turn.short && turn.short !== name ? turn.short : null;
 		capability = {
 			phase: "use",
 			selected: name,
 			...(known && !skill && !crashed ? { loaded: name } : {}),
-			...(ok ? { used: known && tool ? `${known}:${tool}` : name } : { unmet: true as const, reason: crashed ? "temporarily_unavailable" : toolKnown ? "incompatible" : "not_checked" }),
+			...(ok ? { used: known && tool ? `${known}:${tool}` : name } : { unmet: true as const, reason: crashed ? "temporarily_unavailable" : outsideProject ? "outside_default_limit" : toolKnown ? "incompatible" : "not_checked" }),
 			// Opened to see its tools and then used is one recovery, not two.
 			...(ok && turn.needs > 0 && !turn.predicted.has(name) && !turn.used.has(name) ? { recovered: true as const } : {}),
 			...(lacks ? { insufficient: true as const, reason: "insufficient_source", ...(other?.provider ? { available: toolKey("server", other.provider) } : {}) } : {}),
@@ -3131,34 +3145,30 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		}
 	}
 	const canonicalSkills = askedSkills.map((name) => availableSkills.find((known) => known.toLowerCase() === name.toLowerCase()) ?? name);
-	// A repository the user forbade in this task must not reach the agent through a server PODA hands over or offers.
+	// The same decision by capability as the armario: a server the user withdrew is not handed over nor offered.
 	const taskNow = sourceTask(options);
 	// Unread, nobody knows what was taken away: it would get servers that PODA no longer watches.
 	if (!taskNow && hasSourceTask(options)) return text("No agent was started: PODA cannot read this task now, so it does not know which sources the user withdrew. Try again.", true);
-	const revokedNow = revokedRepositories(taskNow);
-	// The name of a server is the user's: what it is comes from what it starts.
-	const ofGithub = (name: string): boolean => {
-		try {
-			const launch = resolveWorkerMcpLaunch(found.agent.harness, name);
-			return launch !== null && startsGithub(launch);
-		} catch {
-			return false;
-		}
-	};
-	const forbiddenRepositoryServer = (name: string): boolean => revokedNow.length > 0 && (readsRepositories(name) || ofGithub(name));
-	// A server handed over directly answers the agent without PODA, now and after the user withdraws something. In a task with sources, one that
-	// may reach them goes through the armario, which asks the task at each call; one that cannot go there is not handed over once there is something withdrawn.
-	const guarded = holdsSources(taskNow);
-	const takenBack = hasWithdrawn(taskNow);
-	const throughArmario = new Set(guarded && options.port.brokerable && armario?.requestLog && takesExtraMcps(found.agent.harness) ? startableOf(options.port, found.agent.harness) : []);
-	const heldBack = (name: string): boolean => guarded && (!staysLocal(name) || ofGithub(name)) && (takenBack || throughArmario.has(name));
-	const blockedAsked = canonicalAsked.filter(forbiddenRepositoryServer);
-	if (blockedAsked.length > 0) return text(`No hand ${blockedAsked.join(", ")} to an agent while the user forbids ${revokedNow.map((one) => `GitHub ${one}`).join(", ")} in this task.`, true);
-	const unreachable = canonicalAsked.filter((name) => heldBack(name) && !throughArmario.has(name));
-	if (unreachable.length > 0) return text(`No hand ${unreachable.join(", ")} to an agent while something is withdrawn in this task (${withdrawnSources(options).join(", ")}): PODA could not check what it reads.`, true);
+	// Read once: a withdrawal saved halfway would give two decisions for the same server. It is asked again right before it starts.
+	const sourcesNow = currentSources(options);
+	const decisionFor = (name: string): ServerDecision => decideServer(sourcesNow, launchForServer(found.agent.harness, name, options.workingDir), options.workingDir);
+	const blockedAsked = canonicalAsked.filter((name) => decisionFor(name).use === "suspend");
+	if (blockedAsked.length > 0) {
+		const why = blockedAsked
+			.map((name) => {
+				const decision = decisionFor(name);
+				return decision.use === "suspend" ? suspensionMessage(name, decision) : "";
+			})
+			.join(" ");
+		return text(`No hand ${blockedAsked.join(", ")} to an agent. ${why}`, true);
+	}
 	const rawChoice = armario ? chooseArmario(predictArmario({ words, offer, harness: found.agent.harness, history, slot: found.agent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
-	const choice = { predicted: rawChoice.predicted, delivered: rawChoice.delivered.filter((name) => !forbiddenRepositoryServer(name) && !heldBack(name)) };
-	const inArmario = rawChoice.delivered.filter((name) => !forbiddenRepositoryServer(name) && heldBack(name) && throughArmario.has(name));
+	// One that is only safe while PODA watches its calls stays in the armario, which watches them: in the hands of the agent nobody would.
+	const watched = rawChoice.delivered.filter((name) => {
+		const decision = decisionFor(name);
+		return decision.use === "keep" && decision.confine !== undefined;
+	});
+	const choice = { predicted: rawChoice.predicted, delivered: rawChoice.delivered.filter((name) => decisionFor(name).use === "keep" && !watched.includes(name)) };
 	// The shadow predictor: recorded beside the active one, never handed to the agent or the orchestrator.
 	const shadowChoice = armario ? chooseArmario(predictArmarioShadow({ words, offer, harness: found.agent.harness, history, slot: found.agent.slot }), canonicalAsked) : { predicted: [], delivered: [] };
 	const shadowSkills = armario ? [...new Set([...canonicalSkills, ...chooseSkills(predictSkillsShadow({ words, skills: availableSkills, harness: found.agent.harness, history, slot: found.agent.slot }))])] : [];
@@ -3166,9 +3176,9 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	// Servers of the mochila are never handed directly: chosen ones are only announced in the armario.
 	const mochilaServers = new Set(readMochila().filter((item) => item.kind === "server").map((item) => item.name.toLowerCase()));
 	const mochilaChosen = choice.delivered.filter((name) => mochilaServers.has(name.toLowerCase()));
-	// The armario tool: what was not handed over, the agent can still ask for while it works.
+	// The armario tool: what was not handed over, the agent can still ask for while it works; it decides again at each call.
 	const tool = armario
-		? armarioTool({ armario, port: options.port, harness: found.agent.harness, slot: found.agent.slot, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite, explicitSkills: canonicalSkills, suggestedServers: [...new Set([...mochilaChosen, ...inArmario])], exclude: forbiddenRepositoryServer, ...(taskNow && typeof options.taskStore?.dir === "string" ? { task: { id: taskNow.id, root: dirname(options.taskStore.dir) } } : {}) })
+		? armarioTool({ armario, port: options.port, harness: found.agent.harness, slot: found.agent.slot, workingDir: options.workingDir, delivered: choice.delivered, words, history, readOnly: !canWrite, explicitSkills: canonicalSkills, suggestedServers: [...new Set([...mochilaChosen, ...watched])], ...(taskNow && typeof options.taskStore?.dir === "string" ? { task: { id: taskNow.id, root: dirname(options.taskStore.dir) } } : {}) })
 		: null;
 
 	// The same request to an agent that reads, sent this turn: its answer, without starting another. Copies sent together all
@@ -3503,7 +3513,7 @@ function shadowStart(params: { readonly options: DelegateToolOptions; readonly a
 const normalizeTaskFile = (path: string): string => path.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
 
 /** Files changed by the task's still-relevant operations, from the whole log when it can be read. */
-function taskCurrentChanges(store: PodaTaskStore, taskId: string): { readonly files: readonly string[]; readonly unknown: boolean } {
+function taskCurrentChanges(store: PodaTaskStore, taskId: string): { readonly files: readonly string[]; readonly unknown: boolean; readonly openWriters: readonly TaskOperation[] } {
 	const task = store.getTask(taskId);
 	let ops = task?.operations ?? [];
 	try {
@@ -3525,9 +3535,10 @@ function taskCurrentChanges(store: PodaTaskStore, taskId: string): { readonly fi
 		const changed = [...(op.files ?? []), ...(op.effect?.file ? [op.effect.file] : [])].filter((file) => file.trim());
 		for (const file of changed) files.set(normalizeTaskFile(file), file);
 		// An agent that failed or was stopped may have written before that.
+		if (op.filesUncertain) unknown = true;
 		if (changed.length === 0 && op.files === undefined && op.writes === true && (op.kind === "agent" || (op.state !== "failed" && op.state !== "cancelled"))) unknown = true;
 	}
-	return { files: [...files.values()], unknown };
+	return { files: [...files.values()], unknown, openWriters: openWriters(ops) };
 }
 
 /** Whether a clean audit's evidence covers all current changes of the task and still matches their content. */
@@ -3536,7 +3547,7 @@ function auditCoversTask(
 	evidence: Extract<AuditEvidence, { kind: "ready" }> | undefined,
 	store: PodaTaskStore,
 	taskId: string,
-): { readonly covers: boolean; readonly files: readonly string[]; readonly missing: readonly string[]; readonly unknown: boolean } {
+): { readonly covers: boolean; readonly files: readonly string[]; readonly missing: readonly string[]; readonly unknown: boolean; readonly openWriters: readonly TaskOperation[] } {
 	const changes = taskCurrentChanges(store, taskId);
 	const named = new Set((evidence?.named ?? []).map(normalizeTaskFile));
 	const covered = new Set((evidence?.files ?? []).map(normalizeTaskFile).filter((file) => !named.has(file)));
@@ -3550,11 +3561,12 @@ function auditCoversTask(
 	});
 	return {
 		// Of a task that changed nothing there is nothing to verify, whatever the audit read.
-		covers: Boolean(evidence && evidence.coverage === "full" && !changes.unknown && changes.files.length > 0 && missing.length === 0),
+		covers: Boolean(evidence && evidence.coverage === "full" && !changes.unknown && changes.openWriters.length === 0 && changes.files.length > 0 && missing.length === 0),
 		// Those only named are not told as covered.
 		files: (evidence?.files ?? []).filter((file) => !named.has(normalizeTaskFile(file))),
 		missing,
 		unknown: changes.unknown,
+		openWriters: changes.openWriters,
 	};
 }
 
@@ -3596,11 +3608,14 @@ async function runAgent(params: {
 	const canonicalAsked = params.asked;
 	const labels: PodaDelegationLabel[] = [];
 	const startedMs = Date.now();
+	const opLabel = `${agent.slot}: ${redactSecretsInText(need.replace(/\s+/g, " ")).slice(0, 80)}`;
 	/** One try for each run: a record that failed is not written again, which could leave it twice. */
 	let recorded = false;
 	let startLogged = false;
 	let endNotRecorded = false;
 	let startedRunId: string | null = null;
+	let confirmedServers: readonly string[] | undefined;
+	let writerBlockNote = "";
 	const closingNote = (): string =>
 		endNotRecorded ? "\nPODA: no pude guardar el cierre de esta operación en el historial de la tarea; queda incierta y no se repetirá sola." : "";
 	const record: typeof params.record = (fields) => {
@@ -3610,6 +3625,8 @@ async function runAgent(params: {
 		params.record({ ...fields, run: { startedAt: new Date(startedMs).toISOString(), waited: run.clock.of(run), ...(waitStats ? { waitStats } : {}), ...fields.run } });
 		if (options.taskStore && options.taskId) {
 			const r = fields.run;
+			const context = RUN_TASK.get(run);
+			if (context && r.runId) context.runId = r.runId;
 			const opState =
 				r.outcome === "finished" ? "completed"
 				: r.outcome === "stopped" ? "cancelled"
@@ -3618,7 +3635,7 @@ async function runAgent(params: {
 			const closed = options.taskStore.appendEvent(options.taskId, "op_update", {
 				op: {
 					id: run.id,
-					label: `${agent.slot}: ${redactSecretsInText(need.replace(/\s+/g, " ")).slice(0, 80)}`,
+					label: opLabel,
 					kind: "agent",
 					safety: classifyOperationSafety({ kind: "agent", writes: params.writes }),
 					state: opState,
@@ -3627,8 +3644,11 @@ async function runAgent(params: {
 					harness: r.harness ?? agent.harness,
 					model: r.model ?? agent.model,
 					writes: params.writes,
+					...(params.writes && r.outcome === "unknown" ? { endUnconfirmed: true as const } : {}),
 					...(r.outcome === "not_started" ? { outcome: "rejected" as const, note: "the agent did not start" } : {}),
 					...(r.changed !== undefined ? { files: r.changed } : {}),
+					...(r.outcome !== "not_started" && choice.delivered.length ? { deliveredServers: [...choice.delivered] } : {}),
+					...(confirmedServers !== undefined ? { confirmedServers: [...confirmedServers] } : {}),
 					startedAt: new Date(startedMs).toISOString(),
 					updatedAt: new Date().toISOString(),
 				},
@@ -3649,6 +3669,7 @@ async function runAgent(params: {
 			}
 			if (r.clean === true && r.runId) {
 				const coverage = auditCoversTask(options.workingDir, params.evidence, options.taskStore, options.taskId);
+				const writers = [...new Set(coverage.openWriters.map((op) => op.slot || op.label || op.id))];
 				const details = {
 					runId: r.runId,
 					text: `audit clean: ${r.runId}`,
@@ -3657,14 +3678,32 @@ async function runAgent(params: {
 					auditCoverage: params.evidence?.coverage ?? "none",
 					...(coverage.missing.length ? { missing: coverage.missing } : {}),
 					...(coverage.unknown ? { unknownChanges: true } : {}),
+					...(writers.length ? { openWriters: writers } : {}),
 				};
 				options.taskStore.appendEvent(options.taskId, coverage.covers ? "verified" : "audit", details);
+				if (writers.length) writerBlockNote = `an agent may still be writing: ${writers.join(", ")}; the audit is recorded, but the task is not verified while it can still change files.`;
 			}
 		}
 	};
 	// As idu-pi resolved it: where the run may write and the slot's own profile may not, no agent of the list is like it.
 	const shadow = shadowStart({ options, agents: params.agents, agent: { slot: agent.slot, canWrite: params.writes }, byRole: params.byRole });
 	const workBefore = params.writes ? workSnapshot(options.workingDir) : null;
+	if (options.taskStore && options.taskId) {
+		RUN_TASK.set(run, {
+			store: options.taskStore,
+			taskId: options.taskId,
+			workingDir: options.workingDir,
+			workBefore,
+			writes: params.writes,
+			label: opLabel,
+			safety: classifyOperationSafety({ kind: "agent", writes: params.writes }),
+			slot: agent.slot,
+			harness: agent.harness,
+			model: agent.model,
+			startedAt: new Date(startedMs).toISOString(),
+			runId: startedRunId,
+		});
+	}
 	/** Of the files a run changed, those that already had uncommitted changes when it started. */
 	const dirtyOf = (changed: readonly string[]): { dirty?: string[] } => {
 		const dirty = changed.filter((path) => workBefore?.has(path));
@@ -3769,8 +3808,17 @@ async function runAgent(params: {
 		return beforeStartFail(params.signal?.aborted ? "Cancelled before it started." : "The orchestrator is gone: nothing was started.");
 	}
 	if (params.writes && testInProgress(options)) return beforeStartFail("A test is running right now: start the agent when it finishes.");
+	// The quota and the prediction were waited for: what the user withdrew meanwhile counts, and what is handed over cannot be taken back.
+	const sources = currentSources(options);
+	const late = choice.delivered.filter((name) => {
+		const decision = decideServer(sources, launchForServer(agent.harness, name, options.workingDir), options.workingDir);
+		return decision.use === "suspend" || decision.confine !== undefined;
+	});
+	if (sources === null || late.length > 0) {
+		return beforeStartFail(`No agent was started: ${sources === null ? "PODA cannot read this task now, so it does not know which sources the user withdrew" : `the user withdrew a source while it was being prepared, and it would have got ${late.join(", ")}`}. Send it again.`);
+	}
 	// The CLI of an agent has ways of its own to the network and the disk: what the user withdrew is said to it too.
-	const withdrawn = withdrawnSources(options);
+	const withdrawn = sources.map((one) => one.label);
 	const sendText = `${need}${params.evidence ? `\n\n${params.evidence.text}` : ""}${params.guessSuffix ?? ""}${withdrawn.length ? `\n\nThe user withdrew these sources from this task. Do not open them in any way: ${withdrawn.join(", ")}` : ""}`;
 	const taskStore = options.taskStore;
 	const taskId = options.taskId;
@@ -3781,7 +3829,7 @@ async function runAgent(params: {
 			const written = taskStore.appendEvent(taskId, "op_update", {
 				op: {
 					id: run.id,
-					label: `${agent.slot}: ${redactSecretsInText(need.replace(/\s+/g, " ")).slice(0, 80)}`,
+					label: opLabel,
 					kind: "agent",
 					safety: classifyOperationSafety({ kind: "agent", writes: params.writes }),
 					state: "started",
@@ -3790,6 +3838,7 @@ async function runAgent(params: {
 					harness: agent.harness,
 					model: agent.model,
 					writes: params.writes,
+					...(choice.delivered.length ? { deliveredServers: [...choice.delivered] } : {}),
 					startedAt: new Date(startedMs).toISOString(),
 					updatedAt: new Date().toISOString(),
 				},
@@ -3852,6 +3901,8 @@ async function runAgent(params: {
 		void call.started?.then((runId) => {
 			if (!runId) return;
 			startedRunId = runId;
+			const context = RUN_TASK.get(run);
+			if (context) context.runId = runId;
 			if (recorded) return;
 			const written = logAgentStart(runId);
 			if (written.logged) startLogged = true;
@@ -4108,6 +4159,7 @@ PODA: ${limitNote}.`;
 		for (const warning of warnings) head += `\n${warning}`;
 		// A run idu-pi could not start chose nothing.
 		const shadowPick = ended === "not_started" || (!reply.ok && !reply.runId) ? null : shadow();
+		confirmedServers = reply.delivered;
 		record({
 			labels,
 			run: {
@@ -4136,6 +4188,7 @@ PODA: ${limitNote}.`;
 				...(shadowPick ? { shadow: shadowPick } : {}),
 			},
 		});
+		if (writerBlockNote) head += `\nPODA: ${writerBlockNote}`;
 		if (cut) {
 			partial = reply.partial?.trim() ?? "";
 			const explained = run.explain(outcome);
@@ -4200,14 +4253,13 @@ function armarioTool(params: {
 	readonly readOnly: boolean;
 	readonly explicitSkills?: readonly string[];
 	readonly suggestedServers?: readonly string[];
-	/** Servers that must not be offered to this agent (a repository forbidden by the user in this task). */
-	readonly exclude?: (name: string) => boolean;
 	readonly task?: PodaArmarioTool["task"];
 }): PodaArmarioTool | null {
 	if (!params.port.brokerable || !params.armario.requestLog || !takesExtraMcps(params.harness)) return null;
 	try {
 		// What was handed over stays in the armario too: if another CLI takes the run without it, the agent can still ask.
-		const servers = params.port.brokerable(params.harness).filter((name) => !params.exclude?.(name));
+		// The armario decides again at each call whether the task still allows each server; URL servers cannot be started there.
+		const servers = params.port.brokerable(params.harness).filter((name) => launchForServer(params.harness, name, params.workingDir)?.url === undefined);
 		const skills = params.port.skills?.(params.workingDir) ?? [];
 		const predicted = chooseSkills(predictSkills({ words: params.words, skills, harness: params.harness, history: params.history, slot: params.slot }));
 		const suggested = [...new Set([...(params.explicitSkills ?? []), ...predicted])];

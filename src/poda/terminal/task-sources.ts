@@ -8,8 +8,11 @@ import { realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { KEY_FILE } from "./manos.js";
-import { githubTarget, staysLocal } from "./routing-policy.js";
+import { githubTarget } from "./routing-policy.js";
+import { sourceGuard, sourceLabel, withdrawnSourcesOf, type SourceGuard } from "./source-isolation.js";
 import { CLOSE, endingOf, EVERY_ONCE, extentOf, HAS_ONLY, limitsNext, LINK_NAME, NEXT_ORDER, NOTHING_OF, ONCE, onlyOnce, OPEN, ordersElse, plain, READ, REAUTHORIZE, SOURCE_AT, SPEAKS_OF_READING, type Extent } from "./source-order.js";
+
+export { sourceGuard, sourceLabel, type SourceGuard };
 import type { PodaTaskStore, TaskAuthorization, TaskCheckpoint } from "./task-recovery.js";
 
 const GITHUB = "github:";
@@ -90,182 +93,16 @@ export interface SourceGrant {
 }
 
 /** `owner/repo` of the repositories that the user withdrew from this task and did not ask for again. */
-export const revokedRepositories = (task: Pick<TaskCheckpoint, "authorizations"> | null): readonly string[] => {
-	const all = task?.authorizations ?? [];
-	return [...new Set(all.filter((one) => one.revokedAt && one.scope.startsWith(GITHUB) && !all.some((other) => !other.revokedAt && other.scope === one.scope)).map((one) => one.scope.slice(GITHUB.length)))];
-};
-
-/** The files that the user withdrew from this task and did not ask for again, as scopes. */
-const revokedFiles = (task: Pick<TaskCheckpoint, "authorizations"> | null): readonly string[] =>
-	(task?.authorizations ?? []).filter((one) => one.revokedAt && one.scope.startsWith(FILE) && !grantOf(task, one.scope)).map((one) => one.scope);
+export const revokedRepositories = (task: Pick<TaskCheckpoint, "authorizations"> | null): readonly string[] =>
+	withdrawnSourcesOf(task).filter((one) => one.scope.startsWith(GITHUB)).map((one) => one.scope.slice(GITHUB.length));
 
 /** Whether something was withdrawn from this task. */
-export const hasWithdrawn = (task: Pick<TaskCheckpoint, "authorizations"> | null): boolean => revokedRepositories(task).length + revokedFiles(task).length > 0;
-/** Whether this task may read, or could, something outside the project. */
-export const holdsSources = (task: Pick<TaskCheckpoint, "authorizations"> | null): boolean => (task?.authorizations ?? []).some((one) => one.scope.startsWith(GITHUB) || one.scope.startsWith(FILE));
+export const hasWithdrawn = (task: Pick<TaskCheckpoint, "authorizations"> | null): boolean => withdrawnSourcesOf(task).length > 0;
 
 /** Every text in the arguments of a call, whatever they are called. */
 export function textsIn(value: unknown): string[] {
 	if (typeof value === "string") return [value];
 	return typeof value === "object" && value !== null ? Object.values(value).flatMap(textsIn) : [];
-}
-
-/** Those texts and what is written as the name of a field, when it is an address or a path. */
-function written(value: unknown): string[] {
-	if (typeof value === "string") return [value];
-	if (typeof value !== "object" || value === null) return [];
-	return Object.entries(value).flatMap(([key, one]) => [...(/[\\/%]/.test(key) ? [key] : []), ...written(one)]);
-}
-
-/** Each text, and also as it reads when it is JSON inside a text, where a line starts with "\n" written out, or has the colours of a terminal. */
-const read = (texts: readonly string[]): string[] => {
-	const all = new Set<string>();
-	for (const text of texts) {
-		let now = text;
-		// One level at a time, as JSON is read: in "\nC:\\docs\\notes" the first is a new line and the others are bars.
-		for (let level = 0; level < 4; level++) {
-			all.add(now);
-			all.add(now.replace(/\u001b\[[0-9;]{0,20}m/g, ""));
-			const next = now.replace(/\\(?:u([0-9a-f]{4})|([\\/"nrtbf]))/gi, (_said, code: string | undefined, sign: string | undefined) => (code ? String.fromCharCode(Number.parseInt(code, 16)) : /[nrtbf]/i.test(sign!) ? "\n" : sign!));
-			if (next === now) break;
-			now = next;
-		}
-	}
-	return [...all];
-};
-const ENTITIES: Readonly<Record<string, string>> = { sol: "/", bsol: "\\", amp: "&", lt: "<", gt: ">" };
-/** The signs that HTML and addresses write in another way. Bytes that are not of UTF-8 are read as an unknown letter, without an error for each. */
-const unescaped = (text: string): string =>
-	text
-		.replace(/&(?:#(\d{1,8})|#x([0-9a-f]{1,8})|(sol|bsol|amp|lt|gt));/gi, (said, decimal: string | undefined, hex: string | undefined, name: string | undefined) => {
-			if (name) return ENTITIES[name.toLowerCase()]!;
-			const code = decimal ? Number(decimal) : Number.parseInt(hex!, 16);
-			return code <= 0x10ffff ? String.fromCodePoint(code) : said;
-		})
-		.replace(/(?:%[0-9a-f]{2})+/gi, (run) => Buffer.from(run.replace(/%/g, ""), "hex").toString("utf8"));
-/** An address or a path as one shape: it may come escaped, with either bar, with room around it ("acme / lib", as GitHub shows it) and in any case. */
-const flat = (text: string): string => unescaped(unescaped(text)).normalize("NFC").replace(/\s+/g, " ").replace(/ ?[\\/]+ ?/g, "/").toLowerCase();
-/** With its steps taken: "x/../lib" is "lib". */
-function walked(path: string): string {
-	const steps: string[] = [];
-	for (const step of path.split("/")) {
-		if (step === ".") continue;
-		if (step === ".." && steps.length > 0) steps.pop();
-		else steps.push(step);
-	}
-	return steps.join("/");
-}
-/**
- * Only its words and its bars, as Markdown and HTML show them: a name may have its owner or itself stressed, linked, in a tag or with its
- * signs escaped, as in "[acme](…)/**my\_lib**". What stresses may part two words or be in the middle of one ("my-<mark>lib</mark>"): both ways.
- */
-function bare(text: string): string[] {
-	const words = (one: string): string => one.replace(/[^\p{L}\p{N}_.\-\\/:]+/gu, " ");
-	const whole = unescaped(unescaped(text)).replace(/\]\([^()\n]*\)|\]\[[^[\]\n]*\]/g, "]");
-	// A bar before a sign escapes it in Markdown, and in a path of Windows it is one more bar: "C:\notes\**new.txt**".
-	return [...new Set([whole, whole.replace(/\\(?=[^\p{L}\p{N}\s\\/])/gu, "")])].flatMap((shown) => {
-		const parted = words(shown.replace(/<[^<>]*>/g, " "));
-		return [parted, parted.replace(EDGES, " "), words(shown.replace(/<[^<>]*>|[*`~]+/g, ""))];
-	});
-}
-/** "_" around a word: it stresses, and it may also be of the name. The second part starts only where the row of them does: from each one, a long row would take its square. */
-const EDGES = /(?<![\p{L}\p{N}_.-])_+|(?<!_)_+(?![\p{L}\p{N}_-]|\.[\p{L}\p{N}])/gu;
-/** Each text as one shape, also with its words alone and with its steps taken. */
-function shapes(texts: readonly string[]): string {
-	const said = [...new Set(read(texts).flatMap((one) => [one, ...bare(one)]).map(flat))];
-	return [...said, ...said.filter((one) => one.includes("/.")).map(walked)].join("\n");
-}
-/** Whether a text names something whole: "acme/lib" is not in "acme/library", "acme/lib.js" nor "my_acme/lib", and it is in "acme/lib.git" and in "_acme/lib_". `last`: a folder with nothing of it after. */
-function names(said: string, one: string, last = false): boolean {
-	for (let at = said.indexOf(one); at >= 0; at = said.indexOf(one, at + 1)) {
-		const after = said.slice(at + one.length, at + one.length + 16);
-		if (/[\p{L}\p{N}.-]_*$/u.test(said.slice(Math.max(0, at - 16), at)) || /^_*(?:\.(?!git(?![\p{L}\p{N}-]))_*)?[\p{L}\p{N}-]/u.test(after)) continue;
-		if (!last || !/^\/[\p{L}\p{N}_.-]/u.test(after)) return true;
-	}
-	return false;
-}
-/** The folder of a file and its name, that may come apart as an owner and its repository do; null for one that is in no folder. */
-function folderAndName(path: string): readonly [folder: string, name: string] | null {
-	const at = path.lastIndexOf("/");
-	return path.indexOf("/") < at ? [path.slice(0, at), path.slice(at + 1)] : null;
-}
-/** Whether a field is that name and no more: a sentence may end after it, Markdown may stress it, and an address may end in ".git". */
-function isName(field: string, one: string): boolean {
-	const at = field.indexOf(one);
-	return at >= 0 && /^[_.]*$/.test(field.slice(0, at)) && /^_*(?:\.git)?[_.]*$/.test(field.slice(at + one.length));
-}
-
-/**
- * The scope withdrawn from the task that the arguments of a call name, whatever server they are for: a repository by its owner and its
- * name, a file by its path.
- */
-export function withdrawnIn(task: Pick<TaskCheckpoint, "authorizations"> | null, given: unknown, workingDir: string): string | null {
-	const repositories = revokedRepositories(task);
-	const files = revokedFiles(task);
-	if (repositories.length + files.length === 0) return null;
-	const texts = written(given);
-	const said = shapes(texts);
-	// Its owner and its name may come apart, in two fields or among other words. Now and then those words are of something else: a call that
-	// is not made can be written in another way, and one that is made cannot be taken back.
-	const repository = repositories.find((one) => one.split("/").every((part) => names(said, part)));
-	if (repository) return `${GITHUB}${repository}`;
-	if (files.length === 0) return null;
-	const paths = texts.filter((one) => one.length < 1_024 && !one.includes("\0")).map((one) => flat(resolve(workingDir, expandHome(one))));
-	return (
-		files.find((scope) => {
-			const path = flat(scope.slice(FILE.length));
-			const apart = folderAndName(path);
-			return names(said, path) || paths.includes(path) || (apart !== null && (names(said, apart[0], true) || paths.includes(apart[0])) && names(said, apart[1]));
-		}) ?? null
-	);
-}
-
-/**
- * The scope withdrawn from the task that an answer comes from or tells of: a server may reach it by a name of its own, and what it answers
- * says so, in its text or in any other part. There is no telling where it comes from and what it only mentions, so a mention is enough.
- */
-export function withdrawnInAnswer(task: Pick<TaskCheckpoint, "authorizations"> | null, answer: unknown): string | null {
-	const repositories = revokedRepositories(task);
-	const files = revokedFiles(task);
-	if (repositories.length + files.length === 0) return null;
-	const texts = written(answer);
-	const said = shapes(texts);
-	// Its owner and its name each in a field, also of data written as text: a field ends at whatever a name cannot have, and after "=" or ":"
-	// the first word is a field too.
-	const pieces = new Set<string>();
-	for (const text of read(texts)) {
-		const one = unescaped(unescaped(text));
-		for (const field of one.split(/[^\p{L}\p{N}_.\-/ ]+| {2,}/u)) if (field.length < 200) pieces.add(field);
-		for (const match of one.replace(/\s+/g, " ").matchAll(/[=:][ "'`]{0,3}([\w.-]{1,100})/g)) pieces.add(match[1]!);
-	}
-	const fields = [...new Set([...pieces].map((one) => flat(one).trim()))];
-	const file = files.find((scope) => {
-		const path = flat(scope.slice(FILE.length));
-		const apart = folderAndName(path);
-		return names(said, path) || (apart !== null && names(said, apart[0], true) && fields.some((field) => isName(field, apart[1])));
-	});
-	if (file) return file;
-	const named = repositories.find((one) => names(said, one) || names(said, one.replace(EDGES, "")) || one.split("/").every((part) => fields.some((field) => isName(field, part))));
-	return named ? `${GITHUB}${named}` : null;
-}
-
-/** Why a call to a server is not made, or its answer not given: it names a source that the user withdrew from the task. Null when it may. */
-export type SourceGuard = (server: string, given: unknown, answered?: unknown) => string | null;
-
-/** Asks the task at each call, so that what the user withdraws counts from then on. `always`: there is a task, and unread it says nothing. */
-export function sourceGuard(taskOf: () => Pick<TaskCheckpoint, "authorizations"> | null, workingDir: string, always: boolean): SourceGuard {
-	return (server, given, answered) => {
-		let task: ReturnType<typeof taskOf> = null;
-		try {
-			task = taskOf();
-		} catch {
-			// Said below.
-		}
-		// Unread, nobody knows what was taken away.
-		if (!task) return !always || staysLocal(server) ? null : "PODA cannot read now which sources the user allows in this task, so nothing outside the project is asked for.";
-		const scope = withdrawnIn(task, given, workingDir) ?? (answered !== undefined && !staysLocal(server) ? withdrawnInAnswer(task, answered) : null);
-		return scope ? `The user withdrew ${sourceLabel(scope)} from this task: do not read it with this server or in any other way.` : null;
-	};
 }
 
 /** Older checkpoints may have a grant but no corresponding withdrawal event. Never
@@ -298,7 +135,6 @@ export function grantOf(task: Pick<TaskCheckpoint, "authorizations"> | null, sco
 }
 
 export const fileScope = (real: string): string => `${FILE}${real}`;
-export const sourceLabel = (scope: string): string => (scope.startsWith(GITHUB) ? `GitHub ${scope.slice(GITHUB.length)}` : scope.slice(FILE.length));
 
 /** One source from its address or its path, for what the user chooses or writes in a command. */
 export function sourceFrom(written: string, workingDir: string): SourceGrant | { readonly refused: string } {

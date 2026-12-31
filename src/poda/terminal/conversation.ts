@@ -17,6 +17,7 @@ import { turnComparison } from "./turn-compare.js";
 import { readArmario, type ArmarioRecord } from "./armario.js";
 import { listArmarioInstructions } from "./armario-broker.js";
 import { mochilaSummary, readMochila, removeMochilaItem, userMessageSources } from "./mochila.js";
+import { launchForServer, withdrawalNotice, withdrawnSourcesOf, type WithdrawalNoticeServer } from "./source-isolation.js";
 import { getIduHome } from "../../config-defaults.js";
 import { checkHarnessModelCompatibility, nextAvailableSlotName, parseModelSpec, ROLE_SLOT_DEFAULTS } from "../../fleets.js";
 import { redactSecretsInText } from "../../security-scan.js";
@@ -2564,7 +2565,12 @@ export class PodaConversation {
 			{ id: "back", label: "← Volver", detail: "", tone: "dim" },
 		];
 		const state = podaUpdateStateText(this.deps.updates.state(item.id));
-		return { title: `${item.name}  ${item.installed ?? "?"} → ${item.latest ?? "?"}${state ? ` · ${state}` : ""}`, items, hint: "↑↓ mover   Enter elegir   Esc cerrar" };
+		const hasNewer = Boolean(item.latest && item.installed && item.latest !== item.installed);
+		return {
+			title: `${item.name}  ${item.installed ?? "?"}${hasNewer ? ` → ${item.latest ?? "?"}` : ""}${state ? ` · ${state}` : ""}`,
+			items,
+			hint: "↑↓ mover   Enter elegir   Esc cerrar",
+		};
 	}
 
 	private chooseUpdate(kind: "updates" | "update", id: string): void {
@@ -2910,8 +2916,38 @@ export class PodaConversation {
 		} catch {
 			// Said below.
 		}
-		if (!kept) this.say("error", `No envío el mensaje todavía. No pude retirar el permiso de leer ${revoke.map(sourceLabel).join(", ")}: /fuentes lo enseña y lo quita.`);
-		else this.say("system", `Esta tarea ya no puede leer ${revoke.map(sourceLabel).join(", ")}.`);
+		if (!kept) {
+			this.say("error", `No envío el mensaje todavía. No pude retirar el permiso de leer ${revoke.map(sourceLabel).join(", ")}: /fuentes lo enseña y lo quita.`);
+		} else {
+			let notice = "";
+			try {
+				const taskAfter = this.deps.tasks?.getTask(taskId) ?? null;
+				const withdrawnNow = withdrawnSourcesOf(taskAfter);
+				if (withdrawnNow.length > 0) {
+					const harnesses = [...new Set([this.chat.orchestrator.cli, ...this.deps.agents.list(this.deps.workingDir).map((one) => one.harness)].filter(Boolean))];
+					const servers = new Map<string, WithdrawalNoticeServer>();
+					for (const harness of harnesses) {
+						let offer: readonly string[] = [];
+						try {
+							offer = this.deps.agents.offer?.(harness) ?? [];
+						} catch {
+							offer = [];
+						}
+						for (const name of offer) {
+							if (servers.has(name.toLowerCase())) continue;
+							servers.set(name.toLowerCase(), { name, launch: launchForServer(harness, name, this.deps.workingDir) });
+						}
+					}
+					const agents = (taskAfter?.operations ?? [])
+						.filter((op) => op.kind === "agent" && (op.state === "started" || op.state === "unknown" || op.endUnconfirmed === true))
+						.map((op) => ({ slot: op.slot ?? op.label, servers: op.deliveredServers ?? [] }));
+					notice = withdrawalNotice({ withdrawn: withdrawnNow, workingDir: this.deps.workingDir, servers: [...servers.values()], agents });
+				}
+			} catch {
+				// The withdrawal itself stands even if the notice cannot be built.
+			}
+			this.say("system", notice || `Esta tarea ya no puede leer ${revoke.map(sourceLabel).join(", ")}.`);
+		}
 		this.withdrawn = kept ? { text, scopes: revoke } : null;
 		return kept;
 	}

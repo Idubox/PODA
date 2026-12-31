@@ -684,7 +684,9 @@ function isEnabledJsonEntry(value: unknown): boolean {
 	return entry !== null && entry.disabled !== true && entry.enabled !== false;
 }
 
-/** How to start one MCP server over stdio. */
+export type WorkerMcpOrigin = "user" | "mochila" | "poda";
+
+/** How to start one MCP server over stdio, or where it is reached by URL. */
 export interface WorkerMcpLaunch {
 	command: string;
 	args: string[];
@@ -695,12 +697,16 @@ export interface WorkerMcpLaunch {
 	 * read-only agent; a run that nobody watches cancels every call that waits for approval.
 	 */
 	preapproved?: boolean;
+	/** Set for a server reached by URL: `command` and `args` are empty. */
+	url?: string;
+	/** Where the launch came from. */
+	origin?: WorkerMcpOrigin;
 }
 
 /**
  * How to start the MCP server `name` of this harness's user configuration, read from the same sources as
- * `prepareWorkerCapsule`. Null for a server reached by URL, a denied or unknown one, and Command Code. Engram starts
- * with its read-only tools unless `allowEngramWrite`.
+ * `prepareWorkerCapsule`. Null for a denied or unknown one, and Command Code. URL servers are represented with `url`.
+ * Engram starts with its read-only tools unless `allowEngramWrite`.
  */
 export function resolveWorkerMcpLaunch(harnessRaw: string, name: string, options: { homeDir?: string; allowEngramWrite?: boolean } = {}): WorkerMcpLaunch | null {
 	const harness = canonicalHarnessName(harnessRaw.trim().toLowerCase());
@@ -720,11 +726,14 @@ export function resolveWorkerMcpLaunch(harnessRaw: string, name: string, options
 		const entry = found ? asRecord(catalog[found]) : null;
 		if (!found || !entry || !isEnabledJsonEntry(entry)) return;
 		key = found;
+		const env = envOf(entry.environment ?? entry.env);
 		if (Array.isArray(entry.command)) {
 			const [command, ...args] = strings(entry.command);
-			if (command) launch = { command, args, ...(envOf(entry.environment ?? entry.env) ? { env: envOf(entry.environment ?? entry.env) } : {}) };
+			if (command) launch = { command, args, ...(env ? { env } : {}) };
 		} else if (typeof entry.command === "string" && entry.command.trim()) {
-			launch = { command: entry.command.trim(), args: strings(entry.args), ...(envOf(entry.env) ? { env: envOf(entry.env) } : {}), ...(typeof entry.cwd === "string" ? { cwd: entry.cwd } : {}) };
+			launch = { command: entry.command.trim(), args: strings(entry.args), ...(env ? { env } : {}), ...(typeof entry.cwd === "string" ? { cwd: entry.cwd } : {}) };
+		} else if (typeof entry.url === "string" && entry.url.trim()) {
+			launch = { command: "", args: [], url: entry.url.trim(), ...(env ? { env } : {}) };
 		}
 	};
 	switch (harness) {
@@ -734,9 +743,11 @@ export function resolveWorkerMcpLaunch(harnessRaw: string, name: string, options
 			const parsed = parseCodexMcpEntries(readFileSync(configPath, "utf8"));
 			const found = findCaseInsensitiveKey(parsed, name);
 			const entry = found ? parsed[found] : undefined;
-			if (!found || !entry?.command || entry.disabled) return null;
+			if (!found || entry?.disabled || (!entry?.command && !entry?.url)) return null;
 			key = found;
-			launch = { command: entry.command, args: entry.args ?? [], ...(entry.cwd ? { cwd: entry.cwd } : {}) };
+			launch = entry.url
+				? { command: "", args: [], url: entry.url }
+				: { command: entry.command!, args: entry.args ?? [], ...(entry.cwd ? { cwd: entry.cwd } : {}) };
 			break;
 		}
 		case "claude":
