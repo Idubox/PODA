@@ -3,7 +3,7 @@
  */
 import type { RunRecord } from "../../types.js";
 import { parseStart, type ProcessStart } from "../../process-start.js";
-import { killRecordedProcess, recordedProcessEnded } from "./process-kill.js";
+import { recordedProcessEnded, strikeRecordedProcess } from "./process-kill.js";
 
 /** `finished`: it had ended by itself. `unconfirmed`: it may still be working and spending. */
 export type PodaStopOutcome = "stopped" | "finished" | "unconfirmed";
@@ -33,6 +33,9 @@ export interface PodaStopMemory {
 
 export const stopMemory = (): PodaStopMemory => ({ pids: new Map(), working: false, reached: false });
 
+/** One ended by the stop counts as reached, although it was not known in time whether its children ended. One that had ended by itself does not. */
+const reach = async (pid: number, began: ProcessStart | null): Promise<boolean> => ["ended", "struck"].includes(await strikeRecordedProcess(pid, began));
+
 const isOver = (record: Pick<RunRecord, "status">): boolean => record.status !== "running" && record.status !== "pending";
 
 function remember(memory: PodaStopMemory, record: StoppableRecord): void {
@@ -50,6 +53,7 @@ function remember(memory: PodaStopMemory, record: StoppableRecord): void {
  */
 export async function endRun(params: {
 	readonly read: () => StoppableRecord | null;
+	/** Whether it reached the process. That it is gone, `ended` says. */
 	readonly kill?: (pid: number, began: ProcessStart | null) => Promise<boolean>;
 	readonly ended?: (pid: number, began: ProcessStart | null) => Promise<boolean>;
 	/** The same one in every try to stop this run. */
@@ -57,7 +61,7 @@ export async function endRun(params: {
 	readonly confirmMs?: number;
 	readonly pauseMs?: number;
 }): Promise<PodaStopOutcome> {
-	const { read, kill = killRecordedProcess, ended = recordedProcessEnded, memory = stopMemory(), confirmMs = STOP_CONFIRM_MS, pauseMs = STOP_PAUSE_MS } = params;
+	const { read, kill = reach, ended = recordedProcessEnded, memory = stopMemory(), confirmMs = STOP_CONFIRM_MS, pauseMs = STOP_PAUSE_MS } = params;
 	const until = Date.now() + confirmMs;
 	for (;;) {
 		try {
@@ -69,9 +73,15 @@ export async function endRun(params: {
 					memory.working = true;
 					if ((await Promise.all(pids.map(([pid, began]) => kill(pid, began)))).some(Boolean)) memory.reached = true;
 				} else {
-					if (!memory.working || record.status === "completed") return "finished";
-					// No process known proves nothing.
-					if (pids.length > 0 && (await Promise.all(pids.map(([pid, began]) => ended(pid, began)))).every(Boolean)) return memory.reached ? "stopped" : "finished";
+					// With no known process a finished record is all there is to look at: its behavior is kept.
+					if (pids.length === 0 && (record.status === "completed" || !memory.working)) return "finished";
+					// Finished in the record is not proof: every process it was known with has to have ended too.
+					const over = pids.length > 0 ? await Promise.all(pids.map(([pid, began]) => ended(pid, began))) : [];
+					if (pids.length > 0 && over.every(Boolean)) return record.status === "completed" || !memory.reached ? "finished" : "stopped";
+					// A failed or timed-out record may still have its process alive: stop it with the same identity before looking again.
+					if (pids.length > 0 && !over.every(Boolean) && (record.status === "failed" || record.status === "timeout")) {
+						if ((await Promise.all(pids.map(([pid, began]) => kill(pid, began)))).some(Boolean)) memory.reached = true;
+					}
 				}
 			}
 		} catch {
