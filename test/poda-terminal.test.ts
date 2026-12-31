@@ -1787,10 +1787,10 @@ test("PODA terminal: the cost that the CLIs report is added up at the top, /uso 
 });
 
 test("PODA terminal: agents that write go straight to work, files stay in the project, the paid floor holds and a turn has limits", async (t) => {
-	const calls: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[]; parent?: string; fleet?: string }[] = [];
+	const calls: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[]; parent?: string; dataFloor?: string }[] = [];
 	const port = {
 		list: () => AGENTS,
-		send: (params: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[]; parent?: string; fleet?: string }): PodaAgentCall => {
+		send: (params: { slot: string; text: string; clean: boolean; contextFiles?: readonly string[]; parent?: string; dataFloor?: string }): PodaAgentCall => {
 			calls.push(params);
 			return { cancel: () => {}, done: Promise.resolve({ ok: true, text: "x".repeat(70_000), slot: params.slot, harness: "h", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [] }) };
 		},
@@ -1830,9 +1830,9 @@ test("PODA terminal: agents that write go straight to work, files stay in the pr
 	const answer = await callDelegateTool({ need: "x", agent: "explore-1" }, { ...base, parent: "poda-terminal:ab:3", floor: "critico" });
 	assert.match(answer.content[0]!.text, /\[cut: \d+ characters more\]$/);
 	assert.ok(answer.content[0]!.text.length < 60_300);
-	assert.deepEqual([calls.at(-1)!.parent, calls.at(-1)!.fleet], ["poda-terminal:ab:3", "critico"]);
+	assert.deepEqual([calls.at(-1)!.parent, calls.at(-1)!.dataFloor], ["poda-terminal:ab:3", "critico"]);
 	await callDelegateTool({ need: "x", agent: "explore-1" }, { ...base, floor: "normal" });
-	assert.equal(calls.at(-1)!.fleet, undefined, "the floor only goes up");
+	assert.equal(calls.at(-1)!.dataFloor, "normal", "the floor of the turn travels with the run");
 
 	const started = { count: 0 };
 	const results = [];
@@ -1985,17 +1985,17 @@ test("PODA terminal: a transcript that belongs to another folder with the same d
 });
 
 test("PODA terminal: the profile that will really run is the one asked, after idu-pi routes the task, and a path under a link that leaves the project is outside it", async (t) => {
-	const calls: { slot: string; fleet?: string }[] = [];
-	const routed: { slot: string; task: string; fleet?: string; files: readonly string[] }[] = [];
+	const calls: { slot: string; dataFloor?: string }[] = [];
+	const routed: { slot: string; task: string; dataFloor?: string; files: readonly string[] }[] = [];
 	let verdict: { canWrite: boolean; fleet: string } | { error: string } = { canWrite: true, fleet: "critico" };
 	const port: PodaAgentPort = {
 		list: () => AGENTS,
 		resolveProfile: (params) => {
-			routed.push({ slot: params.slot, task: params.task, fleet: params.fleet, files: params.files });
+			routed.push({ slot: params.slot, task: params.task, dataFloor: params.dataFloor, files: params.files });
 			return verdict;
 		},
 		send: (params) => {
-			calls.push({ slot: params.slot, fleet: params.fleet });
+			calls.push({ slot: params.slot, dataFloor: params.dataFloor });
 			return { cancel: () => {}, done: Promise.resolve({ ok: true, text: "listo", slot: params.slot, harness: "h", model: "m", sessionId: null, durationMs: 1000, tokens: null, notes: [] }) };
 		},
 	};
@@ -2006,7 +2006,8 @@ test("PODA terminal: the profile that will really run is the one asked, after id
 	assert.deepEqual([routed[0]!.slot, routed[0]!.task], ["explore-1", "revisa la contraseña"]);
 	const allowed = await callDelegateTool({ need: "x", agent: "explore-1" }, { ...base, floor: "critico" });
 	assert.equal(allowed.isError, undefined);
-	assert.equal(routed.at(-1)!.fleet, "critico", "the routing is asked with the floor of the session");
+	assert.equal(routed.at(-1)!.dataFloor, "critico", "the routing is asked with the floor of the session");
+	assert.equal(calls.at(-1)!.dataFloor, "critico");
 	verdict = { error: "esta tarea necesita el nivel critico y la flota no lo cumple" };
 	const blocked = await callDelegateTool({ need: "x", agent: "explore-1" }, base);
 	assert.deepEqual([blocked.isError, /necesita el nivel critico/.test(blocked.content[0]!.text)], [true, true]);
