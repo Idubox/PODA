@@ -21,10 +21,11 @@ import { askStartTime, type ProcessStart } from "../../process-start.js";
 import type { PodaAgentInfo, PodaAgentReply } from "./agents.js";
 import { PODA_TERMINAL_REPO } from "./launch.js";
 import { killChildTreeAsync, mayExist, PodaLineBuffer } from "./process-kill.js";
-import { CLEAN_RECIPES, initToolsOfLine, lastStepCacheTokens, lastStepTokens, opencodeCleanConfig, toolOfLine } from "./clean-clis.js";
+import { CLEAN_RECIPES, forbiddenSignal, initToolsOfLine, isolationOf, lastStepCacheTokens, lastStepTokens, namedTool, opencodeCleanConfig, reasonOf, stopWords, toolSignalsOfLine, toolWords, TurnCalls, versionNumbers, type IsolationDiagnosis } from "./clean-clis.js";
+import { captureCliFingerprint } from "../../cli-fingerprint.js";
 import { activityOfLine, describeToolInput, thoughtLine } from "./activity.js";
 import { redactSecretsInText } from "../../security-scan.js";
-import { extractSummaryOutcome } from "../../summary.js";
+import { assistantClosureIncomplete, contentText, extractSummaryOutcome } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
 import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js";
 import { accountOfOrchestrator } from "./limits.js";
@@ -63,7 +64,12 @@ const CLAUDE_MODELS = ["opus", "sonnet", "haiku"] as const;
 
 /** Models of a CLI: the ones it is known by, those it listed itself, and those that the fleet already uses with it. */
 export function podaModelsFor(cli: string, agents: readonly PodaAgentInfo[], listed: readonly string[] = []): readonly string[] {
-	const fromFleet = agents.filter((agent) => agent.harness === cli).map((agent) => agent.model.replace(/^anthropic\//, ""));
+	const fromFleet = agents
+		.filter((agent) => agent.harness === cli)
+		.map((agent) => {
+			const model = agent.model.replace(/^anthropic\//, "");
+			return cli === "codex" ? model.replace(/^(?:openai-codex|openai)\//i, "") : model;
+		});
 	return [...new Set([...(cli === "claude" ? CLAUDE_MODELS : []), ...listed, ...fromFleet])];
 }
 
@@ -100,6 +106,8 @@ export interface PodaOrchestratorReply extends PodaAgentReply {
 	readonly cacheTokens?: number | null;
 	/** What the CLI reported for the turn, in dollars of the API. Null when it did not say. */
 	readonly costUsd?: number | null;
+	/** The CLI was never started: nothing of the message left this machine. */
+	readonly unsent?: boolean;
 	/** The session did something a clean one does not: its history must not be resumed. */
 	readonly violation?: boolean;
 	/** What this turn spent, read from the CLI stream; absent when nothing was seen. */
@@ -131,6 +139,17 @@ export function resetClaudeNativeFallback(): void {
 	claudeNativeDown = false;
 }
 
+/**
+ * How many characters of a message a CLI can be given, or null when it reads it from its input. The others take it as an
+ * argument, and Windows accepts 32,767 for the whole command line (Linux, 131,072 bytes for one argument): the rest is for
+ * their options. Quotes and backslashes are written with one more character each.
+ */
+export function promptRoom(cli: string, text: string): { readonly room: number; readonly taken: number } | null {
+	if (cli === "antigravity" || cli === "mcode" || (cli === "claude" && claudeLiveMessagesEnabled() && !claudeNativeDown)) return null;
+	if (process.platform !== "win32") return { room: 120_000, taken: Buffer.byteLength(text, "utf8") };
+	return { room: 28_000, taken: text.length + (text.match(/["\\]/g)?.length ?? 0) };
+}
+
 export interface PodaOrchestratorPort {
 	clis(): readonly PodaCliInfo[];
 	/** The models that a CLI says it can use. Slow: read once, in the background. */
@@ -154,6 +173,8 @@ export interface PodaOrchestratorPort {
 		readonly sources?: readonly string[];
 		/** The user allowed direct edit/undo/test with `/manos` for this turn. */
 		readonly manos?: boolean;
+		/** Stable task identifier owned by PODA, forwarded to `idu_do` so delegations/tests/canary update the task checkpoint. */
+		readonly taskId?: string;
 		/** Every line that the CLI prints, as it is: what the user wrote during the turn is known to have arrived by its receipt in one of them. */
 		readonly onLine?: (line: string) => void;
 		/** Native only: a message that was attempted on stdin but certainly did not leave. */
@@ -216,32 +237,39 @@ export function readPiStreamLine(state: ClaudeStreamState, line: string): string
 			state.initSeen = true;
 			const tools = Array.isArray(data.tools) ? data.tools.map(String) : [];
 			if (data.clean !== true || tools.length !== 1 || tools[0] !== "idu_do") state.violations.push(typeof data.problem === "string" ? data.problem : `herramientas: ${tools.join(", ") || "ninguna"}`);
+			if (state.violations.length > 0) state.isolation ??= isolationOf("inventory_not_clean", line);
 		} else if (entry.customType === "poda-violation") {
+			state.isolation ??= isolationOf("request_not_clean", line);
 			state.violations.push(typeof data.problem === "string" ? data.problem : "una petición no estaba limpia");
 		}
-	} else if (event.type === "tool_execution_start" && typeof event.toolName === "string") {
+	} else if (event.type === "tool_execution_start") {
 		// A clean session runs idu_do and nothing else.
-		if (event.toolName !== "idu_do") state.violations.push(`ejecutó la herramienta «${event.toolName}»`);
+		if (event.toolName !== "idu_do") foreignTool(state, line, event.toolName, "started", event.type);
+		if (typeof event.toolName !== "string") return null;
 		const args = isRecord(event.args) ? Object.entries(event.args).map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`).join(" ") : "";
 		return `${event.toolName} ${args}`.trim().slice(0, MAX_ACTIVITY);
-	} else if (event.type === "message_end" && isRecord(event.message) && event.message.role === "assistant") {
+	} else if (event.type === "tool_execution_end" && typeof event.toolName === "string" && event.toolName !== "idu_do") {
+		foreignTool(state, line, event.toolName, "finished", event.type);
+	} else if ((event.type === "message_end" || event.type === "turn_end") && isRecord(event.message) && event.message.role === "assistant") {
 		const message = event.message;
-		const usage = isRecord(message.usage) ? message.usage : null;
-		if (usage) {
-			const input = sumMeasured([usage.input, usage.cacheRead, usage.cacheWrite]);
-			state.contextTokens = input;
-			if (usage.cacheRead !== undefined) state.cacheTokens = measured(usage.cacheRead);
-			state.tokens = { input: addMeasured(state.tokens?.input ?? null, input), output: addMeasured(state.tokens?.output ?? null, measured(usage.output)) };
-			const cost = isRecord(usage.cost) ? usage.cost : null;
-			const total = cost ? measured(cost.total) : null;
-			if (cost && cost.totalFromProvider === true && total !== null && total > 0) state.costUsd = (state.costUsd ?? 0) + total;
+		if (event.type === "message_end") {
+			const usage = isRecord(message.usage) ? message.usage : null;
+			if (usage) {
+				const input = sumMeasured([usage.input, usage.cacheRead, usage.cacheWrite]);
+				state.contextTokens = input;
+				if (usage.cacheRead !== undefined) state.cacheTokens = measured(usage.cacheRead);
+				state.tokens = { input: addMeasured(state.tokens?.input ?? null, input), output: addMeasured(state.tokens?.output ?? null, measured(usage.output)) };
+				const cost = isRecord(usage.cost) ? usage.cost : null;
+				const total = cost ? measured(cost.total) : null;
+				if (cost && cost.totalFromProvider === true && total !== null && total > 0) state.costUsd = (state.costUsd ?? 0) + total;
+			}
 		}
-		const text = Array.isArray(message.content) ? message.content.flatMap((block) => (isRecord(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : [])).join("\n").trim() : "";
+		const text = contentText(message.content).trim();
 		if (text) state.draft = text;
 		if (message.stopReason === "error" || message.stopReason === "aborted") state.lastError = typeof message.errorMessage === "string" ? message.errorMessage : String(message.stopReason);
-		else state.lastError = null;
+		else state.lastError = assistantClosureIncomplete(message.stopReason, text) ?? null;
 		// What it thought before this step, shown as it happens.
-		const thought = Array.isArray(message.content) ? message.content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") : undefined;
+		const thought = event.type === "message_end" && Array.isArray(message.content) ? message.content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") : undefined;
 		if (thought) return thoughtLine(String(thought.thinking));
 	} else if (event.type === "agent_settled") {
 		if (!state.initSeen) state.violations.push("resultado antes del inventario");
@@ -273,7 +301,11 @@ export interface IduDoPolicy {
 	readonly sources?: readonly string[];
 	/** The quota account the orchestrator itself consumes. Only its name. */
 	readonly orchestratorAccount?: string | null;
+	/** Which quota of that account, for one that holds several. */
+	readonly orchestratorGroup?: string;
 	readonly manos?: boolean;
+	/** Stable task identifier owned by PODA, forwarded to `idu_do`. */
+	readonly taskId?: string;
 	/** The user's messages arrive through Claude's stdin; `idu_do` never takes or pastes them. */
 	readonly nativeMessages?: boolean;
 }
@@ -331,11 +363,10 @@ export function sweepIduDoConfigs(dir = configDir()): void {
 	}
 }
 
-export function writeIduDoMcpConfig(dir = configDir(), options: IduDoPolicy = {}): string {
-	mkdirSync(dir, { recursive: true });
-	const path = join(dir, `mcp-idu-do-${process.pid}-${randomBytes(6).toString("hex")}.json`);
+/** What `idu_do` is told of the turn it serves, the same whichever CLI opens it. */
+function iduDoPolicyEnv(options: IduDoPolicy): Record<string, string> {
 	const learningDir = process.env.PODA_LEARNING_DIR?.trim();
-	const env: Record<string, string> = {
+	return {
 		...(learningDir ? { PODA_LEARNING_DIR: learningDir } : {}),
 		PODA_DO_CWD: options.workingDir ?? process.cwd(),
 		PODA_DO_CLEAN: options.cleanSpecialists === false ? "0" : "1",
@@ -345,13 +376,23 @@ export function writeIduDoMcpConfig(dir = configDir(), options: IduDoPolicy = {}
 		PODA_ORCH_CLI: options.orchestratorCli ?? "",
 		PODA_ORCH_SESSION: options.orchestratorSession ?? "",
 		PODA_ORCH_ACCOUNT: options.orchestratorAccount ?? "",
+		...(options.orchestratorGroup ? { PODA_ORCH_GROUP: options.orchestratorGroup } : {}),
 		PODA_DO_NAMED_SLOTS: namedSlotsValue(options.namedSlots),
 		PODA_DO_SOURCES: sourcesValue(options.sources),
 		PODA_DO_MANOS: options.manos ? "1" : "0",
+		...(options.taskId ? { PODA_DO_TASK_ID: options.taskId } : {}),
 		...(options.nativeMessages ? { PODA_DO_NATIVE_MSGS: "1" } : {}),
 		PODA_DO_OWNER: String(process.pid),
 		...inboxEnv(options.inbox),
 		IDU_HOME: getIduHome(),
+	};
+}
+
+export function writeIduDoMcpConfig(dir = configDir(), options: IduDoPolicy = {}): string {
+	mkdirSync(dir, { recursive: true });
+	const path = join(dir, `mcp-idu-do-${process.pid}-${randomBytes(6).toString("hex")}.json`);
+	const env: Record<string, string> = {
+		...iduDoPolicyEnv(options),
 		// idu_do runs in the clean Claude's environment; it puts the user's back, so that its Claude agents read the user's CLAUDE.md.
 		[PODA_PARENT_ENV]: parentEnvNote(Object.keys(CLAUDE_CLEAN_ENV), null),
 	};
@@ -389,6 +430,16 @@ export interface ClaudeStreamState {
 	resultSessions: (string | null)[];
 	/** The version that the CLI said of itself, when it did. */
 	cliVersion?: string;
+	/** Of the first violation, when it is of a tool or of what the session has. */
+	isolation?: IsolationDiagnosis;
+	/** Claude: calls to a tool that is not idu_do, by id, until the CLI says whether it refused them. */
+	foreignCalls?: Map<string, unknown>;
+}
+
+function foreignTool(state: ClaudeStreamState, line: string, name: unknown, did: "requested" | "started" | "finished", event: string): void {
+	const signal = namedTool(typeof name === "string" ? name : null, did, event);
+	state.isolation ??= isolationOf(reasonOf(signal), line, signal);
+	state.violations.push(`${did === "finished" ? "terminó de usar" : did === "started" ? "empezó a usar" : "pidió"} ${toolWords(signal)}`);
 }
 
 export function newClaudeStreamState(native = false): ClaudeStreamState {
@@ -450,6 +501,7 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 	if (event.type === "system" && event.subtype === "init") {
 		state.initSeen = true;
 		state.violations.push(...claudeInitViolations(event));
+		if (state.violations.length > 0) state.isolation ??= isolationOf("inventory_not_clean", line);
 		if (typeof event.claude_code_version === "string") state.cliVersion = event.claude_code_version.slice(0, 40);
 	} else if (event.type === "assistant") {
 		const message = isRecord(event.message) ? event.message : null;
@@ -460,6 +512,8 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 			if (usage.cache_read_input_tokens !== undefined) state.cacheTokens = measured(usage.cache_read_input_tokens);
 		}
 		const content = Array.isArray(message?.content) ? message.content : [];
+		// The inventory has no other tool, so a call to one is refused by Claude Code itself: only its result tells whether it was.
+		for (const block of content) if (isRecord(block) && block.type === "tool_use" && block.name !== "mcp__idu-pi__idu_do" && typeof block.id === "string") (state.foreignCalls ??= new Map()).set(block.id, block.name);
 		const call = content.find((block): block is Record<string, unknown> => isRecord(block) && block.type === "tool_use");
 		if (call && typeof call.name === "string") {
 			const described = describeToolInput(call.input);
@@ -472,6 +526,13 @@ export function readClaudeStreamLine(state: ClaudeStreamState, line: string): st
 			else if (block.type === "text" && typeof block.text === "string" && block.text.trim() !== "") progress.push(progressText(block.text));
 		}
 		if (progress.length > 0) return progress.join("\n");
+	} else if (event.type === "user" && state.foreignCalls?.size) {
+		const content = isRecord(event.message) && Array.isArray(event.message.content) ? event.message.content : [];
+		for (const block of content) {
+			if (!isRecord(block) || block.type !== "tool_result" || typeof block.tool_use_id !== "string" || !state.foreignCalls.has(block.tool_use_id)) continue;
+			if (block.is_error !== true) foreignTool(state, line, state.foreignCalls.get(block.tool_use_id), "finished", "tool_result");
+			state.foreignCalls.delete(block.tool_use_id);
+		}
 	} else if (event.type === "result") {
 		// Order matters: the inventory comes first. Native Claude can run an internal second turn in the same process.
 		if (!state.initSeen) state.violations.push("resultado antes del inventario");
@@ -588,7 +649,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 			}
 			return parsePiModels(table, defaults);
 		},
-		send: ({ config, text, sessionId, workingDir, onActivity: report, cleanSpecialists, terminalId, turnId, dataFloor, inbox, namedSlots, sources, manos, onLine, onUnsent }) => {
+		send: ({ config, text, sessionId, workingDir, onActivity: report, cleanSpecialists, terminalId, turnId, dataFloor, inbox, namedSlots, sources, manos, taskId, onLine, onUnsent }) => {
 			// Everything the screen shows of the session goes through here: a key that the model repeats is hidden, whichever CLI it is.
 			const onActivity = (activity: { readonly text: string }): void => report({ text: redactSecretsInText(activity.text) });
 			const startedAt = Date.now();
@@ -668,7 +729,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					};
 					settle = end;
 					let stopReason: string | null = null;
-					const stop = (reason: string): void => {
+					const stop = (reason: string, found: IsolationDiagnosis): void => {
 						if (stopReason) return;
 						stopReason = reason;
 						terminate();
@@ -676,7 +737,11 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					try {
 						child = spawn(cli.command, cli.args, { cwd: launch.cwd, env: { ...inherited, ...launch.env }, stdio: [launch.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true, shell: cli.isShell, detached: process.platform !== "win32" });
 						learnStart(child);
-						if (launch.stdin !== undefined && child.stdin) child.stdin.end(launch.stdin, "utf8");
+						if (launch.stdin !== undefined && child.stdin) {
+							// A CLI that closes before it reads its task breaks the pipe: how it ends says why, and the screen goes on.
+							child.stdin.on("error", () => undefined);
+							child.stdin.end(launch.stdin, "utf8");
+						}
 					} catch (err) {
 						return end(fail(err instanceof Error ? err.message : String(err)));
 					}
@@ -686,6 +751,9 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					let errors = "";
 					let lastContext: number | null = null;
 					let lastCache: number | null = null;
+					/** Calls that this session could make. */
+					const accepted = new TurnCalls();
+					let unknownEvents = 0;
 					const readLine = (line: string): void => {
 						onLine?.(line);
 						stdout += `${line}\n`;
@@ -699,16 +767,31 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						const initTools = initToolsOfLine(line);
 						if (initTools) {
 							const bad = initTools.find((name) => !allowedTools.has(name));
-							if (bad) return stop(`La sesión expuso la herramienta «${bad}», que no pertenece al perfil limpio. La detuve.`);
+							if (bad !== undefined) {
+								const offered = namedTool(bad);
+								return stop(`${config.cli} ofrecía ${toolWords(offered)}, que no pertenece al perfil limpio. Detuve la sesión antes de ver que la usara.`, isolationOf("inventory_not_clean", line, offered));
+							}
 						}
-						const tool = toolOfLine(line);
-						if (!tool) {
+						const signals = toolSignalsOfLine(line);
+						unknownEvents += signals.filter((one) => one.kind === "notice").length;
+						const calls = signals.filter((one) => one.kind !== "notice");
+						if (calls.length === 0) {
 							// What the model thought before it answered or delegated.
 							for (const thought of activityOfLine(line)) onActivity({ text: thought });
 							return;
 						}
 						// A clean session runs only idu_do and the CLI's accepted internal helpers.
-						if (!allowedTools.has(tool)) return stop(`La sesión usó la herramienta «${tool}», que no es idu_do. La detuve.`);
+						const forbidden = forbiddenSignal(calls, allowedTools, accepted);
+						if (forbidden) {
+							// Those before it in the same line were seen before it too.
+							accepted.accept(calls.slice(0, calls.indexOf(forbidden)));
+							return stop(stopWords(config.cli, forbidden), isolationOf(reasonOf(forbidden), line, forbidden, accepted.trace(forbidden.id)));
+						}
+						// The end of a call that was already shown is not shown again.
+						const news = calls.filter((one) => one.id === null || !accepted.has(one.id));
+						accepted.accept(calls);
+						const tool = news.find((one) => one.name !== null)?.name;
+						if (!tool) return;
 						const isIduDo = tool === launch.toolName || /idu[-_]do$/i.test(tool);
 						const shown = activityOfLine(line)[0];
 						onActivity({ text: isIduDo ? (shown?.replace(/^→ \S+/, "idu_do") ?? "idu_do") : (shown ?? tool) });
@@ -716,14 +799,14 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
 						const { lines: complete, overflow } = lines.push(chunk);
 						for (const line of complete) readLine(line);
-						if (overflow) stop(`La salida de ${config.cli} no tiene el formato esperado.`);
+						if (overflow) stop(`La salida de ${config.cli} no tiene el formato esperado.`, isolationOf("event_incompatible"));
 					});
-					child.stderr!.setEncoding("utf8").on("data", (chunk: string) => void (errors = (errors + chunk).slice(-600)));
+					child.stderr!.setEncoding("utf8").on("data", (chunk: string) => void (errors = (errors + chunk).slice(-2400)));
 					child.once("error", (err) => end(fail(err.message)));
 					child.once("close", (code) => {
 						if (lines.rest().trim()) readLine(lines.rest());
 						if (cancelled) return end(fail("Cancelado."));
-						if (stopReason) return end({ ...fail(stopReason), violation: true });
+						if (stopReason) return end(fail(stopReason));
 						const outcome = extractSummaryOutcome(stdout, config.cli);
 						const usage = extractUsage(stdout, config.cli);
 						const nativeId = extractNativeSessionId(stdout, config.cli) ?? null;
@@ -733,6 +816,13 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						const account = tokenAccount(config.cli, usage);
 						const input = account ? accountInput(account) : null;
 						const output = account ? accountOutput(account) : null;
+						// It did not start: another version may not know what PODA asks of it. It is told, and never opened without it.
+						const unopened = !ok && code !== 0 && !stdout.trim();
+						const refused = unopened && /unknown feature flag|unknown configuration field|error loading config|unexpected argument|unknown (?:option|argument)/i.test(errors)
+							? `${config.cli} no arrancó: no acepta uno de los ajustes con los que PODA lo abre limpio. Puede deberse a un cambio de versión de ${config.cli}. No lo abro sin ese ajuste.`
+							: unopened && /required MCP servers failed/i.test(errors)
+								? `${config.cli} no arrancó: el servidor de idu_do no respondió, y sin él no abro la sesión. No llegó a pedir nada a su modelo.`
+								: null;
 						end({
 							ok,
 							text: ok ? outcome.summary : [outcome.incomplete, outcome.protocolError, outcome.summary, errors.trim()].filter(Boolean).join(" · ") || `${config.cli} terminó sin respuesta (código ${code}).`,
@@ -743,7 +833,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 							durationMs: Date.now() - startedAt,
 							tokens: account ? { input, output } : null,
 							account,
-							notes: [],
+							notes: unknownEvents > 0 ? [`${config.cli} envió ${unknownEvents} ${unknownEvents === 1 ? "evento" : "eventos"} de un tipo que PODA no reconoce. No parecen de una herramienta, así que la sesión siguió. Puede deberse a un cambio de versión de ${config.cli}.`] : [],
 							contextTokens: lastContext ?? input,
 							cacheTokens: lastCache ?? account?.cacheRead ?? null,
 							costUsd: account?.costUsd ?? null,
@@ -770,13 +860,6 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, dataFloor, orchestratorCli: config.cli, orchestratorSession: id, ...(orchestratorAccount ? { orchestratorAccount } : {}), ...(inbox ? { inbox } : {}), ...(namedSlots ? { namedSlots } : {}), ...(sources ? { sources } : {}), ...(manos ? { manos } : {}), ...(wantsNative ? { nativeMessages: true } : {}) });
 				const learningDir = process.env.PODA_LEARNING_DIR?.trim();
 				const policy: Record<string, string> = {
-					...(learningDir ? { PODA_LEARNING_DIR: learningDir } : {}),
-					PODA_DO_CWD: workingDir,
-					PODA_DO_CLEAN: cleanSpecialists === false ? "0" : "1",
-					PODA_DO_FLOOR: dataFloor === "critico" ? "critico" : "normal",
-					PODA_TERMINAL_ID: terminalId ?? "unknown",
-					PODA_TURN_ID: turnId ?? "unknown",
-					PODA_ORCH_CLI: config.cli,
 					// Claude and Pi get their session from PODA, so it is known from the first turn.
 					PODA_ORCH_SESSION: id,
 					PODA_ORCH_ACCOUNT: orchestratorAccount ?? "",
@@ -964,7 +1047,8 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					// Killing can fail. If the process is still there after a while, say so instead of pretending.
 					terminate();
 				},
-				done,
+				// What it answers, or the error of its CLI, may bring a key as what it shows while it works does.
+				done: done.then((reply) => ({ ...reply, text: redactSecretsInText(reply.text) })),
 				native: wantsNative,
 				...(wantsNative ? { deliver: (message: string, uuid: string) => deliverUser(message, uuid), closeInput: () => closeUserInput?.() } : {}),
 			};
