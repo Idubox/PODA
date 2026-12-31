@@ -15,6 +15,7 @@ import { PodaConversation, type PodaConversationDeps, type PodaConversationHost 
 import { callDelegateTool, stopAllRuns, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { approveTest, MANOS_ENV, runManosAction } from "../src/poda/terminal/manos.js";
+import { killChildTreeAsync } from "../src/poda/terminal/process-kill.js";
 import { buildTaskFingerprint, filePodaTaskStore, type PodaTaskStore } from "../src/poda/terminal/task-recovery.js";
 import { CONVERSATION_FLOOR_REASON } from "../src/data-tiers.js";
 import { routeFleetByTier } from "../src/tier-routing.js";
@@ -748,6 +749,30 @@ test("872 C: stop and turn close stop the long test; cancelling before the notic
 	assert.equal(cancelled.isError, true);
 	assert.match(say(cancelled), /cancel/i);
 	assert.equal(thirdOptions.testing!.count, 0);
+});
+
+test("872 C: a stop that takes long to answer is waited for, and not said to be unconfirmed", async (t) => {
+	const { dir } = testProject(t);
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { longer: "node -e \"setTimeout(()=>{},60000)\"" } }));
+	approveTest(dir, "longer", process.env.IDU_HOME!);
+	const testing = { count: 0 };
+	const controller = new AbortController();
+	const running = runManosAction("test", { action: "test", run: "longer" }, {
+		workingDir: dir,
+		manos: true,
+		testing,
+		testTimeoutMs: 60_000,
+		// As on a machine at full load, where the command that ends the tree takes seconds to start.
+		stopTree: async (child) => {
+			await new Promise((resolve) => setTimeout(resolve, 8_300));
+			return killChildTreeAsync(child);
+		},
+	}, controller.signal);
+	setTimeout(() => controller.abort(), 80);
+	const reply = await running;
+	assert.equal(reply.outcome, "cancelled", reply.text);
+	assert.doesNotMatch(reply.text, /stop not confirmed/);
+	assert.equal(testing.count, 0);
 });
 
 test("872 C: a confirmed stop does not wait for a stranger that holds the output of the test", async (t) => {

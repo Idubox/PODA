@@ -1224,14 +1224,23 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 					}).catch(() => false);
 				}, 3_000);
 				retry.unref?.();
+				// The stop has a deadline of its own, longer than this on a machine at full load: until it answers nothing is known, and
+				// saying that it was not confirmed would be to answer for it.
 				fallback = setTimeout(() => {
-					child.stdout?.destroy();
-					child.stderr?.destroy();
-					if (treeStopped && exit) return finish({ code: exit.code });
-					treeStopped = false;
-					finish({ code: null, error: "process tree did not close after being stopped" });
+					void killCheck!.then(() => {
+						if (settled) return;
+						fallback = setTimeout(giveUp, STOPPED_OUTPUT_MS);
+						fallback.unref?.();
+					});
 				}, 8_000);
 				fallback.unref?.();
+			};
+			const giveUp = (): void => {
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				if (treeStopped && exit) return finish({ code: exit.code });
+				treeStopped = false;
+				finish({ code: null, error: "process tree did not close after being stopped" });
 			};
 			const onAbort = (): void => {
 				aborted = true;
