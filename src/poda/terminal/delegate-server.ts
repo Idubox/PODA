@@ -1571,8 +1571,10 @@ function githubMemoryOf(options: DelegateToolOptions): GithubMemory {
 	return memory;
 }
 
-/** The task whose sources can be read here. An agent has none, whatever its environment says. */
-const sourceTask = (options: DelegateToolOptions): TaskCheckpoint | null => (process.env.IDU_WORKER === "true" || !options.taskStore?.enabled || !options.taskId ? null : options.taskStore.getTask(options.taskId));
+/** Whether there is a task whose sources can be read here. An agent has none, whatever its environment says. */
+const hasSourceTask = (options: DelegateToolOptions): boolean => process.env.IDU_WORKER !== "true" && options.taskStore?.enabled === true && Boolean(options.taskId);
+/** That task, or null when there is none or it cannot be read now. */
+const sourceTask = (options: DelegateToolOptions): TaskCheckpoint | null => (hasSourceTask(options) ? options.taskStore!.getTask(options.taskId!) : null);
 
 /** Whether it was granted before the last message of the user: they did not have to ask for it again. */
 function isReused(options: DelegateToolOptions, grant: TaskAuthorization): true | undefined {
@@ -2571,7 +2573,7 @@ async function answerArmario(request: Record<string, unknown>, options: Delegate
 		return result;
 	};
 	/** Of the call, and of what it answered when the server is not one that only reads this project. */
-	const refused = (answered?: string): DelegateToolResult | null => {
+	const refused = (answered?: unknown): DelegateToolResult | null => {
 		const withdrawn = tool ? (revokedIn(request.arguments, options) ?? (answered !== undefined && !staysLocal(known ?? "") ? withdrawnInAnswer(sourceTask(options), answered) : null)) : null;
 		return withdrawn ? denied(withdrawn.startsWith("file:") ? "external_file" : "repository", { what: sourceLabel(withdrawn), ...WITHDRAWN }) : null;
 	};
@@ -2587,7 +2589,7 @@ async function answerArmario(request: Record<string, unknown>, options: Delegate
 	});
 	if (outcome === "aborted") return text("Cancelled.", true);
 	// Withdrawn while it was being asked.
-	const late = refused(textOfResult(outcome));
+	const late = refused(outcome);
 	if (late) {
 		recordRead(options, "armario", { way: "armario", shape: "answer", bytes: Buffer.byteLength(textOfResult(outcome)) }, startedMs, text("", true));
 		return late;
@@ -2647,7 +2649,7 @@ async function withArmario<T>(options: DelegateToolOptions, { harnesses, servers
 			}
 			return null;
 		};
-		broker = new ArmarioBroker(spec, launchOf, sourceGuard(() => sourceTask(options), options.workingDir, false));
+		broker = new ArmarioBroker(spec, launchOf, sourceGuard(() => sourceTask(options), options.workingDir, hasSourceTask(options)));
 		holder.broker = broker;
 		brokers.set(broker, { active: 0, discarded: false });
 	}
@@ -3131,6 +3133,8 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	const canonicalSkills = askedSkills.map((name) => availableSkills.find((known) => known.toLowerCase() === name.toLowerCase()) ?? name);
 	// A repository the user forbade in this task must not reach the agent through a server PODA hands over or offers.
 	const taskNow = sourceTask(options);
+	// Unread, nobody knows what was taken away: it would get servers that PODA no longer watches.
+	if (!taskNow && hasSourceTask(options)) return text("No agent was started: PODA cannot read this task now, so it does not know which sources the user withdrew. Try again.", true);
 	const revokedNow = revokedRepositories(taskNow);
 	// The name of a server is the user's: what it is comes from what it starts.
 	const ofGithub = (name: string): boolean => {
@@ -3326,7 +3330,7 @@ function startRun(params: Omit<Parameters<typeof runAgent>[0], "run">): Delegate
 /** What the orchestrator is told of an audit that proves nothing, so that it is not taken for a good one. */
 const VERDICT_NOTES: Partial<Record<PodaAuditVerdict, string>> = {
 	blocked: "this audit could not review the changes: recorded as blocked, it verifies nothing.",
-	inconclusive: "this audit is inconclusive (it left something unchecked, or did not end with the line that PODA asks for): it verifies nothing.",
+	inconclusive: "this audit is inconclusive (it left something unchecked, or its answer is not only the line that PODA asks for): it verifies nothing. Read what it says.",
 	partial: "no problem in what it was shown, but part of the changes was not: recorded as partial, it does not verify the work.",
 };
 
@@ -3520,7 +3524,8 @@ function taskCurrentChanges(store: PodaTaskStore, taskId: string): { readonly fi
 		if (op.outcome === "rejected" || op.state === "not_started" || op.state === "pending_approval") continue;
 		const changed = [...(op.files ?? []), ...(op.effect?.file ? [op.effect.file] : [])].filter((file) => file.trim());
 		for (const file of changed) files.set(normalizeTaskFile(file), file);
-		if (changed.length === 0 && op.files === undefined && op.writes === true && op.state !== "failed" && op.state !== "cancelled") unknown = true;
+		// An agent that failed or was stopped may have written before that.
+		if (changed.length === 0 && op.files === undefined && op.writes === true && (op.kind === "agent" || (op.state !== "failed" && op.state !== "cancelled"))) unknown = true;
 	}
 	return { files: [...files.values()], unknown };
 }
@@ -3544,7 +3549,8 @@ function auditCoversTask(
 		return !covered.has(key) || stored === undefined || currentByFile.get(key) !== stored;
 	});
 	return {
-		covers: Boolean(evidence && evidence.coverage === "full" && !changes.unknown && missing.length === 0),
+		// Of a task that changed nothing there is nothing to verify, whatever the audit read.
+		covers: Boolean(evidence && evidence.coverage === "full" && !changes.unknown && changes.files.length > 0 && missing.length === 0),
 		// Those only named are not told as covered.
 		files: (evidence?.files ?? []).filter((file) => !named.has(normalizeTaskFile(file))),
 		missing,
