@@ -28,8 +28,8 @@ const MAX_TEST_FILES = 20;
 export const MANOS_ACTIONS: ReadonlySet<string> = new Set(["edit", "undo", "test"]);
 const MAX_PATH_CHARS = 500;
 const MAX_CAPTURE = 200_000;
-/** What the output of a test already stopped is waited for. */
-const STOPPED_OUTPUT_MS = 500;
+/** What the output of a test already stopped is waited for, before saying that something may still hold it. */
+const STOPPED_OUTPUT_MS = 2_000;
 const NO_PERMISSION = "Direct actions are off: the user can turn them on with /manos in PODA.";
 const NO_AGENT = "An agent is writing right now: try the direct action when it finishes.";
 const NO_TEST = "A test is running right now: try again when it finishes.";
@@ -1190,16 +1190,16 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 				// Markers are tiny and may fall out of the tail of a long output; keep them apart.
 				for (const match of text.matchAll(/\[poda-test\] \{[^\r\n]*\}/g)) markerText = (markerText + match[0] + "\n").slice(-20_000);
 			};
-			// A stop that was confirmed, of a child that ended, is over. On Windows a process started at the same moment may have got the
-			// other end of its output, and `close` waits for that stranger: it only gets a moment, for what was still on its way.
+			// All that was seen of the test is gone and its output is still open: something that it started, and that nobody saw, holds the
+			// other end. That is no confirmed stop. It is not waited for either: it stays open, and when it closes nothing is left.
+			const leaveOpen = (): void => {
+				treeStopped = false;
+				for (const output of [child.stdout, child.stderr]) (output as { unref?: () => void } | null)?.unref?.();
+				finish({ code: exit?.code ?? null, error: "something that it started still holds its output" });
+			};
 			const stopIsOver = (): void => {
 				if (settled || drain || !killCheck || !treeStopped || !exit) return;
-				const { code } = exit;
-				drain = setTimeout(() => {
-					child.stdout?.destroy();
-					child.stderr?.destroy();
-					finish({ code });
-				}, STOPPED_OUTPUT_MS);
+				drain = setTimeout(leaveOpen, STOPPED_OUTPUT_MS);
 			};
 			const kill = (): void => {
 				treeStopped = false;
@@ -1236,9 +1236,9 @@ async function runApprovedTest(input: Record<string, unknown>, options: PodaDire
 				fallback.unref?.();
 			};
 			const giveUp = (): void => {
+				if (treeStopped && exit) return leaveOpen();
 				child.stdout?.destroy();
 				child.stderr?.destroy();
-				if (treeStopped && exit) return finish({ code: exit.code });
 				treeStopped = false;
 				finish({ code: null, error: "process tree did not close after being stopped" });
 			};

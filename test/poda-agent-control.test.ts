@@ -876,6 +876,30 @@ ${sleep};`);
 	assert.equal(bystander.alive(), true);
 });
 
+test("agent control: what is born as the tree ends, of a parent that nobody saw, is left alone, and the stop is not confirmed until it is gone", { skip: process.platform !== "win32" && "Windows only", timeout: 120_000 }, async (t) => {
+	// It is not of the tree, and that is the point: nothing tells it from one that is. Each `cmd` starts a `ping` of some seconds and ends.
+	const launcher = spawn(process.execPath, ["-e", `const { spawn } = require("node:child_process"); setInterval(() => spawn("cmd", ["/d", "/c", "start", "/b", "ping", "-n", "7", "127.0.0.1"], { stdio: "ignore", windowsHide: true }), 20)`], { stdio: "ignore", windowsHide: true });
+	const closed = new Promise((done) => launcher.once("close", done));
+	t.after(async () => (launcher.kill(), await closed));
+	let doubted: ReturnType<typeof sleeper>["child"] | null = null;
+	for (let tries = 0; tries < 15 && !doubted; tries++) {
+		const one = sleeper(t);
+		await settle(100);
+		const confirmed = await killChildTreeAsync(one.child);
+		await one.closed;
+		if (!confirmed) doubted = one.child;
+	}
+	launcher.kill();
+	assert.ok(doubted, "one of the stops met such a process");
+	assert.equal(await killChildTreeAsync(doubted), false, "asked again it is still there: it was not ended");
+	let over = false;
+	for (let n = 0; n < 200 && !over; n++) {
+		await settle(200);
+		over = await killChildTreeAsync(doubted);
+	}
+	assert.equal(over, true, "gone by itself, and the doubt with it");
+});
+
 test("agent control: a run whose owner is gone without stopping it ends by itself, and one without an owner goes on", { timeout: 60_000 }, async (t) => {
 	const { root, home, env } = lonelyHome(t);
 	const owner = sleeper(t);
