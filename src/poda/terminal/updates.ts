@@ -11,6 +11,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { unwrapCmdExecutable } from "../../cmdline.js";
+import { ASCII_JSON } from "../../process-start.js";
 
 export interface PodaInstalledCapability {
 	readonly state: "works" | "not-operational" | "not-checked";
@@ -635,7 +636,7 @@ export function podaUpdateItems(value: unknown): PodaUpdateItem[] {
 	});
 }
 
-const PROCESS_SCRIPT = "$ErrorActionPreference='SilentlyContinue'; @(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; name = [string]$_.Name; exePath = [string]$_.ExecutablePath; commandLine = [string]$_.CommandLine } }) | ConvertTo-Json -Compress";
+const PROCESS_SCRIPT = "$ErrorActionPreference='SilentlyContinue'; @(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; name = [string]$_.Name; exePath = [string]$_.ExecutablePath; commandLine = [string]$_.CommandLine } }) | ConvertTo-Json -Compress | " + ASCII_JSON;
 
 export function parsePodaProcesses(text: string): PodaProcess[] {
 	const trimmed = text.trim();

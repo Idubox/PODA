@@ -485,7 +485,8 @@ test("P01 Reactive limits kill child process tree on step-event overflow, unexpe
 		assert.equal(abortAdapter.auditLog[0].reactiveAbort.limitKind, "external_abort");
 		assert.equal(abortAdapter.auditLog[0].capsuleCleanedUp, true);
 	} finally {
-		rmSync(dir, { recursive: true, force: true });
+		// Windows frees the folder of a process a moment after it was killed.
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 	}
 });
 

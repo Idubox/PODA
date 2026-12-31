@@ -5,7 +5,7 @@
  * whether the process was reached, so that a caller never reports a stop that did not happen.
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { askStartTime, SAME_START_MS, sameStart, windowsPowerShell, type ProcessStart } from "../../process-start.js";
+import { ASCII_JSON, askStartTime, SAME_START_MS, sameStart, windowsPowerShell, type ProcessStart } from "../../process-start.js";
 
 /** Checking who a process is, ending it and seeing it gone, all in one command. */
 const STRIKE_DEADLINE_MS = 10_000;
@@ -260,7 +260,7 @@ function createdMs(created: string): number {
 export async function readProcessRows(): Promise<ProcessRows> {
 	try {
 		if (process.platform === "win32") {
-			const script = `$ErrorActionPreference='Stop'; $items=@(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; ppid=[int]$_.ParentProcessId; created=if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('yyyyMMddHHmmss.ffffff',[Globalization.CultureInfo]::InvariantCulture)}else{''}; cmd=[string]$_.CommandLine } }); ConvertTo-Json -InputObject $items -Depth 3 -Compress`;
+			const script = `$ErrorActionPreference='Stop'; $items=@(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; ppid=[int]$_.ParentProcessId; created=if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('yyyyMMddHHmmss.ffffff',[Globalization.CultureInfo]::InvariantCulture)}else{''}; cmd=[string]$_.CommandLine } }); ConvertTo-Json -InputObject $items -Depth 3 -Compress | ${ASCII_JSON}`;
 			const out = await execText(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", script], 15_000);
 			if (out === null) return { ok: false };
 			const parsed: unknown = JSON.parse(out.trim() || "[]");
