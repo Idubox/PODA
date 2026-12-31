@@ -45,7 +45,8 @@ Para usar PODA en un proyecto: `guia-de-uso.md`. Para seguir su desarrollo: `cie
 | [memory-engram-comparison.md](memory-engram-comparison.md) | ¿Le hace falta Engram a PODA para seguir un trabajo entre proveedores? Comparación, mediciones y plan, sin implementar |
 | [orchestrator-capability-audit.md](orchestrator-capability-audit.md) | ¿Qué puede consultar un orquestador fuera del proyecto, qué resuelve PODA por él y qué le dice cuando no puede? Etapas 1 a 5 hechas, con GitHub público y archivos que pide el usuario; propuestas para la web y la `memoria` antigua |
 | [competition-design.md](competition-design.md) | Competencia con Gentle AI: diseño, sin ejecutar |
-| [external-references.md](external-references.md) | Borg, Dracula y Batatui: investigación cerrada |
+| [poda-core.md](poda-core.md) | PODA Core, un agente propio que lee por API: qué es, cómo se enciende y sus límites. Experimental, apagado por defecto |
+| [external-references.md](external-references.md) | Qué se ha mirado de otros proyectos y qué se ha tomado: Borg, Dracula, Batatui y las referencias de PODA Core |
 | [future-learning-roadmap.md](future-learning-roadmap.md) | Autonomía progresiva |
 
 ## Historia: pilotos y misiones
