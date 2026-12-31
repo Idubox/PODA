@@ -392,14 +392,18 @@ test("j: a test that the user stops is cancelled, not a failed check", async (t)
 	const { store, task } = seeded(dir, root);
 	writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { slow: 'node -e "setTimeout(() => {}, 60000)"' } }));
 	approveTest(dir, "slow", home);
+	const records: PodaDelegationRecord[] = [];
+	const ledger: PodaDelegationLedger = { record: (entry) => void records.push(entry), history: () => records };
 	const stop = new AbortController();
 	setTimeout(() => stop.abort(), 1_500);
-	const stopped = await callDelegateTool({ action: "test", run: "slow" }, base(dir, { taskId: task.id, taskStore: store }), { signal: stop.signal });
+	const stopped = await callDelegateTool({ action: "test", run: "slow" }, base(dir, { taskId: task.id, taskStore: store, ledger }), { signal: stop.signal });
 	assert.equal(stopped.isError, true);
 	const after = store.getTask(task.id)!;
 	assert.equal(after.operations.at(-1)!.state, "cancelled", resultText(stopped));
 	assert.equal(after.evidence, "none");
 	assert.deepEqual(after.tests, []);
+	const direct = records.filter((record) => record.kind === "direct" && record.direct === "test");
+	assert.deepEqual(direct.map((record) => record.ok), [undefined], "a cancelled test is recorded, and says neither that it passed nor that it failed");
 });
 
 test("k: with memory on and no saved task nothing is written, not even the folder", async (t) => {
