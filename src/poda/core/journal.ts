@@ -14,7 +14,7 @@ import type { ToolCall } from "./chat-provider.js";
 import type { CoreEvent, CoreEventBody, CoreEvidence } from "./contract.js";
 
 export const coreJournalDir = (home = getIduHome()): string => join(home, "poda", "core");
-const RUN_ID = /^CORE-\d{14}-[a-z0-9.-]{1,40}-[0-9a-f]{8}$/;
+export const RUN_ID = /^CORE-\d{14}-[a-z0-9.-]{1,40}-[0-9a-f]{8}$/;
 
 export function newRunId(alias: string, now = new Date()): string {
 	return `CORE-${now.toISOString().replace(/\D/g, "").slice(0, 14)}-${alias}-${randomBytes(4).toString("hex")}`;
@@ -33,10 +33,10 @@ export function eachText<T>(value: T, change: (text: string) => string): T {
 	return Object.fromEntries(Object.entries(value).map(([name, item]) => [change(name), eachText(item, change)])) as T;
 }
 
-export class CoreJournal {
+/** A record that only grows, line by line, without keys. */
+export class RunLog {
 	readonly path: string;
 	readonly #fd: number;
-	#seq = 0;
 	#open = true;
 
 	/** `hide`: takes out the key of this very run, which may look like nothing known. */
@@ -51,9 +51,28 @@ export class CoreJournal {
 		this.#fd = openSync(this.path, "ax", 0o600);
 	}
 
-	#line(value: JournalEntry, sure: boolean): void {
+	/** `sure`: it is on disk before going on. */
+	protected write(value: object, sure: boolean): void {
 		writeSync(this.#fd, `${JSON.stringify(eachText(redactSecretsDeep(value), this.hide))}\n`);
 		if (sure) fsyncSync(this.#fd);
+	}
+
+	close(): void {
+		if (!this.#open) return;
+		this.#open = false;
+		try {
+			closeSync(this.#fd);
+		} catch {
+			// What was written is already there, and the result of the work does not depend on this.
+		}
+	}
+}
+
+export class CoreJournal extends RunLog {
+	#seq = 0;
+
+	#line(value: JournalEntry, sure: boolean): void {
+		this.write(value, sure);
 	}
 
 	header(value: Omit<Extract<JournalEntry, { kind: "header" }>, "kind">): void {
@@ -65,16 +84,6 @@ export class CoreJournal {
 		const event = { seq: ++this.#seq, at: new Date().toISOString(), ...body } as CoreEvent;
 		this.#line(answer ? { ...event, answer } : event, body.kind === "model_request" || body.kind === "ended");
 		return eachText(event, this.hide);
-	}
-
-	close(): void {
-		if (!this.#open) return;
-		this.#open = false;
-		try {
-			closeSync(this.#fd);
-		} catch {
-			// What was written is already there, and the result of the work does not depend on this.
-		}
 	}
 }
 
@@ -90,6 +99,24 @@ export interface EarlierRun {
 	/** Requests that left and never had an answer, also those of the runs that it went on from. */
 	readonly uncertain: number;
 	readonly finished: boolean;
+}
+
+export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+export const isCount = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+export const isPlace = (value: unknown): value is CoreEvidence =>
+	isRecord(value) && typeof value.path === "string" && Number.isInteger(value.from) && Number.isInteger(value.to) && (value.from as number) >= 1 && (value.to as number) >= (value.from as number) && typeof value.sha256 === "string";
+const areTexts = (value: Record<string, unknown>, ...names: readonly string[]): boolean => names.every((name) => typeof value[name] === "string");
+const isAccount = (value: unknown): boolean => value === null || (isRecord(value) && ["newInput", "inputTotal", "cacheRead", "cacheWrite", "outputVisible", "reasoning"].every((name) => value[name] === null || isCount(value[name])));
+const isAnswer = (value: unknown): boolean => isRecord(value) && areTexts(value, "text") && Array.isArray(value.calls) && value.calls.every((call) => isRecord(call) && areTexts(call, "id", "name", "args"));
+
+/** Whether a line has all that going on from it takes: with one that has not, the whole record is left alone. */
+function isWhole(entry: unknown): boolean {
+	if (!isRecord(entry)) return false;
+	if (entry.kind === "model_request") return areTexts(entry, "request");
+	if (entry.kind === "model_answer") return areTexts(entry, "request") && isAccount(entry.account) && (entry.answer === undefined || isAnswer(entry.answer));
+	if (entry.kind === "model_failed") return areTexts(entry, "request") && typeof entry.uncertain === "boolean";
+	if (entry.kind === "tool_done") return areTexts(entry, "call") && Array.isArray(entry.evidence) && entry.evidence.every(isPlace);
+	return areTexts(entry, "kind") && entry.kind !== "header";
 }
 
 /** A run as its journal tells it, or null when it is not there or cannot be trusted. A last line cut by a sudden end is left out. */
@@ -109,7 +136,7 @@ export function readJournal(runId: string, dir = coreJournalDir()): EarlierRun |
 		}
 	}
 	const [header, ...rest] = entries;
-	if (header?.kind !== "header" || !Number.isInteger(header.pending)) return null;
+	if (header?.kind !== "header" || header.runId !== runId || !areTexts(header, "revision", "task", "workingDir") || !Number.isInteger(header.pending) || header.pending < 0 || !rest.every(isWhole)) return null;
 	const discarded: (TokenAccount | null)[] = [];
 	const answers: { text: string; calls: readonly ToolCall[]; account: TokenAccount | null }[] = [];
 	const evidence = new Map<string, readonly CoreEvidence[]>();

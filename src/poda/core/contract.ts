@@ -95,6 +95,10 @@ export interface CoreResult {
 	readonly runId: string;
 	readonly outcome: CoreOutcome;
 	readonly text: string;
+	/** The words of the model alone, without what PODA adds to them in `text`. */
+	readonly answer?: string;
+	/** Lines that the answer quotes and that nobody gave to the model. */
+	readonly unread?: readonly string[];
 	/** What it had written when it did not finish. */
 	readonly partial?: string;
 	readonly refusal?: CoreRefusal;

@@ -363,6 +363,17 @@ test("output that one request splits and another does not is counted whole", () 
 	for (const [a, b] of [[undefined, 40], [40, undefined], [40, 10], [undefined, undefined]] as const) assert.equal(accountOutput(addAccounts(usage(a), usage(b))!), 200);
 });
 
+test("a failure that cannot be written down still says whether it may have been charged", async (t) => {
+	const where = folder(t);
+	const full = (event: CoreEvent): void => {
+		if (event.kind === "model_failed") throw new Error("disco lleno");
+	};
+	const never = await start(where, script(new ProviderError("No salió", false, "PROVIDER_UNAVAILABLE", "provider_or_account", "", false)).provider, { onEvent: full }).done;
+	assert.deepEqual([never.outcome, never.started, never.accountPartial], ["failed", false, false]);
+	const cut = await start(where, script(new ProviderError("Se cortó", true, "PROVIDER_UNAVAILABLE", "provider_or_account")).provider, { onEvent: full }).done;
+	assert.deepEqual([cut.outcome, cut.started, cut.accountPartial], ["uncertain", true, true]);
+});
+
 test("going on twice keeps what may have been charged each time, and says what can no longer be read", async (t) => {
 	const where = folder(t);
 	const cut = new ProviderError("Se cortó", true, "PROVIDER_UNAVAILABLE", "provider_or_account");
