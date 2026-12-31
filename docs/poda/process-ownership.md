@@ -47,11 +47,21 @@ No cuentan como trabajo la consola que Windows da a cada programa (`conhost.exe`
 
 ## Permisos de escritura de OpenCode
 
-En trabajadores OpenCode de escritura, el capsule añade al final de `permissions` reglas V2 de `shell` que niegan comandos directos que cierran procesos por nombre o pid: `taskkill*`, `stop-process*`, `pkill*`, `killall*`, `tskill*`, `wmic*delete*`, `wmic*terminate*`. Solo miran el comienzo del comando, para no bloquear una búsqueda o un commit que mencione esas palabras. `kill <pid>` de la consola sigue permitido: es la forma normal de cerrar un proceso que el propio agente arrancó. No modifica las reglas del usuario (se conservan antes, y también el `permission` legado). Probado con la versión instalada contra un proveedor falso: el escáner V2 niega también `cmd /c`, `powershell -Command` y comandos compuestos; un script propio sigue pudiendo terminar hijos. El mensaje de la versión instalada es genérico (`Permission denied: shell`), sin motivo personalizado.
+En trabajadores OpenCode de escritura, el capsule añade al final de `permissions` reglas V2 de `shell` que niegan comandos directos que cierran procesos por nombre o pid: `taskkill*`, `stop-process*`, `pkill*`, `killall*`, `tskill*`, `wmic*delete*`, `wmic*terminate*`. Solo miran el comienzo del comando, para no bloquear una búsqueda o un commit que mencione esas palabras. `kill <pid>` de la consola sigue permitido: es la forma normal de cerrar un proceso que el propio agente arrancó. No modifica las reglas del usuario (se conservan antes, y también el `permission` legado). Probado con OpenCode 2.6.7 contra un proveedor falso: su escáner negaba también `cmd /c`, `powershell -Command` y comandos compuestos. **Con 2.7.0 no fue así:** a un agente se le negó `taskkill` y la misma orden pasó con `powershell -Command "Stop-Process …"`. Por eso hay reglas propias para `powershell`, `pwsh`, `cmd` y `bash` con `taskkill` o `stop-process` dentro (#882). Bloquean también una búsqueda que se haga con esas palabras por esa vía. Un script propio sigue pudiendo terminar hijos. El mensaje de la versión instalada es genérico (`Permission denied: shell`), sin motivo personalizado.
 
 ## Aviso al orquestador
 
-Al terminar una corrida, PODA lee su registro y avisa si el agente cerró procesos que no consta que arrancara: `Aviso: cerró procesos que no consta que arrancara: <comando>`. Solo vale como prueba lo que imprimió una herramienta (un trabajo de consola o un «started/iniciado» con ese pid), no lo que diga el modelo. No bloquea nada ni usa ningún modelo. Sobre 268 registros reales avisa en 8, entre ellos el del incidente. Código: `src/poda/terminal/kill-warning.ts`.
+Al terminar una corrida, PODA lee su registro y avisa de las órdenes de cierre. Separa tres cosas, porque el registro prueba la orden y no su efecto:
+
+| Qué consta | Aviso |
+| --- | --- |
+| Dio la orden sobre un proceso que no consta que arrancara | «ordenó cerrar procesos que no consta que arrancara». No dice de quién eran: no se sabe |
+| Su CLI rechazó la orden | «quiso cerrar procesos…, y su CLI lo impidió» |
+| Se le impidió y lo ordenó de otra forma, también con un proceso suyo | «su CLI le impidió cerrar un proceso suyo y lo ordenó de otra forma» |
+
+Vale como prueba de que un proceso es suyo lo que imprimió una herramienta (un trabajo de consola o un «started/iniciado» con ese pid) y el pid que OpenCode da en sus propios campos cuando pasa una orden a segundo plano. No vale lo que diga el modelo ni que una orden imprima ese mismo texto.
+
+**Una alerta falsa (30-12, #882).** PODA avisó de que un agente había cerrado dos procesos ajenos. Eran suyos: dos órdenes lentas que OpenCode pasó a segundo plano, con su pid en el registro. PODA no leía ese dato. Las carpetas que borró también las había creado él. Sí era real otra cosa: le habían negado `taskkill` y lo consiguió por PowerShell. No bloquea nada ni usa ningún modelo. Sobre 268 registros reales avisa en 8, entre ellos el del incidente. Código: `src/poda/terminal/kill-warning.ts`.
 
 ## Lo que queda débil
 
