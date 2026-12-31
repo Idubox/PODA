@@ -608,6 +608,23 @@ test("agent control: a run counts as stopped only when its record and all its pr
 	assert.equal(await endRun({ read: () => null, ...quick }), "unconfirmed", "a record that cannot be read says nothing");
 });
 
+test("agent control: a stop that takes longer than its confirmation is looked at once more, and not tried again", async () => {
+	let kills = 0;
+	const slow = async (): Promise<boolean> => {
+		await new Promise((next) => setTimeout(next, 60));
+		kills += 1;
+		return true;
+	};
+	const quick = { kill: slow, confirmMs: 20, pauseMs: 5 };
+	assert.equal(await endRun({ read: () => ({ status: kills ? "failed" : "running", pid: 11 }), ended: async () => true, ...quick }), "stopped", "it did its work, only late");
+	kills = 0;
+	assert.equal(await endRun({ read: () => ({ status: "running", pid: 11 }), ended: async () => true, ...quick }), "unconfirmed", "the record still says it works");
+	assert.equal(kills, 1);
+	kills = 0;
+	assert.equal(await endRun({ read: () => ({ status: kills ? "failed" : "running", pid: 11 }), ended: async () => false, ...quick }), "unconfirmed", "its process is still there");
+	assert.equal(kills, 1);
+});
+
 test("agent control: with real processes, the stop of one run ends its process and leaves another run's alone", async (t) => {
 	const [mine, other] = [sleeper(t), sleeper(t)];
 	const pidStartedAt = startText((await processStartTime(mine.pid))!);
