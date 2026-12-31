@@ -734,6 +734,18 @@ test("P07.5 operational broker re-checks revocation, cancellation, deadline and 
 	}
 });
 
+test("P07.5 operational broker: its last status is written although somebody was reading the file when it was told to close", async () => {
+	const broker = await startTestBroker();
+	const exited = new Promise<void>((resolve) => broker.child.once("close", () => resolve()));
+	// On Windows an open file cannot be replaced: held for longer than the 120 ms after which the broker used to leave.
+	const reader = openSync(join(broker.dir, "state", "status.json"), "r");
+	broker.appendControl({ cmd: "close" });
+	await sleep(600);
+	closeSync(reader);
+	await exited;
+	assert.equal(broker.readStatus()?.closeRequested, true);
+});
+
 test("P07.5 operational broker: a client that leaves is never admitted half read, and gives back its slot when it leaves in the middle", async () => {
 	const broker = await startTestBroker({
 		requestLimits: { maxBytes: 262_144, maxConcurrent: 1, maxRequests: 10 },
