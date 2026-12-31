@@ -9,6 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { podaAnchorTokens } from "../src/poda/p07-5-input-estimate.js";
 import { P07_5_BROKER_SCRIPT } from "../src/poda/p07-5-operational-broker.js";
+import { ownPort } from "./poda-broker-port.js";
 
 // The unmodified broker runs in real_provider mode. Only its way out is replaced:
 // no name is resolved, nothing leaves this machine and the credential is fake.
@@ -57,25 +58,10 @@ async function settle(usage: string | null, cancel = false): Promise<Settled> {
 	return (await run([{ lines: usageLines(usage, !cancel), cancel }])).at(-1)!;
 }
 
-/** The broker could not take its port and ended before it was ready: nothing was sent to it yet. */
-class BrokerDidNotStart extends Error {}
-
 /**
  * Sends one request per answer to one broker, in order, and returns every accounting record.
- * The broker's port is found free and then released, so another process may take it first: only a broker that ended
- * with EADDRINUSE before it was ready is tried again, on a new port. Any other failure to start fails the test.
  */
 async function run(answers: readonly Answer[], options: RunOptions = {}): Promise<Settled[]> {
-	for (let attempt = 1; ; attempt += 1) {
-		try {
-			return await runOnce(answers, options);
-		} catch (err) {
-			if (!(err instanceof BrokerDidNotStart) || attempt >= 3) throw err;
-		}
-	}
-}
-
-async function runOnce(answers: readonly Answer[], options: RunOptions = {}): Promise<Settled[]> {
 	const dir = mkdtempSync(join(tmpdir(), "poda-telemetry-"));
 	let served = 0;
 	const provider = createHttpServer((req, res) => {
@@ -91,17 +77,15 @@ async function runOnce(answers: readonly Answer[], options: RunOptions = {}): Pr
 		socket.write("HTTP/1.1 200 OK\r\n\r\n");
 		provider.emit("connection", socket);
 	}));
-	const free = createServer();
-	await Promise.all([proxy, free].map((server) => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))));
-	const port = (free.address() as AddressInfo).port;
-	await new Promise((resolve) => free.close(resolve));
+	await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
 	const paths = { config: join(dir, "config.json"), state: join(dir, "state"), control: join(dir, "control") };
+	const own = ownPort(paths.config);
 	mkdirSync(paths.control);
 	writeFileSync(join(paths.control, "commands.jsonl"), "");
 	writeFileSync(join(dir, "preload.cjs"), PRELOAD);
 	writeFileSync(join(dir, "broker.cjs"), P07_5_BROKER_SCRIPT);
 	writeFileSync(paths.config, JSON.stringify({
-		missionId: "m", sessionId: "s", executionId: "e", expectedModel: MODEL, modelMaxTokens: 256, port, script: [],
+		missionId: "m", sessionId: "s", executionId: "e", expectedModel: MODEL, modelMaxTokens: 256, script: [],
 		tokenSha256: createHash("sha256").update(TOKEN).digest("hex"),
 		tokenExpiresAtEpochMs: Date.now() + 60_000, deadlineEpochMs: Date.now() + 60_000,
 		requestLimits: { maxBytes: 262_144, maxConcurrent: 1, maxRequests: 5 },
@@ -112,7 +96,7 @@ async function runOnce(answers: readonly Answer[], options: RunOptions = {}): Pr
 			proxy: { host: "egress-proxy", port: 8080 }, activationSha256: createHash("sha256").update(ACTIVATION).digest("hex"),
 		},
 	}));
-	const child = spawn(process.execPath, ["--require", join(dir, "preload.cjs"), join(dir, "broker.cjs")], {
+	const child = spawn(process.execPath, ["--require", join(dir, "preload.cjs"), ...own.args, join(dir, "broker.cjs")], {
 		env: {
 			...process.env, PODA_BROKER_CONFIG: paths.config, PODA_BROKER_STATE: paths.state, PODA_BROKER_CONTROL: paths.control,
 			FAKE_PROVIDER_PORT: String((proxy.address() as AddressInfo).port), FAKE_ACTIVATION: ACTIVATION,
@@ -127,13 +111,13 @@ async function runOnce(answers: readonly Answer[], options: RunOptions = {}): Pr
 	const closed = new Promise((resolve) => child.once("close", resolve));
 	try {
 		child.stdin.write("fake-credential\n");
-		await Promise.race([new Promise((resolve) => child.stdout.once("data", resolve)), closed.then(() => Promise.reject(/\bEADDRINUSE\b/.test(stderr) ? new BrokerDidNotStart("the broker's port was taken") : new Error("the broker did not start")))]);
+		await Promise.race([new Promise((resolve) => child.stdout.once("data", resolve)), closed.then(() => Promise.reject(new Error(`the broker did not start: ${stderr.slice(-800)}`)))]);
 		const accounting = join(paths.state, "accounting.jsonl");
 		const records = () => (existsSync(accounting) ? readFileSync(accounting, "utf8").split("\n").slice(0, -1) : []);
 		for (const answer of answers) {
 			const before = records().length;
 			const abort = new AbortController();
-			const response = await fetch(`http://127.0.0.1:${port}/provider/v1/chat/completions`, {
+			const response = await fetch(`http://127.0.0.1:${own.port()}/provider/v1/chat/completions`, {
 				method: "POST", body: BODY, signal: abort.signal, headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
 			});
 			if (answer.cancel && response.status === 200) {

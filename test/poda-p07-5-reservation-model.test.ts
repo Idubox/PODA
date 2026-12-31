@@ -21,6 +21,7 @@ import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { P07_5_BROKER_SCRIPT, recoverPodaBrokerState } from "../src/poda/p07-5-operational-broker.js";
+import { ownPort } from "./poda-broker-port.js";
 
 const PRELOAD = `
 const fs = require("fs"), net = require("net"), tls = require("tls");
@@ -213,17 +214,15 @@ async function runCase(c: Case, options: { killWhile?: (index: number) => boolea
 		socket.write("HTTP/1.1 200 OK\r\n\r\n");
 		provider.emit("connection", socket);
 	}));
-	const free = createServer();
-	await Promise.all([proxy, free].map((server) => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))));
-	const port = (free.address() as AddressInfo).port;
-	await new Promise((resolve) => free.close(resolve));
+	await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
 	const paths = { config: join(dir, "config.json"), state: join(dir, "state"), control: join(dir, "control") };
+	const own = ownPort(paths.config);
 	mkdirSync(paths.control);
 	writeFileSync(join(paths.control, "commands.jsonl"), "");
 	writeFileSync(join(dir, "preload.cjs"), PRELOAD);
 	writeFileSync(join(dir, "broker.cjs"), brokerScript());
 	writeFileSync(paths.config, JSON.stringify({
-		missionId: "m", sessionId: "s", executionId: "e", expectedModel: MODEL, modelMaxTokens: 256, port, script: [],
+		missionId: "m", sessionId: "s", executionId: "e", expectedModel: MODEL, modelMaxTokens: 256, script: [],
 		tokenSha256: createHash("sha256").update(TOKEN).digest("hex"),
 		requestLimits: { maxBytes: 262_144, maxConcurrent: c.concurrency, maxRequests: 64 },
 		budget: { maxGrossTokens: c.maxGross, maxNewTokens: c.maxGross },
@@ -232,7 +231,7 @@ async function runCase(c: Case, options: { killWhile?: (index: number) => boolea
 			proxy: { host: "egress-proxy", port: 8080 }, activationSha256: createHash("sha256").update(ACTIVATION).digest("hex"),
 		},
 	}));
-	const child = spawn(process.execPath, ["--require", join(dir, "preload.cjs"), join(dir, "broker.cjs")], {
+	const child = spawn(process.execPath, ["--require", join(dir, "preload.cjs"), ...own.args, join(dir, "broker.cjs")], {
 		env: {
 			...process.env, PODA_BROKER_CONFIG: paths.config, PODA_BROKER_STATE: paths.state, PODA_BROKER_CONTROL: paths.control,
 			FAKE_PROVIDER_PORT: String((proxy.address() as AddressInfo).port), FAKE_ACTIVATION: ACTIVATION, FAKE_DEADLINE_MS: String(deadlineMs),
@@ -263,6 +262,7 @@ async function runCase(c: Case, options: { killWhile?: (index: number) => boolea
 	try {
 		child.stdin.write("fake-credential\n");
 		await Promise.race([new Promise((resolve) => child.stdout.once("data", resolve)), closed.then(() => Promise.reject(new Error("the broker did not start")))]);
+		const port = own.port();
 		let index = 0;
 		for (const wave of c.waves) {
 			refuseConnects = wave[0].kind === "never_sent";

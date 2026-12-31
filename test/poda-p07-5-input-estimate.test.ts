@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,6 +15,7 @@ import {
 } from "../src/poda/p07-5-input-estimate.js";
 import { P07_5_BROKER_SCRIPT } from "../src/poda/p07-5-operational-broker.js";
 import { evaluatePodaPauseStrategy, podaAuthorizedMaxBodyBytes, podaSessionRoomBytes } from "../src/poda/p07-5-working-context.js";
+import { ownPort } from "./poda-broker-port.js";
 
 const PROFILE: PodaInputReservationProfile = { profileId: "anchored-strict", model: "poda-fake-chat", provenance: "test" };
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -177,14 +177,9 @@ async function withBroker(
 	const paths = { config: join(dir, "config.json"), state: join(dir, "state"), control: join(dir, "control") };
 	mkdirSync(paths.control);
 	writeFileSync(join(paths.control, "commands.jsonl"), "");
-	const port = await new Promise<number>((resolve) => {
-		const server = createServer().listen(0, "127.0.0.1", () => {
-			const { port: free } = server.address() as { port: number };
-			server.close(() => resolve(free));
-		});
-	});
+	const own = ownPort(paths.config);
 	writeFileSync(paths.config, JSON.stringify({
-		missionId: "estimate", sessionId: "s", executionId: "e", expectedModel: "poda-fake-chat", modelMaxTokens: 256, port,
+		missionId: "estimate", sessionId: "s", executionId: "e", expectedModel: "poda-fake-chat", modelMaxTokens: 256,
 		tokenSha256: createHash("sha256").update(TOKEN).digest("hex"),
 		tokenExpiresAtEpochMs: Date.now() + 60_000,
 		deadlineEpochMs: Date.now() + 60_000,
@@ -195,7 +190,7 @@ async function withBroker(
 		...(options.profile === false ? {} : { inputReservation: PROFILE }),
 	}));
 	writeFileSync(join(dir, "broker.cjs"), P07_5_BROKER_SCRIPT);
-	const child = spawn(process.execPath, [join(dir, "broker.cjs")], {
+	const child = spawn(process.execPath, [...own.args, join(dir, "broker.cjs")], {
 		env: { ...process.env, PODA_BROKER_CONFIG: paths.config, PODA_BROKER_STATE: paths.state, PODA_BROKER_CONTROL: paths.control },
 		stdio: ["ignore", "pipe", "inherit"],
 	});
@@ -217,7 +212,7 @@ async function withBroker(
 	try {
 		await until(() => log.includes("PODA_BROKER_READY"));
 		await run(async (body) => {
-			const response = await fetch(`http://127.0.0.1:${port}/provider/v1/chat/completions`, {
+			const response = await fetch(`http://127.0.0.1:${own.port()}/provider/v1/chat/completions`, {
 				method: "POST",
 				headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
 				body: JSON.stringify(body),
