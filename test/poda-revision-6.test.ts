@@ -7,10 +7,10 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { AUDIT_COMPLETE, auditVerdict as verdictAlone, saysClean } from "../src/poda/terminal/learning.js";
+import { AUDIT_COMPLETE, auditVerdict as verdictAlone } from "../src/poda/terminal/learning.js";
 import { readSources } from "../src/poda/terminal/task-sources.js";
 
-/** Of a report that ends with the line of PODA: the rest of it may still take that back. */
+/** Of a report that ends with the line of PODA: whatever else it says, that line is not alone. */
 const auditVerdict = (text: string, finished: boolean, coverage: Parameters<typeof verdictAlone>[2]) => verdictAlone(`${text}\n${AUDIT_COMPLETE}`, finished, coverage);
 
 const stub = join(tmpdir(), "poda-revision-6-stub");
@@ -94,11 +94,8 @@ test("un hallazgo que PODA no entiende no da la auditoría por limpia", () => {
 		"Hay un problema grave en el parser.\nSin hallazgos.",
 		"- Bug: the parser drops quotes.\nNo problems found.",
 	]) {
-		assert.equal(saysClean(text), false, text);
 		assert.notEqual(auditVerdict(text, true, "full"), "clean", text);
 	}
-	assert.equal(saysClean("No problems found."), true);
-	assert.equal(saysClean("Medium confidence in this reading.\nNo problems found."), true);
 });
 
 test("una auditoría que dice que no llegó a revisar algo no es limpia", () => {
@@ -113,7 +110,6 @@ test("una auditoría que dice que no llegó a revisar algo no es limpia", () => 
 		"Sin hallazgos.\nNo terminé de revisar el parser.",
 		"Sin hallazgos.\nQuedó pendiente revisar el parser.",
 	]) {
-		assert.equal(saysClean(text), false, text);
 		assert.equal(auditVerdict(text, true, "full"), "inconclusive", text);
 	}
 });

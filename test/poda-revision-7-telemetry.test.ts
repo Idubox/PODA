@@ -9,7 +9,6 @@ import {
 	defectsSeen,
 	learningSummary,
 	runStages,
-	saysClean,
 	spentBy,
 	testChecksOf,
 	testHashProves,
@@ -20,7 +19,7 @@ import { resultsSummary } from "../src/poda/terminal/results.js";
 import { recentTasks } from "../src/poda/terminal/task-view.js";
 import type { PriceBook } from "../src/poda/terminal/costs.js";
 
-/** Of a report that does end with the line of PODA: what these tests look at is whether the rest of it takes that back. */
+/** Of a report that ends with the line of PODA: whatever else it says, that line is not alone. */
 const auditVerdict = (text: string, finished: boolean, coverage: Parameters<typeof verdictAlone>[2]) => verdictAlone(`${text}\n${AUDIT_COMPLETE}`, finished, coverage);
 const NOW = Date.parse("2026-12-29T12:00:00.000Z");
 const at = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
@@ -135,16 +134,7 @@ test("revision-7.3: a lone result event with result:'' is empty output, never th
 
 test("revision-7.4: a bare finding followed by an empty or full stop is never clean; only explicit none before or after negates it", () => {
 	for (const text of ["I found a high severity bug.\nNo problems found.", "Encontré un fallo grave.\nSin hallazgos."]) {
-		assert.equal(saysClean(text), false, text);
 		assert.notEqual(auditVerdict(text, true, "full"), "clean", text);
-	}
-	// Controls: real negations before or after stay clean.
-	for (const text of [
-		"No high severity bug found.\nNo problems found.",
-		"0 high severity bugs.\nNo problems found.",
-		"High severity bug: none.\nNo problems found.",
-	]) {
-		assert.equal(saysClean(text), true, text);
 	}
 });
 
@@ -153,11 +143,8 @@ test("revision-7.5: leaving a file out of the review, in English or Spanish with
 		"I left b.ts out of the review.\nNo problems found.",
 		"Dejé b.ts fuera de la revisión.\nSin hallazgos.",
 	]) {
-		assert.equal(saysClean(text), false, text);
 		assert.notEqual(auditVerdict(text, true, "full"), "clean", text);
 	}
-	// Control: a sentence that says nothing was left out of the review remains clean.
-	assert.equal(saysClean("Dejé listo b.ts.\nSin hallazgos."), true);
 });
 
 test("revision-7.6: apt with reservations, fit with reservations and approved with changes are not clean", () => {
@@ -166,12 +153,8 @@ test("revision-7.6: apt with reservations, fit with reservations and approved wi
 		"fit with reservations.\nNo problems found.",
 		"approved with changes.\nNo problems found.",
 	]) {
-		assert.equal(saysClean(text), false, text);
 		assert.notEqual(auditVerdict(text, true, "full"), "clean", text);
 	}
-	// Controls: a plain positive verdict is clean; no apto is still not.
-	assert.equal(saysClean("Apto para publicar.\nSin hallazgos."), true);
-	assert.equal(saysClean("No apto para publicar.\nSin hallazgos."), false);
 });
 
 test("revision-7.7: verified needs its own content fingerprints from test or audit; without them it stays tested or audited", () => {
@@ -332,7 +315,6 @@ test("revision-7.15: a verdict against, on a condition or of a review that did n
 	for (const verdict of ["NO APTA", "NO APROBADO", "No está lista. No es aceptable", "APTO CON CAMBIOS", "Aprobada, pero con dudas", "Approved if the tests pass", "Not yet approved", "Revisión incompleta", "La auditoría queda a medias", "Partial review", "Veredicto: parcial"]) {
 		for (const text of [`${verdict}\nSin hallazgos.`, `No problems found.\n${verdict}`]) assert.equal(auditVerdict(text, true, "full"), "inconclusive", text);
 	}
-	for (const verdict of ["APTO", "Apta para publicar", "Aprobado sin reservas", "Approved", "Revisión completa"]) assert.equal(auditVerdict(`${verdict}\nSin hallazgos.`, true, "full"), "clean", verdict);
 });
 
 test("revision-7.16: an empty result after the lines of the laboratory is empty too", () => {
@@ -346,10 +328,9 @@ test("revision-7.17: an audit that did not conclude is not clean, however it say
 	for (const verdict of ["Veredicto: no concluyente", "NO ESTÁ LISTO", "Auditoría no terminada", "Review is not complete", "Inconclusive audit", "Approved only if tests pass", "No he terminado la revisión", "This isn't ready", "No puedo aprobarlo", "**APTO** con reservas", "Approved (once the tests pass)", "Verdict: pending", "Veredicto final: pendiente", "Sin veredicto", "No se completó la auditoría", "Auditoría sin finalizar", "Review could not be completed", "No se completó la auditoría por errores del entorno", "La revisión, por falta de tiempo, no llegó al final", "The audit never ended", "Falta cerrar la revisión", "La auditoría se interrumpió", "Audit aborted", "Me quedé sin tiempo", "I ran out of context", "Only half of the files were reviewed", "Solo revisé la mitad", "Revisé 3 de 7 archivos", "Verdict: fail", "No recomiendo publicar", "Necesito más información para concluir", "No tengo evidencia suficiente", "I cannot confirm this is correct", "Preliminary review", "Requiere cambios", "Changes requested", "Se interrumpió la auditoría", "Se canceló la revisión", "La auditoría se detuvo", "Auditoría suspendida", "La revisión se congeló", "The audit was halted", "Revisé 3/7 archivos", "Revisé tres de siete archivos", "Revisé el 40 % del código", "No doy el visto bueno", "No puedo dar el visto bueno", "Desaconsejo publicar", "No publicar todavía", "No estoy seguro de que sea correcto", "No estoy seguro de que no haya errores", "No tengo certeza de que sea correcto", "Do not merge", "I would not merge this", "I'm not convinced", "Tengo dudas", "No funciona", "Se agotó el tiempo", "The review hit the token limit", "Quedan archivos por leer", "Skimmed the diff", "Rechazo el cambio", "I have concerns", "No me convence", "This is wrong", "Habría que corregirlo antes de publicar", "Low confidence"]) {
 		for (const text of [`${verdict}\nSin hallazgos.`, `No problems found.\n${verdict}`]) assert.ok(["inconclusive", "blocked"].includes(auditVerdict(text, true, "full") ?? ""), text);
 	}
-	for (const verdict of ["El bloqueo se libera al terminar", "He revisado los dos archivos y ejecutado las pruebas", "The function returns false when the file does not exist", "El fallo anterior ya no se reproduce", "El cambio es correcto y está cubierto por pruebas", "Se ha comprobado que no quedan referencias", "Revisión completa sin incidencias", "La auditoría terminó sin incidencias", "Auditoría completa. No se requieren cambios", "Review complete. No changes required", "Auditoría completa. El servidor solo permite 3 intentos", "Auditoría completa. La función solo devuelve 1 resultado", "Revisión completa. El parser acepta 3 de 7 archivos de prueba, tal como exige el contrato", "No encontré errores en src/a.ts", "I did not find any problem", "No tengo dudas", "Revisé siete de siete archivos", "Revisión del código modificado", "Revisé 7 de 7 archivos", "I reviewed every changed file and ran the tests", "La auditoría cubre todos los archivos y las pruebas pasan", "La revisión confirma que el error no se repite", "Review: the lock is not removed while its owner lives", "El código no guarda el permiso si falla la escritura", "No recomiendo más cambios", "Approved with no findings", "La auditoría no encontró defectos", "Veredicto: APTO", "Listo para publicar", "Ready to merge", "Auditoría terminada", "The review is complete", "No public API was touched", "Auditoría de solo lectura, no modifiqué archivos", "La revisión terminó sin errores", "Veredicto: aprobado sin reservas", "Verdict: no critical, high, or medium issues", "This review found nothing to change and did not touch any file", "La auditoría no detectó nada grave"]) assert.equal(auditVerdict(`${verdict}\nSin hallazgos.`, true, "full"), "clean", verdict);
 });
 
-test("revision-7.23: a clean verdict at the end of a paragraph counts, and what the paragraph says against it too", () => {
+test("revision-7.23: a report beside the line of PODA is read by who asked, whatever it says", () => {
 	for (const text of [
 		"Revisión terminada. Seguí el flujo desde la entrada hasta la escritura en disco. No encontré problemas.",
 		"Revisé todo el cambio. El validador descarta las claves vacías y conserva el orden. Sin hallazgos.",
@@ -358,7 +339,14 @@ test("revision-7.23: a clean verdict at the end of a paragraph counts, and what 
 		"I reviewed the entire diff. The new guard handles empty input correctly. No findings.",
 		"I finished reviewing the migration. Existing rows keep their original IDs. I found no problems.",
 		"I went through all the changes. The cache is cleared on logout. I didn't find any issues.",
-	]) assert.equal(auditVerdict(text, true, "full"), "clean", text);
+		"I found a bug in `src/auth.ts:42`: `verifyToken()` accepts expired JWTs because the comparison is inverted.",
+		"The token refresh in `src/auth.ts:42` does not work when the session expires.",
+		"No entendí nada del cambio en `src/billing.ts`.",
+		"El análisis se centró en `src/a.ts`; los cambios de `src/b.ts` quedaron fuera del alcance.",
+		"Al ejecutar `pnpm test` fallaron 3 pruebas en `test/auth.test.ts`.",
+		"Verdict: reject — revert `src/auth.ts:42` before deploying.",
+		"Revisé `src/auth.ts:42`: `verifyToken()` devuelve `true` cuando el token ha caducado.",
+	]) assert.equal(auditVerdict(text, true, "full"), "inconclusive", text);
 	for (const doubt of ["Solo alcancé a revisar el primer módulo.", "El proceso terminó antes de completar la auditoría.", "Me opongo a aprobar esta entrega.", "No lo publicaría en producción.", "La auditoría se cerró antes de tiempo.", "Review ended early.", "I reviewed only one file.", "Tuve que parar a mitad de camino.", "Es una primera pasada rápida.", "El entorno no me dejó ejecutar nada.", "Hay algo que no me cuadra.", "Necesita otra revisión.", "I had to stop halfway.", "I only looked at the diff.", "This needs a second look.", "I would hold this back.", "Something feels off in the retry logic."]) {
 		for (const text of [`Sin hallazgos. ${doubt}`, `${doubt} Sin hallazgos.`, `${doubt}\nSin hallazgos.`]) assert.equal(auditVerdict(text, true, "full"), "inconclusive", text);
 	}
@@ -366,13 +354,13 @@ test("revision-7.23: a clean verdict at the end of a paragraph counts, and what 
 	assert.deepEqual(defectsSeen("- High: falla en C:\\work\\src\\Foo.ts:3-4\n- High: falla en /home/me/src/A.ts\n- High: falla en ./src/a.ts").cited, ["work/src/foo.ts", "home/me/src/a.ts", "src/a.ts"]);
 });
 
-test("revision-7.24: without the line of PODA at its end no audit is clean, whatever its words mean", () => {
+test("revision-7.24: without the line of PODA, alone, no audit is clean, whatever its words mean", () => {
 	for (const doubt of [
 		"Lo dejé antes de llegar a las pruebas.", "Me quedé en el segundo archivo.", "Esta entrega todavía está verde.", "Mejor esperar.", "Yo esperaría a tener más pruebas.", "Doy un aprobado provisional.", "Conviene que lo mire otra persona.",
 		"Los cambios de red quedaron fuera de la revisión.", "No puedo opinar sobre la migración.", "El agente se detuvo por el límite.", "I ran into an error and gave up.", "I sampled a few files.", "Someone else should confirm it.", "I am guessing about the migration.",
 		"The remaining files were too large.", "My session was cut.", "Wait for a second opinion.", "It might break older clients.", "I skipped the generated files.", "I reviewed what I could.",
 	]) for (const text of [`Sin hallazgos. ${doubt}`, `${doubt}\nNo problems found.`, `${AUDIT_COMPLETE}\n${doubt}`, `${AUDIT_COMPLETE} ${doubt}`]) assert.equal(verdictAlone(text, true, "full"), "inconclusive", text);
-	for (const text of [AUDIT_COMPLETE, `**${AUDIT_COMPLETE}**\n`, `Leí los dos archivos y seguí cada llamada.\r\n\r\n${AUDIT_COMPLETE}\r\n`, `No problems found.\n\n_${AUDIT_COMPLETE}_`]) {
+	for (const text of [AUDIT_COMPLETE, `**${AUDIT_COMPLETE}**\n`, `\r\n${AUDIT_COMPLETE}\r\n`, `_${AUDIT_COMPLETE}_`]) {
 		assert.equal(verdictAlone(text, true, "full"), "clean", text);
 		assert.equal(verdictAlone(text, true, "partial"), "partial", text);
 		assert.equal(verdictAlone(text, false, "full"), "inconclusive", text);

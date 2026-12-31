@@ -109,7 +109,16 @@ function gitIn(dir: string): Git {
 	};
 }
 
-const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--relative", "--submodule=short", "--ignore-submodules=dirty"];
+const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--relative", "--submodule=short", "--ignore-submodules=dirty", "--full-index", "--src-prefix=a/", "--dst-prefix=b/"];
+
+/** The part of a diff of each of these files, or null when it is not certain which is of which. */
+export function chunksOf(paths: readonly string[], whole: string): string[] | null {
+	// Every line of a file starts with a space, + or -: only a new file of the diff can start like this.
+	const chunks = whole.split(/\n(?=diff --git )/).filter((chunk) => chunk.startsWith("diff --git "));
+	// The names were asked before: meanwhile one may have stopped being changed and another begun. A name with quotes, bars or signs is written in another way.
+	const certain = chunks.length === paths.length && paths.every((path, index) => /["\\\p{Cc}]/u.test(path) || chunks[index]!.split("\n", 1)[0] === `diff --git a/${path} b/${path}`);
+	return certain ? chunks : null;
+}
 
 /** The changes of git between two points, one by file, or null when its answer cannot be split with certainty. `disk`: the second is the files of that folder as they are. */
 function changesBetween(git: Git, ends: readonly string[], { heading = "", disk }: { readonly heading?: string; readonly disk?: string } = {}): Change[] | null {
@@ -117,11 +126,8 @@ function changesBetween(git: Git, ends: readonly string[], { heading = "", disk 
 	if (listed === null) return null;
 	const paths = listed.split("\0").filter(Boolean).filter((_, index) => index % 2 === 1);
 	const marks = disk === undefined ? null : paths.map((path) => markOf(disk, path));
-	const whole = git(...DIFF, ...ends, "--");
-	if (whole === null) return null;
-	// Every line of a file starts with a space, + or -: only a new file of the diff can start like this.
-	const chunks = whole.split(/\n(?=diff --git )/).filter((chunk) => chunk.startsWith("diff --git "));
-	if (chunks.length !== paths.length) return null;
+	const chunks = chunksOf(paths, git(...DIFF, ...ends, "--") ?? "");
+	if (!chunks) return null;
 	return paths.map((path, index) => ({ path: path.replace(/\\/g, "/"), chunk: `${heading}${chunks[index]!.trimEnd()}`, ...(marks ? { mark: marks[index]! } : {}) }));
 }
 
@@ -153,6 +159,10 @@ function sourceOf(git: Git, dir: string, need: string): Source | { readonly erro
 	}
 	if (commits.length > MAX_COMMITS) return { error: `the request names ${commits.length} commits: name a range (first..last) or ${MAX_COMMITS} at most` };
 	if (commits.length > 0) {
+		// In the order of the history, whatever the one they were named in: what the last of them left is what is reviewed.
+		const order = commits.length > 1 ? git("rev-list", "--topo-order", ...commits)?.split("\n") : [];
+		if (!order) return unreadable;
+		commits.sort((a, b) => order.indexOf(b) - order.indexOf(a));
 		const changes: Change[] = [];
 		for (const sha of commits) {
 			const some = changesBetween(git, [commit(`${sha}^1`) ?? EMPTY_TREE, sha], { heading: commits.length > 1 ? `commit ${short(sha)}\n` : "" });
@@ -330,8 +340,8 @@ export function auditEvidence(params: {
 		...(readWhole.length ? [`New files, not shown because of their length. Read them whole: ${readWhole.join(", ")}`] : []),
 		...(others.length ? [`Also changed, but not part of this review: ${names(others)}`] : []),
 		...(lost.length ? [`Not shown: ${names(lost)}`] : []),
-		`If you reviewed all of them, found no problem and would deliver them as they are, end your answer with this line alone, word by word, not quoted and with nothing after it: ${AUDIT_COMPLETE}`,
-		'PODA takes no other words for a clean audit. If you left something unread or unfinished, or have a doubt or an objection, do not write that line: say "Audit incomplete" and why. If you cannot review these changes, say "Audit blocked" and why.',
+		`If you reviewed all of them, found no problem and would deliver them as they are, your whole answer is this line, word by word, not quoted and with nothing before or after it: ${AUDIT_COMPLETE}`,
+		'PODA takes no other words for a clean audit, and with a summary, a note or a memory beside that line it is not one. If you have anything to say, left something unread or unfinished, or have a doubt or an objection, do not write that line: say "Audit incomplete" and why. If you cannot review these changes, say "Audit blocked" and why.',
 		START,
 		...shown.map(({ text }) => text),
 		END,
@@ -353,6 +363,8 @@ export function auditEvidence(params: {
 		const { path, chunk } = change;
 		const hash = chunk === null ? written.get(path) : shown.some((one) => one.path === path) ? hashOfResult(workingDir, change) : null;
 		if (hash) hashes[path] = hash;
+		// Of a file changed more than once, only the last one says what is left.
+		else delete hashes[path];
 	}
 	return {
 		kind: "ready",
