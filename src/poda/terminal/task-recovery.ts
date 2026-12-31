@@ -15,6 +15,7 @@ import {
 	appendFileSync,
 	closeSync,
 	existsSync,
+	fstatSync,
 	fsyncSync,
 	linkSync,
 	mkdirSync,
@@ -441,6 +442,12 @@ export interface PodaTaskStoreOptions {
 	readonly lockWaitMs?: number;
 	/** Test seam: runs after a stale lock is checked and before it is taken over. */
 	readonly lockBeforeTakeover?: () => void;
+	/** Test seam: runs under the takeover guard after it is held and before the lock is read again. */
+	readonly lockBeforeGuardCheck?: () => void;
+	/** Test seam: runs right after the no-hard-link fallback wrote the lock and before its owner is checked. */
+	readonly lockAfterWrite?: () => void;
+	/** Test seam: how a new lock is linked; throwing EPERM simulates a disk without hard links. */
+	readonly linkFile?: (existingPath: string, newPath: string) => void;
 }
 
 let ownStartCache: ProcessStart | null = process.platform === "linux" ? linuxProcessStart(process.pid) : null;
@@ -471,6 +478,42 @@ function processStartSync(pid: number, clock = false): ProcessStart | null {
 	}
 	const run = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 3_000, windowsHide: true, env: { ...process.env, LC_ALL: "C" } });
 	return run.status === 0 ? parseStart((run.stdout ?? "").trim()) : null;
+}
+
+interface PathSnapshot {
+	readonly present: boolean;
+	readonly raw: string | null;
+	readonly mtimeMs: number;
+	readonly isFile: boolean;
+}
+
+/** Content and date of a lock read from the same descriptor: no other file can slip between the two reads. */
+function readPathSnapshot(path: string): PathSnapshot {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, "r");
+		const stat = fstatSync(fd);
+		if (!stat.isFile()) return { present: true, raw: null, mtimeMs: stat.mtimeMs, isFile: false };
+		const size = Math.min(Math.max(0, stat.size), 64 * 1024);
+		const buffer = Buffer.alloc(size);
+		let total = 0;
+		while (total < size) {
+			const got = readSync(fd, buffer, total, size - total, total);
+			if (got <= 0) break;
+			total += got;
+		}
+		return { present: true, raw: buffer.subarray(0, total).toString("utf8"), mtimeMs: stat.mtimeMs, isFile: true };
+	} catch {
+		return { present: false, raw: null, mtimeMs: 0, isFile: false };
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// Already closed.
+			}
+		}
+	}
 }
 
 function pidExists(pid: number): boolean {
@@ -512,7 +555,8 @@ function lockOwnerIsStale(raw: string, mtimeMs: number): boolean {
 	if (actual === null) return false;
 	if (owner.start !== null) return sameStart(owner.start, actual) === false;
 	// Old format: a live pid whose process began after the lock was written is a reused pid.
-	return typeof actual === "number" && Number.isFinite(actual) && actual > mtimeMs + (process.platform === "win32" ? 50 : 1_000);
+	// Disks may report timestamps with two-second granularity on Windows, so the margin must cover it.
+	return typeof actual === "number" && Number.isFinite(actual) && actual > mtimeMs + (process.platform === "win32" ? 2_500 : 1_000);
 }
 
 /** Owners found alive, for a while: asking the system may take seconds, and the screen waits for it. */
@@ -1303,7 +1347,8 @@ function defaultIsPidAlive(pid: number): boolean {
 		process.kill(pid, 0);
 		return true;
 	} catch (err) {
-		return (err as { code?: unknown })?.code === "EPERM";
+		// Only ESRCH says the process is gone; any other error leaves it possibly alive.
+		return (err as { code?: unknown })?.code !== "ESRCH";
 	}
 }
 
@@ -1341,9 +1386,20 @@ function probeWith(overrides: ReconcileProbe = {}): ReconcileProbe {
 
 /** Whether a still-open writer is known to have no process left, and what state closes it. */
 function writerClosure(op: TaskOperation, probe: ReconcileProbe): { readonly state: OperationState; readonly outcome?: "failed"; readonly reason: string } | null {
-	const rec = op.runId ? probe.readRun?.(op.runId) ?? null : null;
-	const finish = (state: OperationState, reason: string): { readonly state: OperationState; readonly outcome?: "failed"; readonly reason: string } => {
-		const reconciled = reconcileOperation(op, [], probe);
+	const first = op.runId ? probe.readRun?.(op.runId) ?? null : null;
+	// Before closing for a disappeared runner, look again: it may have published its process in between.
+	const second = op.runId ? probe.readRun?.(op.runId) ?? null : null;
+	if (op.runId && first && !second) return null;
+	const rec = second ?? first;
+	const finish = (state: OperationState, reason: string): { readonly state: OperationState; readonly outcome?: "failed"; readonly reason: string } | null => {
+		// Closing a writer is about its processes, not its authorization: an empty list must not short-circuit as revoked.
+		const authorizations = op.authorizationId ? [{ id: op.authorizationId, scope: "writer closure", grantedAt: new Date(0).toISOString() }] : [];
+		const reconciled = reconcileOperation(op, authorizations, probe);
+		const uncertain =
+			reconciled.status === "still_running" ||
+			reconciled.resolvedState === "started" ||
+			(reconciled.status === "needs_decision" && /(?:appears alive|identity|still active|may still|nothing confirms|activity)/i.test(reconciled.reason));
+		if (uncertain) return null;
 		const resolved = reconciled.resolvedState === "completed" || reconciled.resolvedState === "failed" || reconciled.resolvedState === "cancelled" ? reconciled.resolvedState : state;
 		return { state: resolved, ...(resolved === "failed" ? { outcome: "failed" as const } : {}), reason };
 	};
@@ -1353,9 +1409,18 @@ function writerClosure(op: TaskOperation, probe: ReconcileProbe): { readonly sta
 		: null;
 	// Each process with its own start: the start of the runner says nothing of the process of the agent.
 	const known = new Map<number, string | null>();
-	for (const [pid, start] of [[rec?.pid, rec?.pidStartedAt], [op.pid, op.pidStartedAt], [rec?.runnerPid, rec?.runnerPidStartedAt], [op.runnerPid, op.runnerPidStartedAt]] as const) if (pid) known.set(pid, known.get(pid) ?? start ?? null);
+	for (const record of [first, second]) {
+		for (const [pid, start] of [[record?.pid, record?.pidStartedAt], [op.pid, op.pidStartedAt], [record?.runnerPid, record?.runnerPidStartedAt], [op.runnerPid, op.runnerPidStartedAt]] as const) {
+			if (pid) known.set(pid, known.get(pid) ?? start ?? null);
+		}
+	}
 	// With no process recorded, only a record that says that it ended proves it.
-	if (known.size === 0) return byRecord;
+	if (known.size === 0) {
+		// Still read again: a process published meanwhile must be checked before closing.
+		const late = op.runId ? probe.readRun?.(op.runId) ?? null : null;
+		if (late && ([late.pid, late.runnerPid].some((pid) => pid && !known.has(pid)))) return null;
+		return byRecord;
+	}
 	let reason = "";
 	// All of them: with the agent gone, its runner may still start another one.
 	for (const [pid, start] of known) {
@@ -1368,8 +1433,12 @@ function writerClosure(op: TaskOperation, probe: ReconcileProbe): { readonly sta
 		if (recordedStart === null || !probe.readProcessStart) return null;
 		const actual = probe.readProcessStart(pid);
 		if (actual === null || sameStart(recordedStart, actual) !== false) return null;
+		// A PID proven to belong to another process is dead as a writer, not a reason to stay blocked forever.
 		reason ||= `process ${pid} was reused by another one`;
 	}
+	// Read the record again after checking: a PID that appeared meanwhile was not verified and keeps the writer open.
+	const latest = op.runId ? probe.readRun?.(op.runId) ?? null : null;
+	if (latest && [latest.pid, latest.runnerPid].some((pid) => pid && !known.has(pid))) return null;
 	return byRecord ?? finish("unknown", reason);
 }
 
@@ -2800,7 +2869,7 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 		const whole = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.new`;
 		writeFileSync(whole, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
 		try {
-			linkSync(whole, path);
+			(options.linkFile ?? linkSync)(whole, path);
 			return;
 		} catch (err) {
 			if ((err as { code?: unknown })?.code === "EEXIST") throw err;
@@ -2818,6 +2887,15 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 		} finally {
 			closeSync(fd);
 		}
+		options.lockAfterWrite?.();
+		// Without hard links the path was open for writing for an instant: only enter if it still says that it is ours.
+		let stillOwn: string | null = null;
+		try {
+			stillOwn = readPathSnapshot(path).raw;
+		} catch {
+			stillOwn = null;
+		}
+		if (stillOwn !== content) throw Object.assign(new Error("task store lock was taken while being written"), { code: "EEXIST" });
 	};
 	const createWhole = (path: string, content: string): boolean => {
 		try {
@@ -2866,10 +2944,10 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 				break;
 			}
 			try {
-				const held = readFileSync(path, "utf8");
-				if (!guardIsDead(held, statSync(path).mtimeMs)) return false;
+				const held = readPathSnapshot(path);
+				if (!held.isFile || held.raw === null || !guardIsDead(held.raw, held.mtimeMs)) return false;
 				dead.push(path);
-				name = sha256Short(`${name}\0${held}`);
+				name = sha256Short(`${name}\0${held.raw}`);
 			} catch {
 				// It has just finished.
 				return false;
@@ -2877,15 +2955,18 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 		}
 		if (!guard) return false;
 		try {
-			let now: string | null = null;
-			try {
-				now = readFileSync(lockPath, "utf8");
-				// An empty one is like any other empty one: the age is what says that it is the abandoned one.
-				if (now.trim() === "" && Date.now() - statSync(lockPath).mtimeMs <= EMPTY_LOCK_MS) now = null;
-			} catch {
-				now = null;
-			}
-			if (now !== raw || !moveStaleAway(raw)) return false;
+			options.lockBeforeGuardCheck?.();
+			const current = readPathSnapshot(lockPath);
+			// Content and date from the same descriptor, and still abandoned under the guard: a fresh one is not taken.
+			const abandoned = (): boolean => {
+				if (!current.isFile || current.raw === null) return false;
+				const trimmed = current.raw.trim();
+				if (trimmed === "") return Date.now() - current.mtimeMs > EMPTY_LOCK_MS;
+				if (ownLockTokens.has(trimmed)) return true;
+				const staleMs = options.lockStaleMs ?? STALE_LOCK_MS;
+				return Date.now() - current.mtimeMs > staleMs && ownerIsStale(current.raw, current.mtimeMs);
+			};
+			if (current.raw !== raw || !abandoned() || !moveStaleAway(raw)) return false;
 			// That lock will never be there again: only now its dead guards say nothing to anybody.
 			for (const path of dead) {
 				try {
@@ -2929,24 +3010,26 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 		}
 		return true;
 	};
-	const releaseOwnLock = (owner: string): void => {
+	/** Tries to remove exactly this owner's lock. `forget`: it is not ours anymore; `retry`: it is still there. */
+	const releaseExact = (owner: string): "released" | "forget" | "retry" => {
+		let current: string | null = null;
 		try {
-			if (readFileSync(lockPath, "utf8") !== owner) return;
+			current = readPathSnapshot(lockPath).raw;
 		} catch {
-			if (existsSync(lockPath)) ownLockTokens.add(owner.trim());
-			return;
+			current = null;
 		}
+		if (current === null) return existsSync(lockPath) ? "retry" : "forget";
+		if (current !== owner) return "forget";
 		const released = `${lockPath}.release.${process.pid}.${randomUUID()}`;
 		try {
 			atomicRenameWithRetry(lockPath, released, options.renameFile);
 		} catch {
-			// Antivirus may hold it for an instant: retried above; if still there, the same process can take it again.
-			ownLockTokens.add(owner.trim());
-			return;
+			// Antivirus may hold it for an instant: retried above; if still there, a few background retries follow.
+			return "retry";
 		}
 		let moved: string | null = null;
 		try {
-			moved = readFileSync(released, "utf8");
+			moved = readPathSnapshot(released).raw;
 		} catch {
 			moved = null;
 		}
@@ -2956,11 +3039,37 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 			} catch {
 				// Best effort.
 			}
-			return;
+			return "released";
 		}
 		// Not read: it may be its own that is put back, and then the next one here has to be able to take it.
-		if (moved === null) ownLockTokens.add(owner.trim());
+		if (moved === null) {
+			restoreTakenLock(released);
+			return "retry";
+		}
 		restoreTakenLock(released);
+		return "forget";
+	};
+	const RELEASE_RETRY_MS = [10, 40, 120, 300];
+	const scheduleReleaseRetry = (owner: string, attempt: number): void => {
+		const timer = setTimeout(() => {
+			const outcome = releaseExact(owner);
+			if (outcome === "released" || outcome === "forget") {
+				ownLockTokens.delete(owner.trim());
+				return;
+			}
+			if (attempt + 1 < RELEASE_RETRY_MS.length) scheduleReleaseRetry(owner, attempt + 1);
+		}, RELEASE_RETRY_MS[attempt] ?? RELEASE_RETRY_MS[RELEASE_RETRY_MS.length - 1]);
+		timer.unref?.();
+	};
+	const releaseOwnLock = (owner: string): void => {
+		const outcome = releaseExact(owner);
+		if (outcome === "released" || outcome === "forget") {
+			ownLockTokens.delete(owner.trim());
+			return;
+		}
+		// Antivirus may hold it for an instant: keep the exact token and retry a few times without holding the process.
+		ownLockTokens.add(owner.trim());
+		scheduleReleaseRetry(owner, 0);
 	};
 	const withLock = <T>(work: () => T): { readonly ran: boolean; readonly value?: T; readonly error?: string } => {
 		try {
@@ -2987,13 +3096,8 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 					return { ran: false, error: err instanceof Error ? err.message : String(err) };
 				}
 				try {
-					const lockStat = statSync(lockPath);
-					let raw: string | null = null;
-					try {
-						raw = readFileSync(lockPath, "utf8");
-					} catch {
-						raw = null;
-					}
+					const lockStat = readPathSnapshot(lockPath);
+					const raw: string | null = lockStat.isFile ? lockStat.raw : null;
 					if (raw !== null && raw.trim() !== "" && raw !== holder) {
 						if (holder !== null) deadline = Math.min(Date.now() + waitMs, lastMoment);
 						holder = raw;
@@ -3004,7 +3108,7 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 					const age = Date.now() - lockStat.mtimeMs;
 					if (raw !== null && raw.trim() !== "") {
 						if (age > staleMs && ownerIsStale(raw, lockStat.mtimeMs) && takeOverStale(raw)) continue;
-					} else if (raw !== null && lockStat.isFile() && age > EMPTY_LOCK_MS && takeOverStale(raw)) {
+					} else if (raw !== null && lockStat.isFile && age > EMPTY_LOCK_MS && takeOverStale(raw)) {
 						// Empty is not proof that the owner is gone, but it is written right after being created: not minutes later.
 						continue;
 					}

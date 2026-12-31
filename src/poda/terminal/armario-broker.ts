@@ -69,6 +69,21 @@ function containedReal(root: string, path: string): string | null {
 	}
 }
 
+/** What was actually started for a child, kept apart from the configuration that may change meanwhile. */
+function cloneLaunch(launch: WorkerMcpLaunch): WorkerMcpLaunch {
+	return {
+		...launch,
+		args: [...(launch.args ?? [])],
+		...(launch.env ? { env: { ...launch.env } } : {}),
+	};
+}
+
+/** Only what affects starting the server: two launches with the same one reuse the same child. */
+function launchSignature(launch: WorkerMcpLaunch): string {
+	const env = Object.entries(launch.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
+	return JSON.stringify([launch.command ?? "", launch.args ?? [], launch.cwd ?? null, launch.url ?? null, env, launch.origin ?? null]);
+}
+
 /** The first `MAX_READ_BYTES` of a file. */
 function readHead(path: string, max = MAX_READ_BYTES): string {
 	const fd = openSync(path, "r");
@@ -243,6 +258,8 @@ export interface ToolInfo {
 
 /** One MCP server, started on the first request and kept until the agent ends. */
 export class McpChild {
+	/** The launch this exact child was started with: judging its answers must not depend on what is configured now. */
+	public readonly launch: WorkerMcpLaunch;
 	private readonly proc: ChildProcess;
 	private nextId = 1;
 	private readonly waiting = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
@@ -253,6 +270,7 @@ export class McpChild {
 	public readonly ready: Promise<void>;
 
 	public constructor(launch: WorkerMcpLaunch, env: NodeJS.ProcessEnv, cwd: string) {
+		this.launch = cloneLaunch(launch);
 		const command = unwrapCmdExecutable(launch.command, launch.args);
 		this.proc = spawn(command.command, command.args, {
 			// From the project, as when it is decided whether it may be used, and not from wherever PODA's server runs.
@@ -587,38 +605,47 @@ export class ArmarioBroker {
 		return this.guard?.(name, launch) ?? { use: "keep", proof: "sin retiradas en esta tarea" };
 	}
 
-	private async stopChild(name: string): Promise<void> {
-		const child = this.children.get(name);
+	private async stopChild(name: string, child: McpChild | undefined = this.children.get(name)): Promise<void> {
 		if (!child) return;
-		this.children.delete(name);
+		// Close only this instance; another child already stored under the name must stay alive.
+		if (this.children.get(name) === child) this.children.delete(name);
 		await child.stop();
 	}
 
-	/** A process already started that is now suspended is stopped. */
+	/** A process already started that is now suspended is stopped: also one started with a launch that is suspended now. */
 	private async stopSuspended(): Promise<void> {
-		for (const name of [...this.children.keys()]) {
+		for (const [name, child] of [...this.children]) {
 			const { launch } = this.resolveLaunch(name);
-			if (this.decision(name, launch).use === "suspend") await this.stopChild(name);
+			const current = this.decision(name, launch);
+			const wasStarted = this.decision(name, child.launch);
+			if (current.use === "suspend" || wasStarted.use === "suspend") await this.stopChild(name, child);
 		}
 	}
 
 	private async child(name: string, resolved?: ReturnType<ArmarioBroker["resolveLaunch"]>): Promise<McpChild> {
+		const launchInfo = resolved ?? this.resolveLaunch(name);
 		let child = this.children.get(name);
+		while (child && (!launchInfo.launch || launchSignature(child.launch) !== launchSignature(launchInfo.launch))) {
+			await this.stopChild(name, child);
+			// Another call may have started the new one meanwhile: a second one would leave it without anybody to close it.
+			child = this.children.get(name);
+		}
 		if (!child) {
-			const launchInfo = resolved ?? this.resolveLaunch(name);
 			if (!launchInfo.launch) throw new Error(launchInfo.error ?? `${name} cannot be started from here`);
 			if (launchInfo.launch.url !== undefined) throw new Error(`${name} se alcanza por URL y el armario solo arranca servidores locales`);
 			const decision = this.decision(name, launchInfo.launch);
 			if (decision.use === "suspend") throw new Error(suspensionMessage(name, decision));
 			child = new McpChild(launchInfo.launch, launchInfo.env ?? this.childEnv(launchInfo.launch), this.spec.workingDir);
 			this.children.set(name, child);
-			child.ready.catch(() => this.children.delete(name));
+			const started = child;
+			child.ready.catch(() => {
+				if (this.children.get(name) === started) this.children.delete(name);
+			});
 		}
 		await child.ready;
-		const started = resolved?.launch ?? this.resolveLaunch(name).launch;
-		const afterStart = this.decision(name, started);
+		const afterStart = this.decision(name, child.launch);
 		if (afterStart.use === "suspend") {
-			await this.stopChild(name);
+			await this.stopChild(name, child);
 			throw new Error(suspensionMessage(name, afterStart));
 		}
 		if (!child.tools) {
@@ -681,9 +708,9 @@ export class ArmarioBroker {
 			return [];
 		}
 		const child = await this.child(name, resolved);
-		const after = this.decision(name, resolved.launch);
+		const after = this.decision(name, child.launch);
 		if (after.use === "suspend") {
-			await this.stopChild(name);
+			await this.stopChild(name, child);
 			return [];
 		}
 		return (child.tools ?? []).filter((tool) => !this.spec.readOnly || this.readable(name, tool));
@@ -721,7 +748,8 @@ export class ArmarioBroker {
 				if (resolved.launch.url !== undefined) return textResult(`${name} se alcanza por URL y el armario solo arranca servidores locales.`, true);
 				const toolName = typeof input.tool === "string" ? input.tool.trim() : "";
 				let scopedArguments = input.arguments;
-				if (toolName && (name.toLowerCase() === "codegraph" || isCodegraphLaunch(resolved.launch, this.spec.workingDir))) {
+				const configuredLaunch = resolved.launch;
+				if (toolName && (name.toLowerCase() === "codegraph" || isCodegraphLaunch(configuredLaunch, this.spec.workingDir))) {
 					const confined = confineProjectPath(input.arguments, this.spec.workingDir);
 					if (!confined) return textResult("projectPath lleva a una carpeta de fuera de este proyecto: codegraph solo puede consultar este proyecto.", true);
 					scopedArguments = confined;
@@ -731,9 +759,9 @@ export class ArmarioBroker {
 				// Only what worked is written: a refused or failed request must not teach the decider to hand that server over.
 				if (!toolName) {
 					const listed = tools.map((tool) => `- ${tool.name}${tool.description ? `: ${tool.description.replace(/\s+/g, " ").replace(/^(.{400}).+$/, "$1…")}` : ""}${this.spec.readOnly && !this.readable(name, tool) ? " (changes things: not for this agent)" : ""}\n  arguments: ${JSON.stringify(tool.inputSchema ?? {})}`);
-					const afterList = this.decision(name, resolved.launch);
+					const afterList = this.decision(name, child.launch);
 					if (afterList.use === "suspend") {
-						await this.stopChild(name);
+						await this.stopChild(name, child);
 						return textResult(suspensionMessage(name, afterList), true);
 					}
 					this.log({ kind: "server", name });
@@ -744,17 +772,17 @@ export class ArmarioBroker {
 				if (this.spec.readOnly && !this.readable(name, tool))
 					return textResult(`${name}.${toolName} does not say it only reads, and this agent only reads.`, true);
 				const toolArgs = typeof scopedArguments === "object" && scopedArguments !== null && !Array.isArray(scopedArguments) ? scopedArguments : {};
-				// The server may have taken long to start: what was withdrawn meanwhile is not asked for.
-				const since = this.decision(name, resolved.launch);
+				// The child that is about to be used: what was withdrawn for the launch it was started with is checked before asking.
+				const since = this.decision(name, child.launch);
 				if (since.use === "suspend") {
-					await this.stopChild(name);
+					await this.stopChild(name, child);
 					return textResult(suspensionMessage(name, since), true);
 				}
 				const result = (await child.request("tools/call", { name: toolName, arguments: toolArgs }, TOOL_CALL_TIMEOUT_MS)) as ToolResult;
-				// Withdrawn while it was being asked: the answer is discarded and the process is stopped.
-				const late = this.decision(name, resolved.launch);
+				// Withdrawn while it was being asked: the answer is discarded and this process is stopped, not a newer one.
+				const late = this.decision(name, child.launch);
 				if (late.use === "suspend") {
-					await this.stopChild(name);
+					await this.stopChild(name, child);
 					return textResult(suspensionMessage(name, late), true);
 				}
 				// A tool that answered with an error did not do what was asked: it teaches nothing.
@@ -767,10 +795,11 @@ export class ArmarioBroker {
 			if (typeof input.server === "string" && input.server.trim()) {
 				const name = this.server(input.server.trim());
 				if (name) {
+					const child = this.children.get(name);
 					const resolved = this.resolveLaunch(name);
-					const decision = this.decision(name, resolved.launch);
+					const decision = this.decision(name, child?.launch ?? resolved.launch);
 					if (decision.use === "suspend") {
-						await this.stopChild(name);
+						if (child) await this.stopChild(name, child);
 						return textResult(suspensionMessage(name, decision), true);
 					}
 				}
