@@ -256,6 +256,24 @@ export async function strikeRecordedProcess(pid: number, began: ProcessStart | n
 	return sameStart(found.startedAt, began) === true ? strikeOnUnix(pid) : "unconfirmed";
 }
 
+/**
+ * Asks a recorded process of Windows to close its window, and forces nothing. It is compared while it is held open, so the request never goes
+ * to another one that got its number. False when it has no window, when it is another process or when that could not be known.
+ */
+export async function askRecordedProcessToClose(pid: number, began: ProcessStart | null): Promise<boolean> {
+	if (process.platform !== "win32" || !Number.isInteger(pid) || pid <= 0 || typeof began !== "number" || !Number.isFinite(began)) return false;
+	const script = `$ErrorActionPreference='Stop'
+try {
+  $p=[Diagnostics.Process]::GetProcessById(${pid}); $h=$p.Handle
+  $t=($p.StartTime.ToUniversalTime()-(New-Object DateTime 1970,1,1,0,0,0,([DateTimeKind]::Utc))).TotalMilliseconds
+  if ([Math]::Abs($t-(${began})) -gt ${SAME_START_MS} -or $p.HasExited) { exit 5 }
+  if ($p.CloseMainWindow()) { [Console]::Out.Write('${STRUCK}'); exit 0 }
+} catch { exit 4 }
+exit 6`;
+	const { code, struck } = await strikeOnce(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", script], STRIKE_DEADLINE_MS);
+	return code === 0 && struck;
+}
+
 export interface RunDescendant {
 	readonly pid: number;
 	readonly ppid: number;

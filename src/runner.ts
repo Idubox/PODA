@@ -13,10 +13,11 @@ import {
 	existsSync,
 	readSync,
 } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, relative, resolve, sep } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IDU_HOME } from "./config.js";
+import { getIduHome } from "./config-defaults.js";
 import type { FailureOrigin, RunnerSpec, RunRecord, SessionTreeEntry, StructuredErrorClass } from "./types.js";
 import { trustedUsage } from "./cli-capabilities.js";
 import { captureCliFingerprint, computeBriefHash } from "./cli-fingerprint.js";
@@ -1094,9 +1095,19 @@ export function cleanupFiles(spec: RunnerSpec): void {
 			unlinkSync(spec.specPath);
 		} catch {}
 	}
-	if (spec.capsuleDir) {
+	// The capsule of another run that is still at work is never taken away, whatever this spec says.
+	if (spec.capsuleDir && !capsuleOfAnotherAtWork(spec.capsuleDir, spec.runId)) {
 		cleanupWorkerCapsule(spec.capsuleDir);
 	}
+}
+
+/** Whether a folder is, or is inside, the capsule of a different run whose pid files are still there. */
+function capsuleOfAnotherAtWork(capsuleDir: string, runId: string): boolean {
+	const runtime = join(getIduHome(), "runtime");
+	const [name = ""] = relative(join(runtime, "capsules"), resolve(capsuleDir)).split(sep);
+	// Some capsules carry the kind of home before the id of the run.
+	const owner = name.replace(/^(?:codex|qwen)-home-/, "");
+	return owner !== "" && owner !== ".." && owner !== runId && ["pid", "runner.pid"].some((kind) => existsSync(join(runtime, `${owner}.${kind}`)));
 }
 
 // Only start the daemon when this file is the process entry point. Importing it

@@ -233,7 +233,7 @@ export const OPENCODE_SHELL_PROCESS_KILL_DENY_RULES: readonly { action: string; 
 	{ action: "shell", resource: "wmic*delete*", effect: "deny" },
 	{ action: "shell", resource: "wmic*terminate*", effect: "deny" },
 	// The same orders given through another shell: OpenCode 2.7 does not look inside its quotes.
-	...["powershell", "pwsh", "cmd", "bash "].flatMap((shell) => ["taskkill", "stop-process"].map((order) => ({ action: "shell", resource: `${shell}*${order}*`, effect: "deny" as const }))),
+	...["powershell", "pwsh", "cmd", "bash ", "bash.exe ", "sh ", "sh.exe "].flatMap((shell) => ["taskkill", "stop-process"].map((order) => ({ action: "shell", resource: `${shell}*${order}*`, effect: "deny" as const }))),
 ];
 
 /**
@@ -575,6 +575,16 @@ function unlockFileAclForCleanup(filePath: string): void {
  */
 function bestEffortOverwriteAndUnlink(filePath: string): void {
 	if (!existsSync(filePath)) return;
+	try {
+		// The same file may have another name outside the capsule: then only this name is taken away, and its content and permissions stay.
+		const entry = lstatSync(filePath);
+		if (!entry.isFile() || entry.nlink > 1) {
+			unlinkSync(filePath);
+			return;
+		}
+	} catch {
+		return;
+	}
 	unlockFileAclForCleanup(filePath);
 	try {
 		const len = statSync(filePath).size;
@@ -1866,6 +1876,8 @@ export function cleanupWorkerCapsule(capsuleDir?: string, iduHome?: string): boo
 	}
 	if (!existsSync(target)) return false;
 	try {
+		// A capsules folder that is itself a link leads out of the home: nothing in there is known to be ours.
+		for (const own of [resolve(root, ".."), root]) if (lstatSync(own).isSymbolicLink()) return false;
 		if (existsSync(root) && lstatSync(target).isSymbolicLink()) {
 			// Refuse recursive deletion across symlinks/junctions: unlink the link entry itself ONLY if inside root.
 			unlinkSync(target);

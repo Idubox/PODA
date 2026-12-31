@@ -73,6 +73,9 @@ function numericPid(token: string): number | null {
 	return /^\d+$/.test(token) ? Number(token) : null;
 }
 
+/** The pids of one argument of PowerShell, that takes several at once: `1,2` or `@(1),(2)`. */
+const pidList = (token: string): number[] => (/^[@(]*\d[\d,()@]*$/.test(token) ? (token.match(/\d+/g) ?? []).map(Number) : []);
+
 function actionOfSegment(segment: string[]): KillAction | null {
 	const action: KillAction = { byName: false, pids: [] };
 	let found = false;
@@ -105,16 +108,13 @@ function actionOfSegment(segment: string[]): KillAction | null {
 					explicit = true;
 					i += 1;
 				} else if (flag === "-id") {
-					const pid = numericPid(rest[i + 1] ?? "");
-					if (pid !== null) action.pids.push(pid);
+					action.pids.push(...pidList(rest[i + 1] ?? ""));
 					explicit = true;
 					i += 1;
 				} else {
-					const pid = numericPid(rest[i]!);
-					if (pid !== null) {
-						action.pids.push(pid);
-						explicit = true;
-					}
+					const pids = pidList(rest[i]!);
+					action.pids.push(...pids);
+					if (pids.length > 0) explicit = true;
 				}
 			}
 			if (!explicit) action.byName = true;
@@ -139,15 +139,8 @@ function actionOfSegment(segment: string[]): KillAction | null {
 					i += 1;
 					continue;
 				}
-				if (flag === "-id") {
-					const pid = numericPid(rest[i + 1] ?? "");
-					if (pid !== null) action.pids.push(pid);
-					i += 1;
-					continue;
-				}
 				if (token.startsWith("-") || token.startsWith("%") || token.startsWith("$")) continue;
-				const pid = numericPid(token);
-				if (pid !== null) action.pids.push(pid);
+				action.pids.push(...pidList(token));
 			}
 		}
 	}
@@ -202,34 +195,16 @@ function backgroundPidOf(state: Record<string, unknown>): number | null {
 /** Whether the CLI refused the command: it never ran. */
 const wasDenied = (state: Record<string, unknown>): boolean => state.status === "error" && typeof state.error === "string" && /^permission denied\b/i.test(state.error);
 
-/** How many times each command was refused by its CLI. */
-function deniedCommandsOf(log: string): Map<string, number> {
-	const denied = new Map<string, number>();
-	for (const line of log.split(/\r?\n/)) {
-		const state = shellStateOf(line);
-		if (!state || !wasDenied(state) || !isRecord(state.input) || typeof state.input.command !== "string") continue;
-		denied.set(state.input.command, (denied.get(state.input.command) ?? 0) + 1);
-	}
-	return denied;
-}
-
-/** Pids that the log shows as started by the run itself, leaving out the kill commands. */
-function startedPidsOf(log: string, commands: readonly string[]): Set<number> {
-	const pids = new Set<number>();
-	const killTexts = commands.map((command) => command.replace(/\s+/g, " ").trim());
-	for (const line of log.split(/\r?\n/)) {
-		const state = shellStateOf(line);
-		const background = state ? backgroundPidOf(state) : null;
-		if (background !== null) pids.add(background);
-		if (MODEL_WORDS_RE.test(line)) continue;
-		const flat = line.replace(/\\"/g, '"');
-		if (killTexts.some((command) => command && flat.includes(command))) continue;
-		for (const pattern of STARTED_PID_PATTERNS) {
-			pattern.lastIndex = 0;
-			for (const match of line.matchAll(pattern)) pids.add(Number(match[1]));
-		}
-	}
-	return pids;
+/** Pids that one line of the log shows as started by the run itself, leaving out what a command says of itself. */
+function startedPidsOf(line: string, state: Record<string, unknown> | null, commands: ReadonlySet<string>): number[] {
+	const background = state ? backgroundPidOf(state) : null;
+	const pids = background === null ? [] : [background];
+	if (MODEL_WORDS_RE.test(line)) return pids;
+	const found = STARTED_PID_PATTERNS.flatMap((pattern) => [...line.matchAll(pattern)].map((match) => Number(match[1])));
+	if (found.length === 0) return pids;
+	const flat = line.replace(/\\"/g, '"');
+	for (const command of commands) if (flat.includes(command)) return pids;
+	return [...pids, ...found];
 }
 
 function shorten(command: string): string {
@@ -245,26 +220,29 @@ function shorten(command: string): string {
 export function processKillWarnings(logText: string): string[] {
 	const warnings: string[] = [];
 	try {
-		const commands = commandsOfLog(logText);
-		const startedPids = startedPidsOf(logText, commands);
-		const denied = deniedCommandsOf(logText);
+		const startedPids = new Set<number>();
 		const refusedPids = new Set<number>();
-		for (const command of commands) {
-			const actions = killActionsOf(command);
-			if (actions.length === 0) continue;
-			const pids = actions.flatMap((action) => action.pids);
-			const stranger = actions.some((action) => action.byName) || pids.some((pid) => !startedPids.has(pid));
-			const times = denied.get(command) ?? 0;
-			let line: string;
-			if (times > 0) {
-				denied.set(command, times - 1);
-				for (const pid of pids) refusedPids.add(pid);
-				if (!stranger) continue;
-				line = `Aviso: quiso cerrar procesos que no consta que arrancara, y su CLI lo impidió: ${shorten(command)}`;
-			} else if (stranger) line = `Aviso: ordenó cerrar procesos que no consta que arrancara: ${shorten(command)}`;
-			else if (pids.some((pid) => refusedPids.has(pid))) line = `Aviso: su CLI le impidió cerrar un proceso suyo y lo ordenó de otra forma: ${shorten(command)}`;
-			else continue;
-			if (!warnings.includes(line)) warnings.push(line);
+		const seen = new Set<string>();
+		// Line by line, as it happened: what is known later neither justifies an earlier order nor refuses it.
+		for (const line of logText.split(/\r?\n/)) {
+			const state = shellStateOf(line);
+			const refused = state !== null && wasDenied(state);
+			for (const command of commandsOfLog(line)) {
+				const flat = command.replace(/\s+/g, " ").trim();
+				if (flat) seen.add(flat);
+				const actions = killActionsOf(command);
+				if (actions.length === 0) continue;
+				const pids = actions.flatMap((action) => action.pids);
+				const stranger = actions.some((action) => action.byName) || pids.some((pid) => !startedPids.has(pid));
+				const aroundRefusal = !refused && pids.some((pid) => refusedPids.has(pid));
+				if (refused) for (const pid of pids) refusedPids.add(pid);
+				let warning: string;
+				if (stranger) warning = refused ? `Aviso: quiso cerrar procesos que no consta que arrancara, y su CLI lo impidió: ${shorten(command)}` : `Aviso: ordenó cerrar procesos que no consta que arrancara: ${shorten(command)}`;
+				else if (aroundRefusal) warning = `Aviso: su CLI le impidió cerrar un proceso suyo y lo ordenó de otra forma: ${shorten(command)}`;
+				else continue;
+				if (!warnings.includes(warning)) warnings.push(warning);
+			}
+			for (const pid of startedPidsOf(line, state, seen)) startedPids.add(pid);
 		}
 	} catch {
 		// Warning only: a malformed log never changes the result.
