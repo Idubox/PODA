@@ -12,7 +12,7 @@ import { callDelegateTool, PODA_DO_TOOL, podaDoTool, runDelegateServer, stopAllR
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { createStdioMcpClient } from "../src/poda/terminal/mcp-client.js";
 import podaIduDoExtension from "../src/poda/terminal/pi-idu-do.js";
-import { killChildTreeAsync, killRecordedProcess, mayExist, probeProcess, processStartTime, recordedProcessEnded, type PodaProcessState } from "../src/poda/terminal/process-kill.js";
+import { killChildTreeAsync, killRecordedProcess, mayExist, probeProcess, processStartTime, recordedProcessEnded, sharedServiceName, strikeOnUnix, strikeRecordedProcess, type PodaProcessState } from "../src/poda/terminal/process-kill.js";
 import { stopMemory, type StoppableRecord } from "../src/poda/terminal/run-stop.js";
 import { RunStartCancelledError } from "../src/process-manager.js";
 import { linuxProcessStart, parseStart, sameStart, startText, type ProcessStart } from "../src/process-start.js";
@@ -608,6 +608,42 @@ test("agent control: with real processes, the stop of one run ends its process a
 	// Its end, had there been one, takes a moment to be known here.
 	await settle(200);
 	assert.equal(other.alive(), true);
+});
+
+test("agent control: a process ended by a stop whose look at its children ran out of time is ended all the same, and counts as reached", { skip: process.platform !== "win32" }, async (t) => {
+	const one = sleeper(t);
+	// No time at all to look at its tree, as on a machine that takes seconds to list its processes.
+	assert.equal(await strikeRecordedProcess(one.pid, await processStartTime(one.pid), 0), "struck");
+	await one.closed;
+	assert.equal(one.alive(), false);
+	// One that is another's is neither ended nor reached.
+	const other = sleeper(t);
+	assert.equal(await strikeRecordedProcess(other.pid, ((await processStartTime(other.pid)) as number) - 60_000, 0), "unconfirmed");
+	assert.equal(other.alive(), true);
+});
+
+test("agent control: a process that ended by itself while its stop was on the way finished, and was not stopped", async (t) => {
+	const one = sleeper(t);
+	const began = (await processStartTime(one.pid))!;
+	one.child.kill("SIGKILL");
+	await one.closed;
+	assert.equal(await strikeRecordedProcess(one.pid, began), "gone");
+	let reads = 0;
+	assert.equal(await endRun({ read: () => ({ status: reads++ === 0 ? "running" : "failed", pidStartedAt: startText(began), pid: one.pid }), pauseMs: 5 }), "finished");
+});
+
+test("agent control: on Unix, one that had ended before the signal is not one that was ended", () => {
+	const failing = (code: string) => () => { throw Object.assign(new Error(code), { code }); };
+	assert.equal(strikeOnUnix(42, failing("ESRCH")), "gone");
+	assert.equal(strikeOnUnix(42, failing("EPERM")), "unconfirmed");
+	const sent: number[] = [];
+	assert.equal(strikeOnUnix(42, (pid) => { if (pid < 0) failing("ESRCH")(); sent.push(pid); }), "ended");
+	assert.deepEqual(sent, [42]);
+});
+
+test("agent control: a shared service is known with its arguments in quotes too", () => {
+	for (const line of ['opencode.exe "serve" "--service"', 'opencode.exe serve --port 1 "--service"', 'node "C:\\npm\\opencode.js" "serve" --service', "opencode serve --service"]) assert.equal(sharedServiceName(line), "opencode-service", line);
+	for (const line of ['opencode run "serve --service"', "opencode serve --port 1", 'opencode "serve --service"']) assert.equal(sharedServiceName(line), null, line);
 });
 
 test("agent control: a bridge that closes lets PODA's server stop its agents instead of killing it at once", async (t) => {
