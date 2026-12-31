@@ -272,7 +272,18 @@ let ended = false;
 const limit = setTimeout(() => {
 	ended = true;
 	if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-	else child.kill("SIGKILL");
+	else {
+		// The files that were running are its children, and would go on without it.
+		const files = String(spawnSync("pgrep", ["-P", String(child.pid)], { encoding: "utf8" }).stdout ?? "").split(/\s+/).filter(Boolean).map(Number);
+		child.kill("SIGKILL");
+		for (const pid of files) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				// It had ended.
+			}
+		}
+	}
 	// Read once it is stopped: on a busy machine the stop takes seconds, and what ended meanwhile was printed and missing here.
 	const stats = statsOf(readReporter());
 	emitMarker({ type: "cut", limitMs: RUN_LIMIT_MS, phase, ...stats });

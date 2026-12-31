@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ArmarioBroker, readArmarioRequests } from "../src/poda/terminal/armario-broker.js";
-import { listTools, signatureOf, WHOLE_LIST_CHARS } from "../src/poda/terminal/tool-list.js";
+import { listTools, missingFor, signatureOf, WHOLE_LIST_CHARS } from "../src/poda/terminal/tool-list.js";
 
 const schema = (index: number) => ({
 	type: "object",
@@ -59,6 +59,25 @@ test("885 tools: a short list goes whole as before, and a long one names every t
 	assert.doesNotMatch(long, /"type":"object"/);
 });
 
+test("885 tools: with hundreds of them the last ones are still named", () => {
+	const many = Array.from({ length: 900 }, (_, index) => ({ ...BIG[0]!, name: `thing_${index}` }));
+	const listed = listTools("uno", many, (tool) => tool.name === "thing_7");
+	assert.ok(listed.length < 60_000, String(listed.length));
+	assert.match(listed, /\n- thing_899\b/);
+	assert.match(listed, /Not for this agent[^\n]*: thing_7\.$/);
+});
+
+test("885 tools: what a tool needs is told before calling it, and what has a value of its own is not needed", () => {
+	assert.equal(missingFor(schema(1), { owner: "a" }, true), "it needs repo");
+	assert.equal(missingFor(schema(1), { otro: 1 }, true), "it needs owner, repo");
+	assert.equal(missingFor(schema(1), { owner: "a", repo: "b" }, true), null);
+	assert.equal(missingFor({ required: ["page"], properties: { page: { type: "number", default: 1 } } }, {}, false), null);
+	const cases = { anyOf: [{ required: ["id"] }, { required: ["name"] }], properties: { id: {}, name: {} } };
+	assert.match(missingFor(cases, {}, false)!, /depends on the case/);
+	assert.equal(missingFor(cases, {}, true), null, "with `arguments: {}` it is what was asked for");
+	assert.equal(missingFor(undefined, {}, false), null);
+});
+
 test("885 tools: an agent that only reads is told which are not for it, and gets the definition of one when it asks", async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "poda-tool-list-"));
 	t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
@@ -74,6 +93,8 @@ test("885 tools: an agent that only reads is told which are not for it, and gets
 		const asked = await broker.call({ server: "big", tool: "thing_0" });
 		assert.equal(asked.isError, true);
 		assert.match(asked.content[0]!.text, /was not called: it needs owner, repo\. Its definition:\nthing_0: Reads the things of kind 0[^]*"required":\["owner","repo"\]/);
+		assert.match((await broker.call({ server: "big", tool: "thing_0", arguments: { owner: "a" } })).content[0]!.text, /was not called: it needs repo\./, "nor with only a part of it");
+		assert.doesNotMatch((await broker.call({ server: "big", tool: "nada" })).content[0]!.text, /thing_3\b/, "one that is not for it is not offered");
 		assert.equal((await broker.call({ server: "big", tool: "thing_0", arguments: { owner: "a", repo: "b" } })).content[0]!.text, 'called thing_0 {"owner":"a","repo":"b"}');
 		assert.equal((await broker.call({ server: "big", tool: "all" })).content[0]!.text, "called all {}", "one that needs nothing is called");
 		assert.deepEqual(readArmarioRequests(logPath).map((one) => one.tool ?? ""), ["", "thing_0", "all"], "what was not called teaches nothing");

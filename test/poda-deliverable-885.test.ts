@@ -21,6 +21,8 @@ const WAITING = [
 	"La auditoría sigue en marcha.\n\nTe aviso en cuanto acabe.",
 	"Entendido. Quedo a la espera de los otros agentes.",
 	"**Cuando termine, resumiré los hallazgos.**",
+	"For now, I'll wait.",
+	"The auditor is still running, and I'm waiting for it.",
 ];
 
 const DELIVERED = [
@@ -35,6 +37,14 @@ const DELIVERED = [
 	"src/a.ts:12 calls retry(). I'll look at the rest when you ask.",
 	"Fixed the bug in parser.ts. Waiting for the audit to finish.",
 	"¿Espero a que termine audit-1?",
+	// It waits for whoever reads it, said in other ways.
+	"Estoy esperando a que me autorices.",
+	"Espero a que lo apruebes para seguir.",
+	"I'll wait for approval from you.",
+	"Waiting for permission to run the migration.",
+	// What it found is in the same sentence as the wait.
+	"Found three defects, and I'm waiting for the auditor.",
+	"La prueba falla por un puerto fijo y espero a que termine audit-1.",
 	"Waiting for the audit to finish.\n```\nresult: 3\n```",
 	`Waiting for the audit to finish. ${"It reads the file. ".repeat(60)}`,
 ];

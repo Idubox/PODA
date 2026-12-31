@@ -16,6 +16,7 @@ Al día del 2026-12-25. Cada uno se aborda por separado y ninguno está empezado
 | Rutas e identificadores en el historial de los commits | **Resuelto:** la serie publicada es nueva y no los lleva | Nada. Los commits locales antiguos no se suben |
 | CI de los PR encadenados | Solo corre contra `main` | Decidir si se lanza también en los PR que van sobre otra rama |
 | «PR Validation» | Exige `Closes #N`, y el plan pide `Refs #N` para cerrar las issues a mano | Decidir cuál de las dos reglas manda. Mientras tanto ese control sale en rojo |
+| Separar `conversation.ts` y `delegate-server.ts` | **Deuda posterior a la 2.6.0**, anotada el 2026-12-31. Entre los dos pasan de 9.000 líneas, y casi todos los PR de la serie los tocan | No se hace ahora. Antes: fijar por escrito qué parte es de cada uno (pantalla, turno, encargos, lecturas, armario, pruebas), y mover una por PR, sin cambiar lo que hace |
 | Revisión voluntaria de secretos en datos antiguos | Diseñada | Decidir si se implementa; no se ha tocado ningún dato |
 | Respuestas de un servidor MCP que habla directamente con el agente | Límite conocido | PODA no pasa por ahí: solo se evita dándole esas herramientas mediante el armario |
 
@@ -33,6 +34,9 @@ Ninguno pierde trabajo. Los tres primeros son límites de la protección y no so
 | Delegación | Un agente que acaba diciendo solo que espera a otro consta ya como incompleto (#885). Si lo dice de una forma poco común, o junto a otra cosa, sigue constando como terminado |
 | Pantalla | Dos pantallas del mismo proyecto con `mcode`, Kimi o Qwen comparten un archivo de configuración: lo que haga un turno podría quedar apuntado en la tarea de la otra. Entre proyectos distintos está corregido (#885, `cli-events.md`) |
 | Delegación | El orquestador no puede hablar con un agente en marcha: solo esperarlo o pararlo. Mientras uno escribe, tampoco puede editar ni probar |
+| Pantalla | Una conversación de `mcode` o Kimi empezada antes de #885 sigue en la carpeta común. Dos de esas, de proyectos distintos y a la vez, aún pueden cruzarse. Las nuevas no |
+| Pantalla | Si el usuario cierra la sesión de una de esas CLI, PODA no quita el enlace que tenía a sus credenciales |
+| Historial | `archivo@history` no sigue un renombrado: la historia de git empieza en el nombre actual |
 | Consumo | En `mcode`, Kimi y Antigravity no se sabe si los tokens de entrada incluyen la caché: PODA los suma y puede contar de más |
 | Permisos | Un `.npmrc` o `bunfig.toml` puede cambiar de dónde se descarga context7 sin que PODA lo vea |
 | Resultados | Una auditoría que responde sin usar ninguna herramienta queda incompleta si su CLI informa de ellas, aunque PODA le diera todos los cambios en la petición |

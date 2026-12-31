@@ -6,6 +6,8 @@
  * line, and the definition of one comes when it is asked for.
  */
 
+import { cutText } from "./answer-parts.js";
+
 export interface ListedTool {
 	readonly name: string;
 	readonly description?: string;
@@ -14,13 +16,15 @@ export interface ListedTool {
 
 /** Up to here the definitions go whole, as always: asking for one more thing would cost more than they do. */
 export const WHOLE_LIST_CHARS = 8_000;
+/** What the short one may take: the answer of the armario is cut at some more than this. */
+const SHORT_LIST_CHARS = 40_000;
 const DESCRIPTION_CHARS = 400;
 const SHORT_DESCRIPTION_CHARS = 140;
 const SIGNATURE_CHARS = 260;
 const VALUES_CHARS = 60;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
+const clip = (text: string, max: number): string => (text.length > max ? `${cutText(text, max - 1).trimEnd()}…` : text);
 const oneLine = (text: string | undefined): string => (text ?? "").replace(/\s+/g, " ").trim();
 
 function typeOf(schema: unknown): string {
@@ -35,8 +39,20 @@ function typeOf(schema: unknown): string {
 	return "any";
 }
 
-/** What a tool cannot be called without. */
-export const requiredOf = (schema: unknown): string[] => (isRecord(schema) && Array.isArray(schema.required) ? schema.required.filter((name): name is string => typeof name === "string") : []);
+/** What a tool cannot be called without. Some servers also name there what has a value of its own when it is not given. */
+export function requiredOf(schema: unknown): string[] {
+	if (!isRecord(schema) || !Array.isArray(schema.required)) return [];
+	const properties = isRecord(schema.properties) ? schema.properties : {};
+	return schema.required.filter((name): name is string => typeof name === "string" && !(Object.hasOwn(properties, name) && isRecord(properties[name]) && Object.hasOwn(properties[name], "default")));
+}
+
+/** Why a tool should not be called with these arguments, or null. `given`: whether the caller gave any at all. */
+export function missingFor(schema: unknown, args: Readonly<Record<string, unknown>>, given: boolean): string | null {
+	const missing = requiredOf(schema).filter((name) => !Object.hasOwn(args, name));
+	if (missing.length > 0) return `it needs ${missing.join(", ")}`;
+	// What it needs is said by cases, that are not worked out here: called with nothing, it is its definition that is wanted.
+	return !given && isRecord(schema) && ["anyOf", "oneOf", "allOf"].some((name) => Array.isArray(schema[name])) ? "what it needs depends on the case" : null;
+}
 
 /** Its arguments in one line: what it needs first, and `?` in the rest. */
 export function signatureOf(schema: unknown): string {
@@ -65,7 +81,13 @@ export function listTools(server: string, tools: readonly ListedTool[], refused:
 	if (whole.length <= WHOLE_LIST_CHARS) return `Tools of ${server}. ${how}:\n${whole}`;
 	const usable = tools.filter((tool) => !refused(tool));
 	const others = tools.filter(refused);
-	const lines = usable.map((tool) => `- ${tool.name}${signatureOf(tool.inputSchema)}${tool.description ? `: ${clip(oneLine(tool.description), SHORT_DESCRIPTION_CHARS)}` : ""}`);
+	// With hundreds of them not even that fits, and the last ones must not seem not to exist: first the descriptions go, then the arguments.
+	const ways: readonly ((tool: ListedTool) => string)[] = [
+		(tool) => `- ${tool.name}${signatureOf(tool.inputSchema)}${tool.description ? `: ${clip(oneLine(tool.description), SHORT_DESCRIPTION_CHARS)}` : ""}`,
+		(tool) => `- ${tool.name}${signatureOf(tool.inputSchema)}`,
+		(tool) => `- ${tool.name}`,
+	];
+	const lines = ways.map((say) => usable.map(say)).find((said, index) => index === ways.length - 1 || said.join("\n").length <= SHORT_LIST_CHARS)!;
 	return [
 		`The ${tools.length} tools of ${server}, in short: \`?\` marks what is optional. ${how}. With \`tool\` and no \`arguments\`, one that needs them is not called: its whole definition is given.`,
 		...lines,
