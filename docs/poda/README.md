@@ -9,6 +9,8 @@ Para usar PODA en un proyecto: `guia-de-uso.md`. Para seguir su desarrollo: `cie
 | [guia-de-uso.md](guia-de-uso.md) | Empezar en un proyecto, editar agentes, cambiar de orquestador, retomar, quitar Gentle AI y Engram |
 | [cierre-795.md](cierre-795.md) | Issue #795 punto por punto, pruebas, costos, plan de pruebas reales y veredicto |
 | [pending-work.md](pending-work.md) | Lo que queda por hacer |
+| [estabilizacion-2.6.0.md](estabilizacion-2.6.0.md) | Qué se corrigió para la 2.6.0, con qué prueba y qué límites quedan |
+| [estabilizacion-2.6.0-issues.md](estabilizacion-2.6.0-issues.md) | Lo mismo, resumido por issue |
 | [comparator.md](comparator.md) | ¿Directo, delegar o abstenerse? Cómo se usa el comparador, qué dice y qué aísla cada CLI |
 | [continuity.md](continuity.md) | Seguir un trabajo cambiando de CLI: qué se recuerda, prueba real y límites |
 | [adaptive-learning.md](adaptive-learning.md) | Aprendizaje entre agentes, auditores y condiciones para activarlo |
@@ -29,6 +31,7 @@ Para usar PODA en un proyecto: `guia-de-uso.md`. Para seguir su desarrollo: `cie
 | Documento | Qué responde |
 | --- | --- |
 | [live-messages.md](live-messages.md) | Mensajes del usuario mientras trabaja |
+| [cli-events.md](cli-events.md) | Por qué PODA detiene una sesión, qué anota y qué impide de verdad cada CLI |
 | [process-ownership.md](process-ownership.md) | Qué procesos puede cerrar PODA |
 | [instructions-map.md](instructions-map.md) | Qué instrucciones recibe cada uno |
 | [compact-edits-and-audit-evidence.md](compact-edits-and-audit-evidence.md) | Respuestas cortas al editar y qué recibe un auditor |
@@ -39,6 +42,8 @@ Para usar PODA en un proyecto: `guia-de-uso.md`. Para seguir su desarrollo: `cie
 
 | Documento | Qué responde |
 | --- | --- |
+| [memory-engram-comparison.md](memory-engram-comparison.md) | ¿Le hace falta Engram a PODA para seguir un trabajo entre proveedores? Comparación, mediciones y plan, sin implementar |
+| [orchestrator-capability-audit.md](orchestrator-capability-audit.md) | ¿Qué puede consultar un orquestador fuera del proyecto, qué resuelve PODA por él y qué le dice cuando no puede? Etapas 1 a 5 hechas, con GitHub público y archivos que pide el usuario; propuestas para la web y la `memoria` antigua |
 | [competition-design.md](competition-design.md) | Competencia con Gentle AI: diseño, sin ejecutar |
 | [external-references.md](external-references.md) | Borg, Dracula y Batatui: investigación cerrada |
 | [future-learning-roadmap.md](future-learning-roadmap.md) | Autonomía progresiva |
