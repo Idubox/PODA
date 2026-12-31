@@ -352,6 +352,7 @@ export class CrossCliProcessManager {
 			task: request.task,
 			profileName,
 			fleet: request.fleet,
+			...(request.dataFloor ? { dataFloor: request.dataFloor } : {}),
 			workingDir,
 			contextFiles: request.contextFiles,
 			sessionTier: () => findSessionTier(tree, [request.sessionId, request.parentSessionId]),
@@ -551,6 +552,8 @@ export class CrossCliProcessManager {
 				allowedMcps: request.allowedMcps,
 				allowEngramWrite,
 				readOnly: profile.permissions !== "workspace",
+				// Qwen finds its saved session in the session capsule's own runtime folder when resumed.
+				...(canonicalHarness === "qwen" ? { qwenCapsuleSessionKey: effectiveSessionId } : {}),
 				...(extraMcps ? { extraMcps } : {}),
 			});
 			if (capsule.manifest.isolation === "unsupported") {
