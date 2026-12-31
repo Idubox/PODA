@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { blockingChecks, capabilityReportFor, checkCliCapabilities, contractHash, failedChecks, formatCapabilityReport, installedCapabilityFor, installedCapabilityFrom, loadCapabilityReports, saveCapabilityReport, trustedUsage, type CapabilityReport } from "../src/cli-capabilities.js";
+import { blockingChecks, capabilityReportFor, checkCliCapabilities, contractHash, failedChecks, formatCapabilityReport, installedCapabilityFor, installedCapabilityFrom, launch, loadCapabilityReports, saveCapabilityReport, trustedUsage, type CapabilityReport } from "../src/cli-capabilities.js";
 import { checkChangedCli, loadFingerprintRegistry } from "../src/cli-changed.js";
 import { startFakeProvider, toolArguments } from "../src/fake-provider.js";
 import type { UsageReport } from "../src/types.js";
@@ -114,6 +114,28 @@ test("each fault is found by its own check, and only the unsafe ones stop the CL
 			}
 		}),
 	);
+});
+
+test("a stop that takes long is waited for before saying that the CLI was still there", async () => {
+	const started: ChildProcess[] = [];
+	const run = (ends: boolean) =>
+		launch(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+			cwd: tmpdir(),
+			env: process.env,
+			stopWhen: () => true,
+			graceMs: 100,
+			stop: async (child) => {
+				started.push(child);
+				await new Promise((next) => setTimeout(next, 600));
+				if (ends) child.kill("SIGKILL");
+			},
+		});
+	try {
+		assert.equal((await run(true)).stopped, true);
+		assert.equal((await run(false)).stopped, false);
+	} finally {
+		for (const child of started) child.kill("SIGKILL");
+	}
 });
 
 test("a CLI that does not start says why and is not called unsafe", async () => {
