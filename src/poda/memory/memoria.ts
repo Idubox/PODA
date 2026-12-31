@@ -10,6 +10,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { redactSecretsInText } from "../../security-scan.js";
 import { engramPath, memoriaPath } from "./memoria-launch.js";
 
 export { engramPath, memoriaPath };
@@ -27,6 +28,16 @@ export interface MemoriaObservation {
 	readonly created_at: string;
 	readonly updated_at: string | null;
 	readonly pinned: number;
+}
+
+/** The texts somebody wrote: secrets with a known shape are hidden before they are kept, wherever they come from. */
+const WRITTEN = new Set(["title", "content", "summary", "reason"]);
+
+/** A row as it is read: one kept before PODA hid secrets is hidden here, and stays in the file as it was. */
+function shown<T extends object>(row: T): T {
+	const out = { ...row } as Record<string, unknown>;
+	for (const [key, value] of Object.entries(out)) if (typeof value === "string" && (WRITTEN.has(key) || key === "topic_key")) out[key] = redactSecretsInText(value);
+	return out as T;
 }
 
 const SCHEMA = `
@@ -209,7 +220,8 @@ export function importFromEngram(db: DatabaseSync, source: string = engramPath()
 			const sessionAs = db.prepare("select ended_at, summary from sessions where id = ?");
 			const sessions = sessionsRead.filter((row) => {
 				const known = sessionAs.get(String(row.id)) as { ended_at: unknown; summary: unknown } | undefined;
-				return !known || known.ended_at !== (row.ended_at ?? null) || known.summary !== (row.summary ?? null);
+				// Kept as Engram has it (before PODA hid secrets) or hidden: either is the same summary.
+				return !known || known.ended_at !== (row.ended_at ?? null) || (known.summary !== (row.summary ?? null) && known.summary !== normalize("summary", row.summary));
 			});
 			const upsertSession = db.prepare(
 				`insert into sessions (${sessionColumns.join(", ")}) values (${sessionColumns.map(() => "?").join(", ")})
@@ -284,10 +296,11 @@ function forgetRemoved(db: DatabaseSync, engram: DatabaseSync, source: string, t
 	return gone.length;
 }
 
-/** SQLite takes only plain values: anything else becomes null, numbers stay numbers. */
+/** SQLite takes only plain values: anything else becomes null, numbers stay numbers. Secrets in what somebody wrote are not copied. */
 function normalize(column: string, value: unknown): string | number | null {
 	if (value === undefined || value === null) return column === "title" || column === "content" || column === "created_at" ? "" : column === "pinned" ? 0 : column === "revision_count" ? 1 : null;
-	if (typeof value === "number" || typeof value === "string") return value;
+	if (typeof value === "string") return WRITTEN.has(column) ? redactSecretsInText(value) : value;
+	if (typeof value === "number") return value;
 	if (typeof value === "bigint") return Number(value);
 	return String(value);
 }
@@ -355,23 +368,24 @@ export function searchMemoria(db: DatabaseSync, params: MemoriaSearch): MemoriaO
 				 order by o.pinned desc, bm25(observations_fts, 4.0, 1.0, 0.5, 0.5, 0.5, 2.0), o.created_at desc limit ?`,
 			)
 			.all(match, ...values, limit) as unknown as MemoriaObservation[];
-		if (rows.length > 0) return rows;
+		if (rows.length > 0) return rows.map(shown);
 	}
 	// A query of short words only: a plain containment search, where % and _ are only text.
 	if (!params.query.trim()) return [];
 	const like = `%${params.query.trim().replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
-	return db
+	const rows = db
 		.prepare(
 			`select o.id, o.sync_id, o.session_id, o.type, o.title, o.content, o.project, o.scope, o.topic_key, o.created_at, o.updated_at, o.pinned
 			 from observations o where (o.title like ? escape '\\' or o.content like ? escape '\\') and ${filters.join(" and ")} order by o.created_at desc limit ?`,
 		)
 		.all(like, like, ...values, limit) as unknown as MemoriaObservation[];
+	return rows.map(shown);
 }
 
 /** One memory by its id; with `project`, only if it is that project's. */
 export function getObservation(db: DatabaseSync, id: number, project?: string): MemoriaObservation | null {
 	const row = db.prepare("select id, sync_id, session_id, type, title, content, project, scope, topic_key, created_at, updated_at, pinned from observations where id = ? and deleted_at is null").get(id) as unknown as MemoriaObservation | undefined;
-	return row && (project === undefined || row.project === project) ? row : null;
+	return row && (project === undefined || row.project === project) ? shown(row) : null;
 }
 
 export interface MemoriaContext {
@@ -384,9 +398,9 @@ export interface MemoriaContext {
 export function memoriaContext(db: DatabaseSync, project: string, limit?: number): MemoriaContext {
 	const rows = bounded(limit, 10, 20);
 	return {
-		sessions: db.prepare("select id, started_at, summary from sessions where project = ? order by started_at desc limit ?").all(project, rows) as unknown as MemoriaContext["sessions"],
-		observations: db.prepare("select id, type, title, created_at from observations where project = ? and deleted_at is null order by created_at desc limit ?").all(project, rows * 2) as unknown as MemoriaContext["observations"],
-		prompts: db.prepare("select content, created_at from user_prompts where project = ? order by created_at desc limit ?").all(project, rows) as unknown as MemoriaContext["prompts"],
+		sessions: (db.prepare("select id, started_at, summary from sessions where project = ? order by started_at desc limit ?").all(project, rows) as unknown as MemoriaContext["sessions"]).map(shown),
+		observations: (db.prepare("select id, type, title, created_at from observations where project = ? and deleted_at is null order by created_at desc limit ?").all(project, rows * 2) as unknown as MemoriaContext["observations"]).map(shown),
+		prompts: (db.prepare("select content, created_at from user_prompts where project = ? order by created_at desc limit ?").all(project, rows) as unknown as MemoriaContext["prompts"]).map(shown),
 	};
 }
 
@@ -399,7 +413,7 @@ export function searchPrompts(db: DatabaseSync, query: string, project?: string,
 		const found = db
 			.prepare(`select p.id, p.content, p.project, p.created_at from prompts_fts f join user_prompts p on p.id = f.rowid where prompts_fts match ? ${filter} order by bm25(prompts_fts), p.created_at desc limit ?`)
 			.all(...(project !== undefined ? [match, project, rows] : [match, rows])) as unknown as { id: number; content: string; project: string | null; created_at: string }[];
-		if (found.length) return found;
+		if (found.length) return found.map(shown);
 	}
 	return [];
 }
@@ -444,7 +458,8 @@ export interface MemoriaSave {
  * Saves a memory written by PODA. With a topic, the project's memory on that topic that PODA wrote is revised instead
  * of adding another, as Engram does. A memory copied from Engram is never revised here: Engram keeps it while it exists.
  */
-export function saveObservation(db: DatabaseSync, save: MemoriaSave): { readonly id: number; readonly revised: boolean } {
+export function saveObservation(db: DatabaseSync, given: MemoriaSave): { readonly id: number; readonly revised: boolean } {
+	const save = { ...given, title: redactSecretsInText(given.title), content: redactSecretsInText(given.content) };
 	const at = now();
 	db.exec("begin immediate");
 	try {
@@ -486,6 +501,8 @@ export function saveObservation(db: DatabaseSync, save: MemoriaSave): { readonly
 	}
 }
 
+const normalizeChange = (value: string | undefined): string | null => (value === undefined ? null : redactSecretsInText(value));
+
 /**
  * Changes a memory PODA wrote, in its project. One copied from Engram is refused: the next copy would undo the change.
  * A topic another of PODA's memories already has is refused too: a topic names one memory.
@@ -502,7 +519,7 @@ export function updateObservation(db: DatabaseSync, id: number, project: string,
 		// The checks are in the statement itself: a memory deleted meanwhile is not changed.
 		const changed = db
 			.prepare("update observations set title = coalesce(?, title), content = coalesce(?, content), type = coalesce(?, type), topic_key = coalesce(?, topic_key), revision_count = revision_count + 1, updated_at = ? where id = ? and project = ? and deleted_at is null")
-			.run(change.title ?? null, change.content ?? null, change.type ?? null, topic, now(), id, project).changes;
+			.run(normalizeChange(change.title), normalizeChange(change.content), change.type ?? null, topic, now(), id, project).changes;
 		db.exec("commit");
 		return Number(changed) > 0 ? "updated" : "missing";
 	} catch (err) {
@@ -524,7 +541,7 @@ export function savePrompt(db: DatabaseSync, project: string, content: string, s
 	db.exec("begin immediate");
 	try {
 		const id = nextPodaId(db, "user_prompts");
-		db.prepare("insert into user_prompts (id, sync_id, session_id, content, project, created_at) values (?, ?, ?, ?, ?, ?)").run(id, `poda-prompt-${id}`, sessionId ?? null, content, project, now());
+		db.prepare("insert into user_prompts (id, sync_id, session_id, content, project, created_at) values (?, ?, ?, ?, ?, ?)").run(id, `poda-prompt-${id}`, sessionId ?? null, redactSecretsInText(content), project, now());
 		db.exec("commit");
 		return id;
 	} catch (err) {

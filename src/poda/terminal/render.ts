@@ -36,10 +36,17 @@ export interface PodaChatEntry {
 	readonly held?: { readonly id: string; readonly state: PodaHeldState };
 }
 
-/** `sent`: the turn ended without it, and it went as the next message. `returned`: it was not sent. */
-export type PodaHeldState = "pending" | "delivered" | "unconfirmed" | "sent" | "returned";
+/** `mcp_returned`: `idu_do` returned it to the CLI over MCP, no CLI echo yet. `sent`: the turn ended without it, and it went as the next message. `returned`: it was not sent. */
+export type PodaHeldState = "pending" | "mcp_returned" | "delivered" | "unconfirmed" | "sent" | "returned";
 
-const HELD_TEXT: Readonly<Record<PodaHeldState, string>> = { pending: "◌ en espera: lo lee en su próximo paso, o al terminar", delivered: "✓ entregado", unconfirmed: "⚠ entrega sin confirmar: no se reenvía solo, ↑ lo recupera", sent: "✓ enviado al terminar el turno", returned: "✗ no enviado" };
+const HELD_TEXT: Readonly<Record<PodaHeldState, string>> = {
+	pending: "◌ en espera: lo lee en su próximo paso, o al terminar",
+	mcp_returned: "↗ tomado por idu_do: devuelto a la CLI, sin eco confirmado aún",
+	delivered: "✓ entregado (recibido por la CLI; no garantiza acción del modelo)",
+	unconfirmed: "⚠ entrega sin confirmar: no se reenvía solo · ↑ recupera o /resumen",
+	sent: "✓ enviado al terminar el turno",
+	returned: "✗ no enviado",
+};
 
 export interface PodaPickerItem {
 	readonly id: string;
@@ -52,6 +59,7 @@ export interface PodaPickerItem {
 export interface PodaPicker {
 	readonly kind:
 		| "cli"
+		| "source-choice"
 		| "model"
 		| "effort"
 		| "fleet"
@@ -69,6 +77,13 @@ export interface PodaPicker {
 		| "changes"
 		| "tests"
 		| "sessions"
+		| "task-actions"
+		| "routing"
+		| "routing-modes"
+		| "routing-profile-actions"
+		| "routing-proposal"
+		| "terminal-transfer"
+		| "context-choice"
 		| "updates"
 		| "update";
 	readonly title: string;
@@ -77,6 +92,8 @@ export interface PodaPicker {
 	readonly query: string;
 	readonly hint: string;
 	readonly filterable: boolean;
+	readonly tabs?: readonly { readonly id: string; readonly label: string }[];
+	readonly activeTab?: string;
 }
 
 /** The commands or agents that match what is being typed after `/` or `@`. */
@@ -962,7 +979,7 @@ function chatLines(chat: PodaChatState, nowMs: number, width: number): Rows {
 				add(tintedRow("title", USER_BG, [{ text: piece, color: "plain", bold: true }], width), 2, index > 0);
 			});
 		}
-		if (entry.held) wrap(HELD_TEXT[entry.held.state], cardWidth).forEach((piece, index) => add(tintedRow("title", USER_BG, [span(piece, entry.held!.state === "pending" || entry.held!.state === "unconfirmed" ? "warn" : "dim")], width), 2, index > 0));
+		if (entry.held) wrap(HELD_TEXT[entry.held.state], cardWidth).forEach((piece, index) => add(tintedRow("title", USER_BG, [span(piece, entry.held!.state === "pending" || entry.held!.state === "mcp_returned" || entry.held!.state === "unconfirmed" ? "warn" : "dim")], width), 2, index > 0));
 		add(tintedRow("title", USER_BG, [], width), 2, false);
 	};
 	const drawToolText = (text: string): void => {
@@ -1376,8 +1393,51 @@ function viewerLines(viewer: PodaViewer, width: number): Rows {
 	return { lines, meta, calls: [] };
 }
 
+function updatePickerLines(picker: PodaPicker, rows: number, actions: (PodaHitAction | null)[], width: number): (Line | { readonly line: Line; readonly selected: true })[] {
+	const head: Line[] = [];
+	const room = Math.max(1, rows - 2);
+	type Row = { readonly line: Line; readonly selected: boolean; readonly id: string };
+	const all: Row[] = [];
+	for (const [index, item] of picker.items.entries()) {
+		const selected = index === picker.index;
+		const color = item.tone === "dim" ? "dim" : item.tone === "plain" ? "plain" : item.tone;
+		const marker = selected ? "› " : "  ";
+		for (const piece of wrap(item.label, Math.max(10, width - 2))) {
+			all.push({ line: [span(marker, "title"), span(piece, color)], selected, id: item.id });
+		}
+		const parts = item.detail.split(/\s+·\s+|\r?\n/).map((part) => part.trim()).filter(Boolean);
+		for (const part of parts) {
+			for (const piece of wrap(part, Math.max(10, width - 4))) {
+				all.push({ line: [span("    ", "dim"), span(piece, item.tone === "plain" ? "dim" : item.tone)], selected, id: item.id });
+			}
+		}
+	}
+	// Keep the selected item in the window; each item may take several rows in a narrow terminal.
+	const selectedIndex = Math.max(0, all.findIndex((row) => row.selected));
+	const first = Math.max(0, Math.min(selectedIndex - Math.floor(room / 2), Math.max(0, all.length - room)));
+	const shown = all.slice(first, first + room);
+	for (const row of shown) actions.push({ kind: "picker", id: row.id });
+	const items = shown.map((row) => (row.selected ? { line: row.line, selected: true as const } : row.line));
+	return [...head, ...(items.length > 0 ? items : [[span("Sin coincidencias.", "dim")] as Line]), [], [span(picker.hint, "dim")]];
+}
+
 function pickerLines(picker: PodaPicker, rows: number, actions: (PodaHitAction | null)[] = [], width = 80): (Line | { readonly line: Line; readonly selected: true })[] {
-	const head: Line[] = picker.filterable ? [[span("Buscar ", "dim"), span(picker.query, "agent"), span("▌", "title")], []] : [];
+	if (picker.kind === "updates" || picker.kind === "update") return updatePickerLines(picker, rows, actions, width);
+	const tabLine: Line[] =
+		picker.tabs && picker.tabs.length > 0
+			? [
+					picker.tabs.flatMap((tab, i): Span[] => [
+						...(i > 0 ? [span("   │   ", "dim")] : []),
+						{
+							text: tab.id === picker.activeTab ? `[ ${tab.label} ]` : `  ${tab.label}  `,
+							color: tab.id === picker.activeTab ? "title" : "dim",
+							...(tab.id === picker.activeTab ? { bold: true } : {}),
+						},
+					]),
+					[],
+				]
+			: [];
+	const head: Line[] = [...tabLine, ...(picker.filterable ? [[span("Buscar ", "dim"), span(picker.query, "agent"), span("▌", "title")] as Line, []] : [])];
 	const room = Math.max(1, rows - head.length - 2);
 	const first = Math.max(0, Math.min(picker.index - Math.floor(room / 2), picker.items.length - room));
 	// The label column is as wide as the longest label, with a space after it, as far as the window allows: a model name is read

@@ -94,6 +94,44 @@ function emitLine(record: unknown): void {
 	process.stdout.write(`${JSON.stringify(record)}\n`);
 }
 
+const RECEIPT_BLOCK_RE = /\[receipt for PODA, nothing to do with it:\s*([0-9a-f ]+)\]/gi;
+
+/** Extracts ONLY 32-hex PODA receipt tokens without leaking arbitrary tool output or secrets. */
+export function extractReceiptTokens(raw: unknown): string[] {
+	const textParts: string[] = [];
+	const collect = (value: unknown, depth = 0): void => {
+		if (depth > 4 || value === null || value === undefined) return;
+		if (typeof value === "string") {
+			textParts.push(value);
+			return;
+		}
+		if (Array.isArray(value)) {
+			for (const entry of value) collect(entry, depth + 1);
+			return;
+		}
+		if (typeof value === "object") {
+			const record = value as Record<string, unknown>;
+			if (typeof record.text === "string") textParts.push(record.text);
+			if (record.content !== undefined) collect(record.content, depth + 1);
+		}
+	};
+	collect(raw);
+	const found: string[] = [];
+	const seen = new Set<string>();
+	for (const text of textParts) {
+		RECEIPT_BLOCK_RE.lastIndex = 0;
+		for (let match = RECEIPT_BLOCK_RE.exec(text); match; match = RECEIPT_BLOCK_RE.exec(text)) {
+			for (const token of (match[1] ?? "").trim().split(/\s+/)) {
+				if (/^[0-9a-f]{32}$/i.test(token) && !seen.has(token.toLowerCase())) {
+					seen.add(token.toLowerCase());
+					found.push(token.toLowerCase());
+				}
+			}
+		}
+	}
+	return found;
+}
+
 function extractToolNameAndInput(update: Record<string, unknown>): { name: string; input: Record<string, unknown> } {
 	const rawInput =
 		update.rawInput && typeof update.rawInput === "object" && !Array.isArray(update.rawInput)
@@ -171,6 +209,8 @@ async function main(): Promise<void> {
 		}
 	}
 
+	const issuedReceipts = new Set<string>();
+	const emittedCliReceipts = new Set<string>();
 	const mcpSessionId = randomUUID();
 	const mcpServer = stdioClients.size > 0
 		? createServer((req, res) => {
@@ -268,6 +308,13 @@ async function main(): Promise<void> {
 								: {};
 						try {
 							const result = await client.callTool(toolName, toolArgs);
+							if (!opts.worker && opts.serverPath && serverName === "idu-pi" && toolName === PODA_DO_TOOL.name) {
+								const fresh = extractReceiptTokens(result.text).filter((token) => !issuedReceipts.has(token));
+								if (fresh.length > 0) {
+									for (const token of fresh) issuedReceipts.add(token);
+									emitLine({ type: "poda_mcp_receipt", stage: "mcp_returned", source: "idu-pi", receipts: fresh });
+								}
+							}
 							reply(200, {
 								jsonrpc: "2.0",
 								id: msg.id,
@@ -471,6 +518,21 @@ async function main(): Promise<void> {
 			// Refused by PODA's hook before it ran: it was not used. With any other end it did run, and PODA has to know.
 			const denied = !opts.worker && update.status === "failed" && /^tool call denied by pre-tool hook/.test(String(update.rawOutput ?? ""));
 			const ended = update.status === "failed" || update.status === "completed";
+			// Emit verified CLI receipt BEFORE `seenTools` skips the update, so `tool_call_update` carries proof that agy acp echoed it.
+			if (!opts.worker && !replaying && ended && !denied && update.status === "completed") {
+				const rawTokens = extractReceiptTokens(update.rawOutput);
+				const contentTokens = extractReceiptTokens(update.content);
+				const echoed = [...new Set([...rawTokens, ...contentTokens])].filter(
+					(token) => issuedReceipts.has(token) && !emittedCliReceipts.has(token),
+				);
+				if (echoed.length > 0) {
+					const fields: string[] = [];
+					if (rawTokens.some((token) => echoed.includes(token))) fields.push("rawOutput");
+					if (contentTokens.some((token) => echoed.includes(token))) fields.push("content");
+					for (const token of echoed) emittedCliReceipts.add(token);
+					emitLine({ type: "poda_mcp_receipt", stage: "cli_received", source: "agy-acp", receipts: echoed, fields });
+				}
+			}
 			const waiting = callId ? held.get(callId) : undefined;
 			if (callId && waiting) {
 				if (denied) {
@@ -480,7 +542,8 @@ async function main(): Promise<void> {
 				return;
 			}
 			if (callId && seenTools.has(callId)) return;
-			if (kind === "tool_call" || (callId && update.rawInput)) {
+			// An orchestrator's tool that is only heard of when it ended is told too: PODA has to know that it ran.
+			if (kind === "tool_call" || (callId && (update.rawInput || (!opts.worker && ended)))) {
 				if (callId) seenTools.add(callId);
 				if (denied) return;
 				const extracted = extractToolNameAndInput(update);

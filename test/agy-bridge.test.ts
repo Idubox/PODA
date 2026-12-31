@@ -143,6 +143,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		update({ sessionUpdate: "tool_call_update", toolCallId: "2", name: "run_command", status: "failed", rawInput: {}, rawOutput: "exit status 1" });
 		update({ sessionUpdate: "tool_call_update", toolCallId: "3", name: "write_file", status: "failed", rawInput: {}, rawOutput: "tool call denied by pre-tool hook: use idu_do" });
 		update({ sessionUpdate: "tool_call", toolCallId: "4", name: "write_file", status: "completed", rawInput: {} });
+		update({ sessionUpdate: "tool_call_update", toolCallId: "6", name: "search_web", status: "completed" });
 		update({ sessionUpdate: "tool_call", toolCallId: "5", name: "edit_file", status: "in_progress", rawInput: {} });
 		update({ sessionUpdate: "agent_message_chunk", content: { text: "done" } });
 	}
@@ -158,8 +159,8 @@ test("antigravity: an orchestrator's own tool that PODA refused is not told as u
 	const terminal = join(process.cwd(), "dist", "src", "poda", "terminal");
 	const done = spawnSync(process.execPath, [join(terminal, "agy-acp-bridge.js"), "--agy", fake, "--cwd", dir, "--server", join(terminal, "delegate-server.js"), "--prompt", "cuenta"], { encoding: "utf8", timeout: 20_000, windowsHide: true, env: { ...process.env, PODA_AGY_POLICY: JSON.stringify({ PODA_DO_CWD: dir }) } });
 	const used = done.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line)).flatMap((record) => record.message?.content ?? []).filter((block) => block.type === "tool_use").map((block) => block.name);
-	// Announced only once it was refused: never told. Announced already ended, or still open when the turn ends: told.
-	assert.deepEqual(used, ["run_command", "write_file", "edit_file"]);
+	// Announced only once it was refused: never told. Announced already ended, heard of only at its end, or still open when the turn ends: told.
+	assert.deepEqual(used, ["run_command", "write_file", "search_web", "edit_file"]);
 	assert.ok(done.stdout.lastIndexOf('"tool_use"') < done.stdout.indexOf('"result":"done"'), "before the result");
 	assert.match(done.stdout, /"result":"done"/);
 });

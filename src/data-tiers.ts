@@ -162,12 +162,16 @@ export interface DataFloor {
  * or machine, so the floor is `normal`; `libre` needs an isolated container,
  * which idu-pi does not have yet.
  */
-export function detectDataFloor(input: { task: string; contextFiles?: string[]; sessionTier?: DataTier }): DataFloor {
+export const CONVERSATION_FLOOR_REASON = "algo que dijiste en esta conversación pide el nivel crítico";
+
+export function detectDataFloor(input: { task: string; contextFiles?: string[]; sessionTier?: DataTier; dataFloor?: DataTier }): DataFloor {
 	const text = input.task.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 	const word = CRITICAL_TEXT_RE.exec(text)?.[0].trim();
 	if (word) return { tier: "critico", reason: `la tarea menciona "${word}"` };
 	const file = input.contextFiles?.map((f) => basename(f.replace(/\\/g, "/"))).find((f) => CRITICAL_FILE_RE.test(f.toLowerCase()));
 	if (file) return { tier: "critico", reason: `el archivo "${file}" puede contener claves` };
 	if (input.sessionTier === "critico") return { tier: "critico", reason: "la sesión que se retoma ya era crítica" };
+	// Something said earlier in the conversation raises the floor, never lowers it.
+	if (input.dataFloor === "critico") return { tier: "critico", reason: CONVERSATION_FLOOR_REASON };
 	return { tier: "normal", reason: "usa tu proyecto o tu computador" };
 }

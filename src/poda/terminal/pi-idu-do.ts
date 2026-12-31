@@ -17,7 +17,10 @@ import { callDelegateTool, markAnswerDelivered, namedSlotsFromEnv, PODA_DO_TOOL,
 import { filePodaProjectMemory } from "./project-memory.js";
 import { pricedLedger } from "./costs.js";
 import { filePodaDelegationLedger } from "./delegations.js";
+import { filePodaReadSizes } from "./read-sizes.js";
 import { takeUserInbox } from "./user-inbox.js";
+import { filePodaTaskStore } from "./task-recovery.js";
+import { podaCorePort } from "../core/index.js";
 
 export const PODA_INVENTORY_ENTRY = "poda-inventory";
 export const PODA_VIOLATION_ENTRY = "poda-violation";
@@ -119,6 +122,10 @@ function declaredTools(payload: unknown): unknown[] {
 	if (!isRecord(payload)) return [];
 	// Whatever cannot be read counts as a tool that is not idu_do, so the request is refused rather than let through.
 	const unknown = { name: "?" };
+	if (payload.contents !== undefined) {
+		if (requestShape(payload) !== "google" || !isRecord(payload.config)) return [unknown];
+		return payload.config.tools === undefined ? [] : flattenGoogleTools(payload.config.tools);
+	}
 	const declared: unknown[] = Array.isArray(payload.tools) ? [...payload.tools] : payload.tools === undefined ? [] : [unknown];
 	// The older OpenAI field for functions reaches the model too: PODA's requests never carry it.
 	if (payload.functions !== undefined) declared.push(unknown);
@@ -140,7 +147,14 @@ function declaredTools(payload: unknown): unknown[] {
 /** The system prompt of a request, to tell whether something changed it between requests. */
 export function payloadSystem(payload: unknown): string {
 	if (!isRecord(payload)) return "";
-	const first = (list: unknown): unknown => (Array.isArray(list) ? list.filter((message) => isRecord(message) && ["system", "developer"].includes(roleOf(message))) : null);
+	if (requestShape(payload) === "google") {
+		const config = isRecord(payload.config) ? payload.config : {};
+		return JSON.stringify([config.systemInstruction ?? null]);
+	}
+	const first = (list: unknown): unknown =>
+		Array.isArray(list)
+			? list.filter((message) => isRecord(message) && ["system", "developer"].includes(roleOf(message)) && !isAnthropicModelUpdate(message) && !isAnthropicEffortUpdate(message))
+			: null;
 	return JSON.stringify([payload.system ?? null, payload.instructions ?? null, first(payload.messages), first(payload.input)]);
 }
 
@@ -178,7 +192,27 @@ interface Message {
 const roleOf = (item: Record<string, unknown>): string => (typeof item.role === "string" ? item.role : typeof item.type === "string" ? item.type : "?");
 
 /** Provider shapes Pi speaks through this extension. Anything else is refused instead of guessed. */
-type RequestShape = "chat" | "responses" | "anthropic";
+type RequestShape = "chat" | "responses" | "anthropic" | "google";
+
+/** Claude Code's OAuth identity block: Pi always puts it before the real system prompt. */
+const CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude.";
+/** As Pi writes it, with a name of a few words, an id and a provider: any other text in that line would be an instruction that nobody checked. */
+const MODEL_LINE = "<model>\\nYou are powered by the model (?:[\\w.:/+@()\\[\\]-]{1,60} ){1,8}\\(id: [\\w.:/+@\\[\\]-]{1,120}, provider: [\\w.-]{1,40}\\)\\.\\n</model>";
+const MODEL_SECTION = new RegExp(MODEL_LINE);
+const MODEL_UPDATE_HEAD = 'Updated system prompt section "model":\n\n';
+const EFFORT_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const COMPACTION_SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
+const GOOGLE_CONFIG_KEYS = new Set(["maxOutputTokens", "systemInstruction", "tools", "automaticContinuation", "abortSignal"]);
+const GOOGLE_TOOL_GROUP_KEYS = new Set(["functionDeclarations"]);
+const GOOGLE_DECLARATION_KEYS = new Set(["name", "description", "parametersJsonSchema"]);
+const GOOGLE_CONTENT_KEYS = new Set(["role", "parts"]);
+const GOOGLE_TEXT_PART_KEYS = new Set(["text"]);
+const GOOGLE_CALL_PART_KEYS = new Set(["functionCall"]);
+const GOOGLE_CALL_KEYS = new Set(["name", "args", "id"]);
+const GOOGLE_RESPONSE_PART_KEYS = new Set(["functionResponse"]);
+const GOOGLE_RESPONSE_KEYS = new Set(["name", "response", "id"]);
+const GOOGLE_RESPONSE_BODY_KEYS = new Set(["output", "error"]);
 
 /**
  * Top-level fields measured from Pi's request builders for each provider shape. The request may carry these and nothing else:
@@ -200,7 +234,8 @@ const TOP_LEVEL_FIELDS: Record<RequestShape, ReadonlySet<string>> = {
 	anthropic: new Set([
 		"model", "messages", "max_tokens", "stream", "system", "temperature", "tools", "tool_choice", "thinking",
 		"metadata", "betas", "output_config", "fallbacks"
-	])
+	]),
+	google: new Set(["model", "contents", "config"])
 };
 
 const ROLE_WORDS = new Set(["system", "developer", "assistant", "user", "tool", "function_call", "function_call_output", "reasoning"]);
@@ -208,6 +243,115 @@ const ROLE_WORDS = new Set(["system", "developer", "assistant", "user", "tool", 
 function hasOnlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
 	return Object.keys(value).every((key) => allowed.has(key));
 }
+
+/** The model section Pi writes into its system prompt. A model change may update only this section. */
+function modelSectionsOf(text: string): string[] {
+	return text.match(new RegExp(MODEL_LINE, "g")) ?? [];
+}
+
+function sameExceptModelSection(left: string, right: string): boolean {
+	if (left === right) return true;
+	if (modelSectionsOf(left).length !== 1 || modelSectionsOf(right).length !== 1) return false;
+	return left.replace(MODEL_SECTION, "<model/>") === right.replace(MODEL_SECTION, "<model/>");
+}
+
+/** The system fingerprint is JSON text; compare it after replacing the single model section in each string. */
+function systemChangedOnlyModelSection(left: string, right: string): boolean {
+	if (left === right) return true;
+	const scrub = (value: unknown): { readonly value: unknown; readonly count: number } => {
+		if (typeof value === "string") return { value: value.replace(new RegExp(MODEL_LINE, "g"), "<model/>"), count: modelSectionsOf(value).length };
+		if (Array.isArray(value)) {
+			let count = 0;
+			const out = value.map((entry) => {
+				const one = scrub(entry);
+				count += one.count;
+				return one.value;
+			});
+			return { value: out, count };
+		}
+		if (isRecord(value)) {
+			let count = 0;
+			const out: Record<string, unknown> = {};
+			for (const [key, entry] of Object.entries(value)) {
+				const one = scrub(entry);
+				count += one.count;
+				out[key] = one.value;
+			}
+			return { value: out, count };
+		}
+		return { value, count: 0 };
+	};
+	try {
+		const a = scrub(JSON.parse(left));
+		const b = scrub(JSON.parse(right));
+		return a.count === 1 && b.count === 1 && JSON.stringify(a.value) === JSON.stringify(b.value);
+	} catch {
+		return false;
+	}
+}
+
+/** The tools Pi sends to Google live under config.tools[].functionDeclarations, with parametersJsonSchema. */
+function flattenGoogleTools(tools: unknown): unknown[] {
+	const unknown = { name: "?" };
+	const declared: unknown[] = [];
+	if (!Array.isArray(tools)) return [unknown];
+	for (const group of tools) {
+		if (!isRecord(group) || !hasOnlyKeys(group, GOOGLE_TOOL_GROUP_KEYS) || !Array.isArray(group.functionDeclarations)) {
+			declared.push(unknown);
+			continue;
+		}
+		for (const declaration of group.functionDeclarations) {
+			if (
+				!isRecord(declaration) ||
+				!hasOnlyKeys(declaration, GOOGLE_DECLARATION_KEYS) ||
+				typeof declaration.name !== "string" ||
+				(declaration.description !== undefined && typeof declaration.description !== "string") ||
+				(declaration.parametersJsonSchema !== undefined && !isRecord(declaration.parametersJsonSchema))
+			) {
+				declared.push(unknown);
+				continue;
+			}
+			// Shape it like a chat tool so every check reads it the same way.
+			declared.push({ type: "function", name: declaration.name, description: declaration.description, parameters: declaration.parametersJsonSchema });
+		}
+	}
+	return declared;
+}
+
+/** The config of a Google request: only the fields measured from Pi, with no hidden text. */
+function validGoogleConfig(config: unknown): config is Record<string, unknown> {
+	if (!isRecord(config) || !hasOnlyKeys(config, GOOGLE_CONFIG_KEYS)) return false;
+	if (config.maxOutputTokens !== undefined && typeof config.maxOutputTokens !== "number") return false;
+	if (config.systemInstruction !== undefined && typeof config.systemInstruction !== "string") return false;
+	if (config.automaticContinuation !== undefined && typeof config.automaticContinuation !== "boolean") return false;
+	// Pi puts its AbortSignal here; in JSON tests it is {}. Anything with fields could carry text.
+	if (config.abortSignal !== undefined && !(isRecord(config.abortSignal) && Object.keys(config.abortSignal).length === 0)) return false;
+	if (config.tools !== undefined && flattenGoogleTools(config.tools).some((tool) => toolName(tool) === "?")) return false;
+	return true;
+}
+
+/** Pi's mid-conversation Anthropic system messages: a model section update and an effort marker, as measured. */
+function anthropicModelUpdateSection(item: Record<string, unknown>): string | null {
+	if (item.role !== "system" || !hasOnlyKeys(item, new Set(["role", "content"])) || !Array.isArray(item.content) || item.content.length !== 1) return null;
+	const block = item.content[0];
+	if (!isRecord(block)) return null;
+	const text = plainTextBlock(block, ["text"]);
+	if (text === null || !text.startsWith(MODEL_UPDATE_HEAD)) return null;
+	const section = text.slice(MODEL_UPDATE_HEAD.length);
+	return modelSectionsOf(section).length === 1 && modelSectionsOf(section)[0] === section ? section : null;
+}
+
+const isAnthropicModelUpdate = (item: Record<string, unknown>): boolean => anthropicModelUpdateSection(item) !== null;
+
+const isAnthropicEffortUpdate = (item: Record<string, unknown>): boolean =>
+	item.role === "system" &&
+	hasOnlyKeys(item, new Set(["role", "content", "output_config"])) &&
+	Array.isArray(item.content) &&
+	item.content.length === 0 &&
+	isRecord(item.output_config) &&
+	hasOnlyKeys(item.output_config, new Set(["effort"])) &&
+	typeof item.output_config.effort === "string" &&
+	EFFORT_LEVELS.has(item.output_config.effort);
 
 const MAX_SETTING_WORD = 120;
 const MAX_SETTING_PARTS = 80;
@@ -486,6 +630,10 @@ function responsesOutputText(value: unknown): string | null {
 }
 
 function requestShape(payload: Record<string, unknown>): RequestShape | null {
+	if (payload.contents !== undefined) {
+		if (payload.messages !== undefined || payload.input !== undefined) return null;
+		return Array.isArray(payload.contents) ? "google" : null;
+	}
 	if (payload.messages !== undefined && !Array.isArray(payload.messages)) return null;
 	if (payload.input !== undefined && !Array.isArray(payload.input)) return null;
 	if (Array.isArray(payload.messages) && Array.isArray(payload.input)) return null;
@@ -496,6 +644,71 @@ function requestShape(payload: Record<string, unknown>): RequestShape | null {
 	return anthropicBlocks ? "anthropic" : "chat";
 }
 
+/** Contents of a measured Google request: user text, model text/functionCall, and idu_do functionResponse. */
+function googleMessages(list: unknown[]): Message[] | null {
+	const messages: Message[] = [];
+	for (const item of list) {
+		if (!isRecord(item) || !hasOnlyKeys(item, GOOGLE_CONTENT_KEYS) || (item.role !== "user" && item.role !== "model") || !Array.isArray(item.parts) || item.parts.length === 0) return null;
+		const parts = item.parts;
+		if (!parts.every(isRecord)) return null;
+		if (item.role === "user") {
+			const responses = parts.filter((part) => part.functionResponse !== undefined);
+			if (responses.length > 0) {
+				if (responses.length !== parts.length) return null;
+				for (const part of parts) {
+					if (!hasOnlyKeys(part, GOOGLE_RESPONSE_PART_KEYS) || !isRecord(part.functionResponse)) return null;
+					const response = part.functionResponse;
+					if (
+						!hasOnlyKeys(response, GOOGLE_RESPONSE_KEYS) ||
+						response.name !== "idu_do" ||
+						(response.id !== undefined && typeof response.id !== "string") ||
+						!isRecord(response.response) ||
+						!hasOnlyKeys(response.response, GOOGLE_RESPONSE_BODY_KEYS)
+					) return null;
+					const keys = Object.keys(response.response);
+					if (keys.length !== 1 || typeof response.response[keys[0]!] !== "string") return null;
+				}
+				messages.push({ role: "user", shape: "google", text: "", onlyText: false, onlyToolResults: true, raw: JSON.stringify(item), item });
+			} else {
+				let text = "";
+				for (const part of parts) {
+					if (!hasOnlyKeys(part, GOOGLE_TEXT_PART_KEYS) || typeof part.text !== "string") return null;
+					text += part.text;
+				}
+				messages.push({ role: "user", shape: "google", text, onlyText: true, onlyToolResults: false, raw: JSON.stringify(item), item });
+			}
+		} else {
+			let text = "";
+			let hasCall = false;
+			for (const part of parts) {
+				if (part.functionCall !== undefined) {
+					if (!hasOnlyKeys(part, GOOGLE_CALL_PART_KEYS) || !isRecord(part.functionCall)) return null;
+					const call = part.functionCall;
+					if (!hasOnlyKeys(call, GOOGLE_CALL_KEYS) || typeof call.name !== "string" || !isRecord(call.args) || (call.id !== undefined && typeof call.id !== "string")) return null;
+					hasCall = true;
+				} else {
+					if (!hasOnlyKeys(part, GOOGLE_TEXT_PART_KEYS) || typeof part.text !== "string") return null;
+					text += part.text;
+				}
+			}
+			messages.push({ role: "assistant", shape: "google", text, onlyText: !hasCall, onlyToolResults: false, raw: JSON.stringify(item), item });
+		}
+	}
+	return messages;
+}
+
+const compactionSummaryOf = (message: Message): string => message.text.slice(COMPACTION_SUMMARY_PREFIX.length, -COMPACTION_SUMMARY_SUFFIX.length).trim();
+
+/** Pi's compaction summary: a user message with exactly one text block inside the fixed envelope. */
+function isCompactionSummaryMessage(message: Message): boolean {
+	if (message.role !== "user" || !message.onlyText || message.onlyToolResults) return false;
+	if (!message.text.startsWith(COMPACTION_SUMMARY_PREFIX) || !message.text.endsWith(COMPACTION_SUMMARY_SUFFIX)) return false;
+	const body = message.text.slice(COMPACTION_SUMMARY_PREFIX.length, -COMPACTION_SUMMARY_SUFFIX.length);
+	if (!body.trim()) return false;
+	const content = message.item.content;
+	return Array.isArray(content) && content.length === 1;
+}
+
 /**
  * The conversation of a request, whatever its known shape. Null when the shape or any field, message or block is outside the
  * allowlist measured from Pi's requests: then the request is refused instead of letting an unread field reach the model.
@@ -504,6 +717,10 @@ export function payloadMessages(payload: unknown): Message[] | null {
 	if (!isRecord(payload)) return null;
 	const shape = requestShape(payload);
 	if (!shape || !hasOnlyKeys(payload, TOP_LEVEL_FIELDS[shape]) || !plainSettings(payload)) return null;
+	if (shape === "google") {
+		if (typeof payload.model !== "string" || !validGoogleConfig(payload.config) || !Array.isArray(payload.contents)) return null;
+		return googleMessages(payload.contents);
+	}
 	const list = shape === "responses" ? payload.input : payload.messages;
 	if (!Array.isArray(list)) return null;
 	const messages: Message[] = [];
@@ -514,6 +731,7 @@ export function payloadMessages(payload: unknown): Message[] | null {
 			continue;
 		}
 		if (shape === "responses" && isEffortItem(item)) continue;
+		if (shape === "anthropic" && (isAnthropicModelUpdate(item) || isAnthropicEffortUpdate(item))) continue;
 		const role = roleOf(item);
 		if (!typeMatchesRole(item, role)) return null;
 		if (role === "system" || role === "developer") {
@@ -610,19 +828,30 @@ export function textOf(content: unknown): string {
 /** The system prompt of a request when there is exactly one: null when there is none or more than one. */
 export function singleSystem(payload: unknown): string | null {
 	if (!isRecord(payload)) return null;
+	if (payload.contents !== undefined) {
+		if (requestShape(payload) !== "google" || !hasOnlyKeys(payload, TOP_LEVEL_FIELDS.google) || !validGoogleConfig(payload.config)) return null;
+		return typeof payload.config.systemInstruction === "string" ? payload.config.systemInstruction : null;
+	}
 	const found: string[] = [];
 	// A system text in a shape this check cannot read whole, or in a field of another provider, is a second one it did not see.
 	if (payload.systemInstruction !== undefined || payload.system_instruction !== undefined) return null;
 	if (typeof payload.system === "string") found.push(payload.system);
-	else if (Array.isArray(payload.system) && onlyTextBlocks(payload.system)) found.push(textOf(payload.system));
-	else if (payload.system !== undefined) return null;
+	else if (Array.isArray(payload.system) && onlyTextBlocks(payload.system)) {
+		const blocks = payload.system;
+		// Claude Code OAuth puts its fixed identity block first, then the system prompt Pi built.
+		if (blocks.length === 2 && isRecord(blocks[0]) && blocks[0].text === CLAUDE_CODE_SYSTEM && isRecord(blocks[1]) && typeof blocks[1].text === "string") found.push(blocks[1].text);
+		else if (blocks.length <= 1) found.push(textOf(blocks));
+		else return null;
+	} else if (payload.system !== undefined) return null;
 	if (typeof payload.instructions === "string") found.push(payload.instructions);
 	else if (payload.instructions !== undefined && payload.instructions !== null) return null;
+	const shape = requestShape(payload);
 	for (const list of [payload.messages, payload.input]) {
 		if (!Array.isArray(list)) continue;
 		// Only an item that is exactly Pi's declaration of tools is not a system text: anything else that calls itself one is read.
 		for (const message of list) {
 			if (!isRecord(message) || (isToolsItem(message) && toolsOfItem(message) !== null)) continue;
+			if (shape === "anthropic" && (isAnthropicModelUpdate(message) || isAnthropicEffortUpdate(message))) continue;
 			const role = roleOf(message);
 			if (role !== "system" && role !== "developer") continue;
 			// A system message says its role, perhaps a type that agrees with it, and its text: any other field could say more.
@@ -691,20 +920,31 @@ function callsOf(item: Record<string, unknown>): Call[] {
 	if (Array.isArray(item.content)) {
 		for (const block of item.content.filter(isRecord)) if (block.type === "tool_use") calls.push({ id: String(block.id ?? ""), name: String(block.name ?? ""), args: canonical(block.input ?? {}) });
 	}
+	if (Array.isArray(item.parts)) {
+		for (const part of item.parts.filter(isRecord)) {
+			const call = part.functionCall;
+			if (isRecord(call)) calls.push({ id: String(call.id ?? ""), name: String(call.name ?? ""), args: canonical(call.args ?? {}) });
+		}
+	}
 	return calls;
 }
 
 /** Pi keeps the two ids of a responses call as `call|item`, and sends the first as the id of the call and of its result. */
 const sameId = (known: string, sent: string): boolean => known === sent || (known.includes("|") && known.slice(0, known.indexOf("|")) === sent);
 
-/** `a` is what Pi produced, `b` what the request says. */
-const sameCalls = (a: readonly Call[], b: readonly Call[]): boolean => a.length === b.length && a.every((call, index) => sameId(call.id, b[index]!.id) && call.name === b[index]!.name && call.args === b[index]!.args);
+/** `a` is what Pi produced, `b` what the request says. Google may omit the call id when the model does not use one. */
+const sameCalls = (a: readonly Call[], b: readonly Call[], allowMissingId = false): boolean =>
+	a.length === b.length &&
+	a.every((call, index) => {
+		const sent = b[index]!;
+		return (allowMissingId && sent.id === "" ? true : sameId(call.id, sent.id)) && call.name === sent.name && call.args === sent.args;
+	});
 
 /**
  * Takes from `produced` what the added messages of a request use, and says what could not be matched. All or nothing: a refused
  * request takes nothing, so a correct retry still finds its evidence.
  */
-export function matchAdded(produced: Produced, added: readonly Message[]): string | null {
+export function matchAdded(produced: Produced, added: readonly Message[], options: { readonly compaction?: boolean } = {}): string | null {
 	const left: Produced = { answers: [...produced.answers], results: [...produced.results], calls: [...produced.calls], thinking: produced.thinking };
 	const thinkingTexts = produced.answers.filter((answer) => answer.thinking).map((answer) => answer.thinkingText ?? "");
 	const take = <T>(list: T[], test: (item: T) => boolean): boolean => {
@@ -723,26 +963,43 @@ export function matchAdded(produced: Produced, added: readonly Message[]): strin
 		const item = message.item;
 		if (message.role === "assistant") {
 			const calls = callsOf(item);
-			const text = Array.isArray(item.content) ? item.content.filter(isRecord).filter((block) => block.type === "text" || block.type === "output_text").map((block) => String(block.text ?? "")).join("") : textOf(item.content);
+			const text = message.shape === "google"
+				? message.text
+				: Array.isArray(item.content) ? item.content.filter(isRecord).filter((block) => block.type === "text" || block.type === "output_text").map((block) => String(block.text ?? "")).join("") : textOf(item.content);
 			// A responses assistant message is text alone: its calls travel as separate function_call items, already matched by their own checks.
 			const textOnlyMessage = message.shape === "responses";
-			const at = left.answers.findIndex((answer) => answer.text === text && (textOnlyMessage || sameCalls(answer.calls, calls)));
+			const google = message.shape === "google";
+			const at = left.answers.findIndex((answer) => {
+				// After compaction Pi may send only the answer text of a split turn, without the calls that produced its tool result.
+				const callsMatch = options.compaction === true && calls.length === 0 ? true : sameCalls(answer.calls, calls, google);
+				return answer.text === text && (textOnlyMessage || callsMatch);
+			});
 			if (at < 0) return "una respuesta del modelo que Pi no produjo";
 			const answer = left.answers.splice(at, 1)[0]!;
 			if (answer.thinking) {
 				takeThinking(answer.thinkingText ?? "");
 				if (left.thinking > 0) left.thinking -= 1;
 			}
-			if (!textOnlyMessage) for (const call of calls) take(left.calls, (known) => sameId(known.id, call.id));
+			if (!textOnlyMessage) for (const call of calls) take(left.calls, (known) => (google && call.id === "" ? true : sameId(known.id, call.id)) && known.name === call.name && known.args === call.args);
 		} else if (message.role === "tool" || message.role === "function_call_output") {
 			const id = String(item.tool_call_id ?? item.call_id ?? "");
 			if (!take(left.results, (result) => sameId(result.id, id) && result.text === message.text)) return "un resultado de herramienta que Pi no produjo";
 		} else if (message.role === "user" && message.onlyToolResults) {
-			// Several results grouped in one message: each is matched on its own.
-			for (const block of (item.content as unknown[]).filter(isRecord)) {
-				const id = String(block.tool_use_id ?? "");
-				const text = textOf(block.content);
-				if (!take(left.results, (result) => sameId(result.id, id) && result.text === text)) return "un resultado de herramienta que Pi no produjo";
+			if (message.shape === "google") {
+				for (const part of (Array.isArray(item.parts) ? item.parts : []).filter(isRecord)) {
+					const response = isRecord(part.functionResponse) ? part.functionResponse : null;
+					if (!response || !isRecord(response.response)) return "un resultado de herramienta que Pi no produjo";
+					const text = typeof response.response.output === "string" ? response.response.output : typeof response.response.error === "string" ? response.response.error : "";
+					const id = typeof response.id === "string" ? response.id : "";
+					if (!take(left.results, (result) => result.text === text && (id === "" || sameId(result.id, id)))) return "un resultado de herramienta que Pi no produjo";
+				}
+			} else {
+				// Several results grouped in one message: each is matched on its own.
+				for (const block of (item.content as unknown[]).filter(isRecord)) {
+					const id = String(block.tool_use_id ?? "");
+					const text = textOf(block.content);
+					if (!take(left.results, (result) => sameId(result.id, id) && result.text === text)) return "un resultado de herramienta que Pi no produjo";
+				}
 			}
 		} else if (message.role === "function_call") {
 			const call = { id: String(item.call_id ?? item.id ?? ""), name: String(item.name ?? ""), args: canonical(item.arguments ?? {}) };
@@ -783,10 +1040,13 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 	const manos = env.PODA_DO_MANOS === "1";
 	delete env.PODA_DO_SOURCES;
 	delete env.PODA_DO_MANOS;
+	const taskId = env.PODA_DO_TASK_ID?.trim() || undefined;
+	delete env.PODA_DO_TASK_ID;
 	const expectedPrompt = env.PODA_PROMPT_SHA256 ?? "";
 	const resumed = env.PODA_RESUMED === "1";
+	const taskStore = filePodaTaskStore(env.PODA_DO_CWD || process.cwd());
 	const options: DelegateToolOptions = {
-		port,
+		port: podaCorePort(port, taskId ? { id: taskId, workingDir: env.PODA_DO_CWD || process.cwd() } : undefined),
 		workingDir: env.PODA_DO_CWD || process.cwd(),
 		clean: env.PODA_DO_CLEAN !== "0",
 		parent: `poda-terminal:${env.PODA_TERMINAL_ID ?? "unknown"}:${env.PODA_TURN_ID ?? "unknown"}`,
@@ -796,6 +1056,7 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 		closed: { value: false },
 		started: { count: 0 },
 		conversation: podaConversationName(env),
+		...(env.PODA_ORCH_CLI ? { cli: env.PODA_ORCH_CLI } : {}),
 		memory: { recent: () => filePodaProjectMemory(env.PODA_DO_CWD || process.cwd()).recent?.() ?? [], current: { cli: env.PODA_ORCH_CLI, id: env.PODA_ORCH_SESSION } },
 		recalled: { at: null as number | null, needs: new Map<string, number>() },
 		busy: new Map<string, number>(),
@@ -806,9 +1067,12 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 		predictionHits: new Set(),
 		armarioTurn: {},
 		ledger: pricedLedger(filePodaDelegationLedger()),
+		reads: filePodaReadSizes(),
 		namedSlots: namedSlotsFromEnv(env),
 		sources,
 		manos,
+		...(taskId ? { taskId } : {}),
+		taskStore,
 		...(inbox ? { inbox } : {}),
 	};
 	const doDescription = podaDoTool({ workingDir: options.workingDir }).description;
@@ -846,35 +1110,70 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 		if (isRecord(event.message)) recordProduced(produced, event.message);
 		return undefined;
 	});
+	/**
+	 * The summaries that Pi says it made, when it says so: then the one of the request has to be one of them. A version that does not
+	 * say it leaves only the envelope to check, and what its summary tells is not known to be Pi's.
+	 */
+	const summaries: string[] = [];
+	pi.on("session_compact", (event) => {
+		const entry = isRecord(event.compactionEntry) ? event.compactionEntry : null;
+		if (entry && typeof entry.summary === "string") summaries.push(entry.summary.trim());
+		return undefined;
+	});
 	let firstSystem: string | null = null;
 	let previous: Message[] | null = null;
 	pi.on("before_provider_request", (event, ctx) => {
 		const tools = payloadToolNames(event.payload);
 		const system = payloadSystem(event.payload);
 		const messages = payloadMessages(event.payload);
+		const payloadModel = isRecord(event.payload) && typeof event.payload.model === "string" ? event.payload.model : null;
+		const builtModel = builtSystem !== null && payloadModel !== null && (modelSectionsOf(builtSystem)[0] ?? "").includes(payloadModel);
 		let problem: string | null = runProblem;
 		if (!problem && (tools.length !== 1 || tools[0] !== "idu_do")) problem = `herramientas: ${tools.join(", ") || "ninguna"}`;
 		if (!problem && !messages) problem = "no reconozco la forma de la petición";
 		if (!problem && payloadToolDeclaration(event.payload, "idu_do") !== doDeclaration) problem = "idu_do no llega como PODA lo declaró (su descripción o sus parámetros cambiaron)";
-		// One system prompt, and it is the one that Pi built: nothing added beside it, nothing changed in it.
+		// One system prompt, and it is the one that Pi built: nothing added beside it, nothing changed in it. A model change may
+		// leave the old model section while Pi sends the new one in a later system update.
 		const single = singleSystem(event.payload);
-		if (!problem && (single === null || builtSystem === null || single !== builtSystem)) problem = single === null ? "la petición no trae un único prompt de sistema" : "el prompt del sistema no es el que construyó Pi";
+		const sameSystem = single !== null && builtSystem !== null && (single === builtSystem || (sameExceptModelSection(single, builtSystem) && builtModel));
+		if (!problem && !sameSystem) problem = single === null ? "la petición no trae un único prompt de sistema" : "el prompt del sistema no es el que construyó Pi";
+		if (!problem && messages) {
+			if (isRecord(event.payload) && requestShape(event.payload) === "anthropic" && Array.isArray(event.payload.messages)) {
+				const expected = builtSystem !== null ? modelSectionsOf(builtSystem)[0] ?? null : null;
+				for (const item of event.payload.messages) {
+					if (!isRecord(item) || !isAnthropicModelUpdate(item)) continue;
+					const section = anthropicModelUpdateSection(item);
+					if (!section || !expected || section !== expected) {
+						problem = "el cambio de modelo no es el que construyó Pi";
+						break;
+					}
+				}
+			}
+		}
 		if (!problem && messages) {
 			if (previous === null) {
 				const last = messages.at(-1);
 				if (!last || last.role !== "user" || !last.onlyText || sha(last.text) !== expectedPrompt) problem = "el último mensaje no es el que envió PODA";
 				else if (!resumed && messages.length !== 1) problem = `la conversación nueva trae ${messages.length - 1} mensajes de más`;
 			} else {
-				const kept = previous.every((message, index) => messages[index]?.raw === message.raw);
-				const added = messages.slice(previous.length);
-				if (!kept) problem = "cambió la conversación anterior";
+				const before = previous;
+				const kept = before.every((message, index) => messages[index]?.raw === message.raw);
+				const added = messages.slice(before.length);
+				const divergence = messages.findIndex((message, index) => message.raw !== before[index]?.raw);
+				if (!kept && divergence >= 0 && isCompactionSummaryMessage(messages[divergence]!)) {
+					// Pi replaced the prefix with its compaction summary; only things produced in this run may follow it.
+					const rest = messages.slice(divergence + 1);
+					if (summaries.length > 0 && !summaries.includes(compactionSummaryOf(messages[divergence]!))) problem = "el resumen de la conversación no es el que hizo Pi";
+					else if (rest.some((message) => !ADDED_BY_THE_RUN.has(message.role) && !(message.role === "user" && message.onlyToolResults))) problem = "se añadió un mensaje que no es del modelo ni de idu_do";
+					else problem = matchAdded(produced, rest, { compaction: true });
+				} else if (!kept) problem = "cambió la conversación anterior";
 				else if (added.some((message) => !ADDED_BY_THE_RUN.has(message.role) && !(message.role === "user" && message.onlyToolResults))) problem = "se añadió un mensaje que no es del modelo ni de idu_do";
 				// Every added message must be something that Pi produced in this run, once: an answer by its text and its calls, a result by
 				// the id of its call and its text.
 				else problem = matchAdded(produced, added);
 			}
 		}
-		if (!problem && firstSystem !== null && system !== firstSystem) problem = "el prompt del sistema cambió durante la sesión";
+		if (!problem && firstSystem !== null && system !== firstSystem && !(systemChangedOnlyModelSection(system, firstSystem) && builtModel)) problem = "el prompt del sistema cambió durante la sesión";
 		const first = firstSystem === null;
 		if (first) firstSystem = system;
 		// A refused request is not a baseline: the next one is compared with the last request that was let through.

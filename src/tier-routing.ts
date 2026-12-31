@@ -20,8 +20,11 @@ export interface TierRouting {
  */
 export function routeFleetByTier(request: {
 	task: string;
-	profileName: string;
+	/** Empty or absent: no slot to check (a listing of the fleet). */
+	profileName?: string;
 	fleet?: string;
+	/** Minimum data tier already known from the conversation. Never lowers the task's floor. */
+	dataFloor?: DataTier;
 	workingDir?: string;
 	contextFiles?: string[];
 	/** Tier of the session being resumed, forked or extended; only read when some fleet is tiered. */
@@ -62,6 +65,7 @@ export function routeFleetByTier(request: {
 
 	const floor = detectDataFloor({ ...request, sessionTier: request.sessionTier?.() });
 	const slotRefusal = (resolution: EffectiveFleetResolution, tier: DataTier): string | null => {
+		if (!request.profileName) return null;
 		const slot = resolveDelegationSlot(resolution.config.profiles, request.profileName);
 		return slot ? tierModelRefusal(slot.profile, tier) : null;
 	};
@@ -70,7 +74,7 @@ export function routeFleetByTier(request: {
 	if (!belowFloor) {
 		const tier = higherTier(ownTier, floor.tier);
 		const refusal = slotRefusal(effective, tier);
-		if (refusal) throw refused(refusal, effective.fleetName, request.profileName);
+		if (refusal) throw refused(refusal, effective.fleetName, request.profileName ?? "");
 		return { effective, tier, reason: floor.reason };
 	}
 
@@ -101,12 +105,12 @@ export function routeFleetByTier(request: {
 	const raised = resolveEffectiveFleet({ fleet: target.name });
 	const tier = higherTier(target.tier, floor.tier);
 	const refusal = slotRefusal(raised, tier);
-	if (refusal) throw refused(refusal, raised.fleetName, request.profileName);
+	if (refusal) throw refused(refusal, raised.fleetName, request.profileName ?? "");
 	return { effective: raised, tier, reason: `${floor.reason}; flota "${effective.fleetName}" → "${raised.fleetName}"` };
 }
 
 /** The `critico` fleet this folder or any folder above it is pinned to. */
-function criticalPin(workingDir: string): string | undefined {
+export function criticalPin(workingDir: string): string | undefined {
 	for (let dir = resolve(workingDir); ; dir = dirname(dir)) {
 		const pinned = projectFleet(dir);
 		if (pinned) {

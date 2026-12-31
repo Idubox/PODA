@@ -50,10 +50,11 @@ function deps(dir: string, newHelp: string, releaseBody = "fixes"): PreviewDeps 
 	};
 }
 
-test("preview says compatible when every flag idu-pi uses is still documented, and records the lesson", async () => {
+test("preview says compatible when every flag idu-pi uses is still documented and it did a task here, and records the lesson", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "idu-preview-test-"));
 	try {
-		const d = deps(dir, OLD_HELP);
+		const started = { harness: "opencode", version: "2.5.0", sha: "s", contract: "c", at: "", tookMs: 1, checks: [{ id: "start", state: "ok", detail: "" }] } as CapabilityReport;
+		const d = { ...deps(dir, OLD_HELP), tryCli: async () => started };
 		const p = await previewUpdate(codexItem(), d);
 		assert.equal(p.verdict, "compatible", p.reason);
 		assert.equal(p.checked, 7);
@@ -93,11 +94,17 @@ test("preview asks for review when a flag disappears or a breaking change names 
 test("preview tries the new version whole: only what the installed one does better is news", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "idu-preview-test-"));
 	try {
-		const report = (failed: string[]): CapabilityReport =>
-			({ harness: "opencode", version: "1", sha: "s", contract: "c", at: "", tookMs: 1, checks: ["start", "tokens", "cost"].map((id) => ({ id, state: failed.includes(id) ? "failed" : "ok", detail: `about ${id}` })) }) as CapabilityReport;
+		const report = (failed: string[], version: string): CapabilityReport =>
+			({ harness: "opencode", version, sha: "s", contract: "c", at: "", tookMs: 1, checks: ["start", "tokens", "cost"].map((id) => ({ id, state: failed.includes(id) ? "failed" : "ok", detail: `about ${id}` })) }) as CapabilityReport;
 		const asked: string[] = [];
 		const preview = (candidate: string[], installed: string[]) =>
-			previewUpdate(codexItem(), { ...deps(dir, OLD_HELP), tryCli: async (_harness, _command, which) => { asked.push(which); return report(which === "candidate" ? candidate : installed); } });
+			previewUpdate(codexItem(), {
+				...deps(dir, OLD_HELP),
+				tryCli: async (_harness, _command, which) => {
+					asked.push(which);
+					return report(which === "candidate" ? candidate : installed, which === "candidate" ? "2.5.0" : "2.4.6");
+				},
+			});
 		const same = await preview(["cost"], ["cost"]);
 		assert.equal(same.verdict, "compatible");
 		assert.equal(same.tried, 3);
@@ -107,13 +114,14 @@ test("preview tries the new version whole: only what the installed one does bett
 		assert.doesNotMatch(worse.reason, /about cost/);
 		const repaired = await preview(["tokens"], ["start"]);
 		assert.equal(repaired.verdict, "review");
-		assert.match(repaired.reason, /it starts and the installed one does not, but it still fails: tokens/);
+		assert.match(repaired.reason, /la candidata falló, pero la instalada tampoco arranca, así que no hay base para comparar: tokens/);
 		asked.length = 0;
 		await preview([], []);
 		assert.deepEqual(asked, ["candidate"], "the installed one is not tried when nothing failed");
-		// Its install scripts are not run for the comparison: one that cannot start is judged by its help alone.
+		// Fixed: a candidate that cannot start is never compatible just because its install scripts were not run.
 		const cannotStart = await preview(["start"], []);
-		assert.deepEqual([cannotStart.verdict, cannotStart.tried], ["compatible", undefined]);
+		assert.deepEqual([cannotStart.verdict, cannotStart.tried], ["review", 3]);
+		assert.match(cannotStart.reason, /la candidata no arrancó aquí/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -122,31 +130,31 @@ test("preview tries the new version whole: only what the installed one does bett
 test("preview separates no regressions from the installed CLI working, and never calls a broken install compatible", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "idu-preview-test-"));
 	try {
-		const report = (failed: string[]): CapabilityReport =>
-			({ harness: "opencode", version: "1", sha: "s", contract: "c", at: "", tookMs: 1, checks: ["start", "tokens"].map((id) => ({ id, state: failed.includes(id) ? "failed" : "ok", detail: `about ${id}` })) }) as CapabilityReport;
+		const report = (failed: string[], version: string): CapabilityReport =>
+			({ harness: "opencode", version, sha: "s", contract: "c", at: "", tookMs: 1, checks: ["start", "tokens"].map((id) => ({ id, state: failed.includes(id) ? "failed" : "ok", detail: `about ${id}` })) }) as CapabilityReport;
 		const broken = { state: "not-operational" as const, reason: "it did not finish a task with PODA's flags (code 0)" };
 		const withCap = (candidate: string[], installed: string[]) =>
 			previewUpdate(codexItem(), {
 				...deps(dir, OLD_HELP),
 				installedCapability: () => broken,
-				tryCli: async (_harness, _command, which) => report(which === "candidate" ? candidate : installed),
+				tryCli: async (_harness, _command, which) => report(which === "candidate" ? candidate : installed, which === "candidate" ? "2.5.0" : "2.4.6"),
 			});
 		const cannotStart = await withCap(["start"], []);
 		assert.equal(cannotStart.verdict, "review", "both broken is not compatible");
 		assert.deepEqual(cannotStart.installedCapability, broken);
-		assert.match(cannotStart.reason, /the installed version is not operational \(it did not finish/);
-		assert.match(formatPreview(cannotStart), /installed: not operational \(it did not finish/);
+		assert.match(cannotStart.reason, /la versión instalada no es operativa \(it did not finish/);
+		assert.match(formatPreview(cannotStart), /instalada 2\.4\.6: falló \(it did not finish/);
 
 		const fixed = await withCap([], []);
 		assert.equal(fixed.verdict, "compatible");
-		assert.match(fixed.reason, /the installed version is not operational/);
+		assert.match(fixed.reason, /la versión instalada no es operativa/);
 
 		const unchecked = await previewUpdate(codexItem(), {
 			...deps(dir, OLD_HELP),
 			installedCapability: () => ({ state: "not-checked", reason: "not checked" }),
 		});
-		assert.match(formatPreview(unchecked), /installed: not checked/);
-		assert.doesNotMatch(formatPreview(unchecked), /installed: works/);
+		assert.match(formatPreview(unchecked), /instalada 2\.4\.6: no comprobado/);
+		assert.doesNotMatch(formatPreview(unchecked), /funciona como agente/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -170,4 +178,35 @@ test("breakingLines treats a Breaking heading as a section and matches used flag
 		{ line: "- `getShellConfig()` returns env", relevant: false },
 		{ line: "- removed `--tools` alias", relevant: true },
 	]);
+});
+
+test("preview is never compatible with unknown or failed necessary checks, even when the installed one fails too", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "idu-preview-test-"));
+	try {
+		const report = (checks: Array<{ id: string; state: "ok" | "failed" | "unknown"; detail: string }>, version: string): CapabilityReport =>
+			({ harness: "opencode", version, sha: "s", contract: "c", at: "", tookMs: 1, checks }) as CapabilityReport;
+		for (const id of ["isolation", "readonly"] as const) {
+			const unknown = await previewUpdate(codexItem(), {
+				...deps(dir, OLD_HELP),
+				installedCapability: () => ({ state: "works", reason: "" }),
+				tryCli: async () => report([{ id: "start", state: "ok", detail: "" }, { id, state: "unknown", detail: "not probed" }], "2.5.0"),
+			});
+			assert.equal(unknown.verdict, "review", `${id} unknown must not be compatible`);
+			assert.match(unknown.reason, /sin comprobar/i);
+			const failed = await previewUpdate(codexItem(), {
+				...deps(dir, OLD_HELP),
+				installedCapability: () => ({ state: "not-operational", reason: "fallo: old also failed" }),
+				tryCli: async (_h, _c, which) =>
+					report([{ id: "start", state: "ok", detail: "" }, { id, state: "failed", detail: "hole" }], which === "candidate" ? "2.5.0" : "2.4.6"),
+			});
+			assert.equal(failed.verdict, "review", `${id} failed must not be compatible even when installed fails it`);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("breakingLines: headings that deny breaking changes do not open a section", () => {
+	const found = breakingLines("## Non-breaking changes\n- new helper\n## No breaking changes\n- faster\n## Breaking Changes\n- dropped `--fork`", ["--fork"]);
+	assert.deepEqual(found, [{ line: "- dropped `--fork`", relevant: true }]);
 });

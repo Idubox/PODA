@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { findPiMcpAdapterPath } from "./cmdline.js";
@@ -40,6 +40,8 @@ export interface PrepareWorkerCapsuleOptions {
 	codexCapsuleProfile?: CodexCapsuleProfile;
 	/** Optional stable session key for `isolated_codex_home` so resume turns share the same `CODEX_HOME/sessions/`. */
 	codexCapsuleSessionKey?: string;
+	/** Optional stable session key for Qwen so resume turns share the same `HOME/.qwen` and `QWEN_RUNTIME_DIR` session store. */
+	qwenCapsuleSessionKey?: string;
 	/** Optional Codex model/effort/serviceTier values written to isolated `CODEX_HOME/config.toml`. */
 	codexModelConfig?: {
 		model?: string;
@@ -232,6 +234,8 @@ export const OPENCODE_SHELL_PROCESS_KILL_DENY_RULES: readonly { action: string; 
 	{ action: "shell", resource: "tskill*", effect: "deny" },
 	{ action: "shell", resource: "wmic*delete*", effect: "deny" },
 	{ action: "shell", resource: "wmic*terminate*", effect: "deny" },
+	// The same orders given through another shell: OpenCode 2.7 does not look inside its quotes.
+	...["powershell", "pwsh", "cmd", "bash ", "bash.exe ", "sh ", "sh.exe "].flatMap((shell) => ["taskkill", "stop-process"].map((order) => ({ action: "shell", resource: `${shell}*${order}*`, effect: "deny" as const }))),
 ];
 
 /**
@@ -573,6 +577,16 @@ function unlockFileAclForCleanup(filePath: string): void {
  */
 function bestEffortOverwriteAndUnlink(filePath: string): void {
 	if (!existsSync(filePath)) return;
+	try {
+		// The same file may have another name outside the capsule: then only this name is taken away, and its content and permissions stay.
+		const entry = lstatSync(filePath);
+		if (!entry.isFile() || entry.nlink > 1) {
+			unlinkSync(filePath);
+			return;
+		}
+	} catch {
+		return;
+	}
 	unlockFileAclForCleanup(filePath);
 	try {
 		const len = statSync(filePath).size;
@@ -592,17 +606,19 @@ function bestEffortOverwriteAndUnlink(filePath: string): void {
 /**
  * The MCP servers a capsule of this harness could receive: the ones `prepareWorkerCapsule` resolves from the same
  * user configuration, without the denied ones. Command Code cannot receive any. Reads names only, never values.
+ * `includeDisabled`: also those the user turned off, only to be able to say so.
  */
-export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: string } = {}): string[] {
+export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: string; includeDisabled?: boolean } = {}): string[] {
 	const harness = canonicalHarnessName(harnessRaw.trim().toLowerCase());
 	const homeDir = options.homeDir ?? homedir();
 	let names: string[] = [];
+	const offered = (entry: unknown): boolean => isEnabledJsonEntry(entry) || (options.includeDisabled === true && asRecord(entry) !== null);
 	switch (harness) {
 		case "codex": {
 			const configPath = join(homeDir, ".codex", "config.toml");
 			if (!existsSync(configPath)) break;
 			names = Object.entries(parseCodexMcpEntries(readFileSync(configPath, "utf8")))
-				.filter(([, entry]) => !entry.disabled && Boolean(entry.command || entry.url))
+				.filter(([, entry]) => (!entry.disabled || options.includeDisabled === true) && Boolean(entry.command || entry.url))
 				.map(([name]) => name);
 			break;
 		}
@@ -610,7 +626,7 @@ export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: stri
 			const claudeJson = readJsonRecord(join(homeDir, ".claude.json"));
 			const settingsJson = readJsonRecord(join(homeDir, ".claude", "settings.json"));
 			names = Object.entries({ ...(asRecord(settingsJson?.mcpServers) ?? {}), ...(asRecord(claudeJson?.mcpServers) ?? {}) })
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		}
@@ -619,7 +635,7 @@ export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: stri
 			const gentleMcpPath = join(homeDir, ".pi", "gentle-ai", "mcp.json");
 			const sourcePath = harness === "gentle-shell" && existsSync(gentleMcpPath) ? gentleMcpPath : join(homeDir, ".pi", "agent", "mcp.json");
 			names = Object.entries(asRecord(readJsonRecord(sourcePath)?.mcpServers) ?? {})
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		}
@@ -631,29 +647,29 @@ export function listWorkerMcpOffer(harnessRaw: string, options: { homeDir?: stri
 			for (const [name, value] of Object.entries(mcp)) {
 				if (name === "servers" || name === "timeout") continue;
 				const entry = asRecord(value);
-				if (entry && (entry.command || entry.url) && isEnabledJsonEntry(entry)) names.push(name);
+				if (entry && (entry.command || entry.url) && offered(entry)) names.push(name);
 			}
-			for (const [name, value] of Object.entries(asRecord(mcp.servers) ?? {})) if (isEnabledJsonEntry(value)) names.push(name);
+			for (const [name, value] of Object.entries(asRecord(mcp.servers) ?? {})) if (offered(value)) names.push(name);
 			break;
 		}
 		case "antigravity":
 			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".gemini", "antigravity", "mcp_config.json"))?.mcpServers) ?? {})
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		case "mcode":
 			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".minimax", "mcp.json"))?.mcpServers) ?? {})
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		case "kimi":
 			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".kimi-code", "mcp.json"))?.mcpServers) ?? {})
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		case "qwen":
 			names = Object.entries(asRecord(readJsonRecord(join(homeDir, ".qwen", "settings.json"))?.mcpServers) ?? {})
-				.filter(([, entry]) => isEnabledJsonEntry(entry))
+				.filter(([, entry]) => offered(entry))
 				.map(([name]) => name);
 			break;
 		default:
@@ -668,7 +684,9 @@ function isEnabledJsonEntry(value: unknown): boolean {
 	return entry !== null && entry.disabled !== true && entry.enabled !== false;
 }
 
-/** How to start one MCP server over stdio. */
+export type WorkerMcpOrigin = "user" | "mochila" | "poda";
+
+/** How to start one MCP server over stdio, or where it is reached by URL. */
 export interface WorkerMcpLaunch {
 	command: string;
 	args: string[];
@@ -679,12 +697,16 @@ export interface WorkerMcpLaunch {
 	 * read-only agent; a run that nobody watches cancels every call that waits for approval.
 	 */
 	preapproved?: boolean;
+	/** Set for a server reached by URL: `command` and `args` are empty. */
+	url?: string;
+	/** Where the launch came from. */
+	origin?: WorkerMcpOrigin;
 }
 
 /**
  * How to start the MCP server `name` of this harness's user configuration, read from the same sources as
- * `prepareWorkerCapsule`. Null for a server reached by URL, a denied or unknown one, and Command Code. Engram starts
- * with its read-only tools unless `allowEngramWrite`.
+ * `prepareWorkerCapsule`. Null for a denied or unknown one, and Command Code. URL servers are represented with `url`.
+ * Engram starts with its read-only tools unless `allowEngramWrite`.
  */
 export function resolveWorkerMcpLaunch(harnessRaw: string, name: string, options: { homeDir?: string; allowEngramWrite?: boolean } = {}): WorkerMcpLaunch | null {
 	const harness = canonicalHarnessName(harnessRaw.trim().toLowerCase());
@@ -704,11 +726,14 @@ export function resolveWorkerMcpLaunch(harnessRaw: string, name: string, options
 		const entry = found ? asRecord(catalog[found]) : null;
 		if (!found || !entry || !isEnabledJsonEntry(entry)) return;
 		key = found;
+		const env = envOf(entry.environment ?? entry.env);
 		if (Array.isArray(entry.command)) {
 			const [command, ...args] = strings(entry.command);
-			if (command) launch = { command, args, ...(envOf(entry.environment ?? entry.env) ? { env: envOf(entry.environment ?? entry.env) } : {}) };
+			if (command) launch = { command, args, ...(env ? { env } : {}) };
 		} else if (typeof entry.command === "string" && entry.command.trim()) {
-			launch = { command: entry.command.trim(), args: strings(entry.args), ...(envOf(entry.env) ? { env: envOf(entry.env) } : {}), ...(typeof entry.cwd === "string" ? { cwd: entry.cwd } : {}) };
+			launch = { command: entry.command.trim(), args: strings(entry.args), ...(env ? { env } : {}), ...(typeof entry.cwd === "string" ? { cwd: entry.cwd } : {}) };
+		} else if (typeof entry.url === "string" && entry.url.trim()) {
+			launch = { command: "", args: [], url: entry.url.trim(), ...(env ? { env } : {}) };
 		}
 	};
 	switch (harness) {
@@ -718,9 +743,11 @@ export function resolveWorkerMcpLaunch(harnessRaw: string, name: string, options
 			const parsed = parseCodexMcpEntries(readFileSync(configPath, "utf8"));
 			const found = findCaseInsensitiveKey(parsed, name);
 			const entry = found ? parsed[found] : undefined;
-			if (!found || !entry?.command || entry.disabled) return null;
+			if (!found || entry?.disabled || (!entry?.command && !entry?.url)) return null;
 			key = found;
-			launch = { command: entry.command, args: entry.args ?? [], ...(entry.cwd ? { cwd: entry.cwd } : {}) };
+			launch = entry.url
+				? { command: "", args: [], url: entry.url }
+				: { command: entry.command!, args: entry.args ?? [], ...(entry.cwd ? { cwd: entry.cwd } : {}) };
 			break;
 		}
 		case "claude":
@@ -1777,12 +1804,23 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 		}
 
 		case "qwen": {
-			const capsuleDir = createCapsuleDir(iduHome, options.runId);
+			// Qwen 0.35.0 keeps sessions (and memories) under QWEN_RUNTIME_DIR, so a shared folder would leak one task into another.
+			// With a stable session key, the whole capsule is shared and kept for resume; without one, everything is per run.
+			const explicitKey = options.qwenCapsuleSessionKey?.trim();
+			const capsuleDir = explicitKey ? createCapsuleDir(iduHome, `qwen-home-${explicitKey}`) : createCapsuleDir(iduHome, options.runId);
 			const qwenHome = join(capsuleDir, "qwen-home");
 			const qwenDir = join(qwenHome, ".qwen");
 			const qwenRuntime = join(capsuleDir, "qwen-runtime");
 			mkdirSync(qwenDir, { recursive: true });
 			mkdirSync(qwenRuntime, { recursive: true });
+			try {
+				const now = new Date();
+				utimesSync(qwenRuntime, now, now);
+				// A session capsule is reused across turns: refresh its root so stale-capsule cleanup does not remove one in use.
+				if (explicitKey) utimesSync(capsuleDir, now, now);
+			} catch {
+				// best effort
+			}
 			const hasOauth = linkFileWithoutReading(join(homeDir, ".qwen", "oauth_creds.json"), join(qwenDir, "oauth_creds.json"));
 			linkFileWithoutReading(join(homeDir, ".qwen", "google_accounts.json"), join(qwenDir, "google_accounts.json"));
 			const catalog = asRecord(readJsonRecord(join(homeDir, ".qwen", "settings.json"))?.mcpServers) ?? {};
@@ -1807,6 +1845,7 @@ export function prepareWorkerCapsule(options: PrepareWorkerCapsuleOptions): Prep
 				capsuleDir,
 				mcpConfigPath,
 				capsuleAllowedMcps: Object.keys(selectedServers),
+				preserveCapsuleForResume: options.preserveForResume ?? Boolean(explicitKey),
 				envOverrides: {
 					...baseEnv,
 					HOME: qwenHome,
@@ -1862,6 +1901,8 @@ export function cleanupWorkerCapsule(capsuleDir?: string, iduHome?: string): boo
 	}
 	if (!existsSync(target)) return false;
 	try {
+		// A capsules folder that is itself a link leads out of the home: nothing in there is known to be ours.
+		for (const own of [resolve(root, ".."), root]) if (lstatSync(own).isSymbolicLink()) return false;
 		if (existsSync(root) && lstatSync(target).isSymbolicLink()) {
 			// Refuse recursive deletion across symlinks/junctions: unlink the link entry itself ONLY if inside root.
 			unlinkSync(target);

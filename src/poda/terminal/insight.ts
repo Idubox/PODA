@@ -3,10 +3,10 @@
  *
  * A small separate call to Claude Code (haiku), clean: no tools, no MCP server, no settings, no memory, and no session saved, so it
  * appears nowhere in the history of the user. It reads only the last messages, with secrets redacted. It is a model, not PODA's
- * probabilistic decider, and it costs a little: it can be turned off with /sugerencias.
+ * probabilistic decider, and it spends the quota of Claude: it is off until the user turns it on with /sugerencias.
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unwrapCmdExecutable } from "../../cmdline.js";
@@ -15,6 +15,7 @@ import { redactSecretsInText } from "../../security-scan.js";
 import { killChildTreeAsync, PodaLineBuffer } from "./process-kill.js";
 import type { TokenAccount } from "./token-accounting.js";
 import { readTurnUsage } from "./turn-usage.js";
+import { podaLiveMessagesPrefPath, savePodaTerminalSetting } from "./user-inbox.js";
 
 export interface PodaInsight {
 	readonly recap: string;
@@ -29,7 +30,28 @@ export interface PodaInsightCall {
 	readonly done: Promise<PodaInsight | null>;
 }
 
+/** `claude`: only what was talked with Claude Code goes to it. `all`: also what was talked with another provider. */
+export type PodaInsightPreference = "off" | "claude" | "all";
+const INSIGHT_PREF = "suggestions";
+
+/** What the user chose, or null when they never did: that is no consent. A file that cannot be read counts as off. */
+export function readInsightPreference(path = podaLiveMessagesPrefPath()): PodaInsightPreference | null {
+	try {
+		if (!existsSync(path)) return null;
+		const saved = (JSON.parse(readFileSync(path, "utf8")) as { [INSIGHT_PREF]?: unknown })[INSIGHT_PREF];
+		return saved === undefined ? null : saved === "claude" || saved === "all" ? saved : "off";
+	} catch {
+		return "off";
+	}
+}
+
+export function saveInsightPreference(value: PodaInsightPreference, path = podaLiveMessagesPrefPath()): void {
+	savePodaTerminalSetting(INSIGHT_PREF, value, path);
+}
+
 export interface PodaInsightPort {
+	/** Where the choice of the user is kept. Without it, it lasts as long as the screen. */
+	readonly preference?: { read(): PodaInsightPreference | null; save(value: PodaInsightPreference): void };
 	ask(history: readonly { readonly role: "user" | "assistant"; readonly text: string }[]): PodaInsightCall;
 }
 
@@ -94,6 +116,7 @@ export function claudeInsightArgs(prompt: string, mcpConfigPath: string): string
 
 export function claudeInsightPort(): PodaInsightPort {
 	return {
+		preference: { read: () => readInsightPreference(), save: (value) => saveInsightPreference(value) },
 		ask: (history) => {
 			let child: ReturnType<typeof spawn> | null = null;
 			let cancelled = false;

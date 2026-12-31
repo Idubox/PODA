@@ -21,7 +21,7 @@ import { PodaKeyStore, PODA_KEY_PROVIDERS } from "./keys.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { trimSessionMessages } from "./project-memory.js";
 import { extractCleanSummary } from "../../summary.js";
-import { runActivity, runProgress } from "./activity.js";
+import { activityTracker, runActivity, runProgress } from "./activity.js";
 import { extractUsage } from "../../usage.js";
 import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js";
 import { cachedQuotaReading, limitAccountOf, quotaReadingOf, type PodaQuotaReading } from "./limits.js";
@@ -34,6 +34,7 @@ import type { QuotaSnapshot, UsageReport } from "../../types.js";
 import { PODA_POWERSHELL_PATH } from "./keys.js";
 import { endRun } from "./run-stop.js";
 import { markUserStop, settleUserStop } from "./user-stops.js";
+import type { RunProcessSnapshot } from "./task-recovery.js";
 
 export interface PodaRunInfo {
 	readonly runId: string;
@@ -106,13 +107,15 @@ export interface PodaInfoPort {
 	quota(): Promise<readonly string[]>;
 	/** Active providers that report live quota/balance (cached 5 min, free HTTP GET only). */
 	providerQuotas?(): Promise<readonly PodaProviderQuotaSummary[]>;
-	/** Last quota reading PODA already made for an account (memory or its cache); never a new network read. */
-	quotaReading?(account: string): PodaQuotaReading | null;
+	/** Last quota reading PODA already made for an account, or for one of its quotas (`antigravity:gemini-models`); never a new network read. */
+	quotaReading?(group: string): PodaQuotaReading | null;
 	/** The runs that this terminal, or its orchestrator, started: the owner is written in the run, not guessed from the time. Newest first. */
 	runs(terminalId: string): readonly PodaRunInfo[];
 	/** What a run has written so far, cleaned. */
 	/** `activity`: the agent's tool calls and thoughts, oldest first. `progress`: its last public advance. */
-	runOutput(runId: string): { readonly status: string; readonly text: string; readonly activity?: readonly string[]; readonly progress?: string | null };
+	runOutput(runId: string): { readonly status: string; readonly text: string; readonly activity?: readonly string[]; readonly signatures?: readonly string[]; readonly counts?: { readonly reads: number; readonly edits: number; readonly commands: number; readonly others: number }; readonly progress?: string | null };
+	/** The record of a run, of this screen or of an earlier one: its state and its process. Null when there is none. */
+	runProcess?(runId: string): RunProcessSnapshot | null;
 	/** Stops the runs and returns the ones that could not be confirmed stopped. `byUser`: the user chose them, and the orchestrator is told so. */
 	stopRuns(runIds: readonly string[], options?: { readonly byUser?: boolean }): Promise<readonly string[]>;
 	/** Rejects when git cannot say: an empty list means that nothing changed. */
@@ -321,6 +324,7 @@ export function idupiInfoPort(options: {
 } = {}): PodaInfoPort {
 	const home = options.home ?? homedir();
 	const manager = (): CrossCliProcessManager => CrossCliProcessManager.getInstance();
+	const activityTrackers = new Map<string, ReturnType<typeof activityTracker>>();
 	const lastGoodQuotas = new Map<string, GoodQuotaRow>();
 	const lastQuotaReadings = new Map<string, QuotaSnapshot>();
 	const rememberQuota = (snapshot: QuotaSnapshot | null | undefined): void => {
@@ -422,15 +426,16 @@ export function idupiInfoPort(options: {
 			const summary = summarizeDelegationTokens(readDelegations(), Date.now());
 			return ["CUOTAS POR CLI", ...cliLines, ...formatProviderQuotaReport(providerReadings, summary, Date.now())];
 		},
-		quotaReading: (account) => {
+		quotaReading: (group) => {
+			const [account, meter] = group.split(":") as [string, string?];
 			const wanted = limitAccountOf(account);
 			if (!wanted) return null;
 			let best: PodaQuotaReading | null = null;
 			const consider = (reading: PodaQuotaReading | null): void => {
 				if (reading && (!best || (Date.parse(reading.at) || 0) > (Date.parse(best.at) || 0))) best = reading;
 			};
-			consider(quotaReadingOf(lastQuotaReadings.get(wanted) ?? null));
-			consider(cachedQuotaReading(wanted));
+			consider(quotaReadingOf(lastQuotaReadings.get(wanted) ?? null, meter));
+			consider(cachedQuotaReading(meter ? `${wanted}:${meter}` : wanted));
 			return best;
 		},
 		providerQuotas: async () => {
@@ -593,15 +598,27 @@ export function idupiInfoPort(options: {
 			const record = manager().getStatus(runId);
 			if (!record) return { status: "desconocida", text: "No encuentro esta ejecución.", progress: null };
 			// Only the logs that idu-pi keeps for runs: a record that points elsewhere is not a reason to read that file.
-			const raw = isSafeLogPath(record.logPath) && /\.log$/.test(record.logPath) && resolve(record.logPath).startsWith(`${resolve(IDU_LOGS_DIR)}${sep}`) ? redactSecretsInText(readBounded(record.logPath, "end", 400_000).text) : "";
+			const safeLog = isSafeLogPath(record.logPath) && /\.log$/.test(record.logPath) && resolve(record.logPath).startsWith(`${resolve(IDU_LOGS_DIR)}${sep}`);
+			const raw = safeLog ? redactSecretsInText(readBounded(record.logPath, "end", 400_000).text) : "";
 			const text = raw ? extractCleanSummary(raw, record.profile.harness) : "";
 			const done = record.status !== "running" && record.status !== "pending";
+			let tracker = safeLog ? activityTrackers.get(record.logPath) : undefined;
+			if (safeLog && !tracker) {
+				tracker = activityTracker(record.logPath);
+				activityTrackers.set(record.logPath, tracker);
+			}
+			const snapshot = tracker ? tracker.read(60) : null;
 			return {
 				status: record.status,
-				activity: raw ? runActivity(raw) : [],
+				activity: snapshot ? snapshot.activity : raw ? runActivity(raw) : [],
+				...(snapshot ? { signatures: snapshot.signatures, counts: snapshot.counts } : {}),
 				progress: raw ? runProgress(raw) : null,
 				text: text || (done ? redactSecretsInText(record.resultSummary ?? "(sin respuesta)") : `(sin respuesta todavía: ${record.bytesEmitted ?? 0} bytes emitidos)`),
 			};
+		},
+		runProcess: (runId) => {
+			const record = manager().getStatus(runId);
+			return record ? { runId, status: record.status, pid: record.pid ?? null, pidStartedAt: record.pidStartedAt ?? null, runnerPid: record.runnerPid ?? null, runnerPidStartedAt: record.runnerPidStartedAt ?? null } : null;
 		},
 		stopRuns: async (runIds, { byUser = false } = {}) => {
 			const outcomes = await Promise.all(
@@ -684,6 +701,9 @@ export function idupiInfoPort(options: {
 					const cwd = records.find((record) => typeof record.cwd === "string")?.cwd as string | undefined;
 					// Two folders can share a name once their symbols are dashes: the transcript has to say that it belongs to this one.
 					if (cwd === undefined || !sameFolder(cwd, workingDir)) return null;
+					// Exclude pure sidechain/subagent transcripts reliably by structural metadata (never fragile title heuristics).
+					const userRecords = records.filter((record) => record.type === "user");
+					if (userRecords.length > 0 && userRecords.every((record) => record.isSidechain === true)) return null;
 					const summary = records.find((record) => record.type === "summary" && typeof record.summary === "string");
 					const first = records.find((record) => record.type === "user" && claudeMessageText(record) !== null);
 					const title = (summary?.summary as string | undefined) ?? (first ? claudeMessageText(first) : null) ?? "(sin título)";

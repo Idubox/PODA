@@ -121,6 +121,8 @@ export interface DelegateRequest {
 	profile: string;
 	/** Optional named fleet profile ("default" or ~/.idu/fleets/<name>.json). */
 	fleet?: string;
+	/** Minimum data tier the caller already knows the task needs (a user's words in the conversation). Never lowers it. */
+	dataFloor?: DataTier;
 	/**
 	 * True when the caller explicitly named the profile. When resuming a
 	 * session with this false, the session's own profile is inherited
@@ -261,6 +263,8 @@ export type ProtocolAnomalyCode =
 
 export type StructuredErrorClass =
 	| "QUOTA_EXHAUSTED"
+	| "RATE_LIMITED"
+	| "CONTEXT_LENGTH_EXCEEDED"
 	| "AUTH_EXPIRED"
 	| "MODEL_NOT_IN_PLAN"
 	| "PROVIDER_UNAVAILABLE"
@@ -300,6 +304,8 @@ export interface DelegateResult {
 	tierReason?: string;
 	/** Set when the requested slot could not work and another took the run: from, to and why. */
 	fallback?: string;
+	/** Model the CLI itself reported as serving the run, when it says so. */
+	reportedModel?: string;
 	/** Set when the model lacks the slot's effort and another one was used. */
 	effortNote?: string;
 	/** Public repo a lab run examined, and the warning its text must be read with. */

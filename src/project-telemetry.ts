@@ -4,6 +4,7 @@ import { basename, join, resolve } from "node:path";
 import { getIduHome } from "./config.js";
 import { mineFailureWarrants } from "./failure-miner.js";
 import { loadProjectChecks } from "./project-checks.js";
+import { runSucceeded } from "./session-policy.js";
 import type { RunRecord } from "./types.js";
 
 export type NativeTestFrameworkName =
@@ -84,6 +85,8 @@ export interface CollectProjectTelemetryOptions {
 
 const EXCLUDED_NOISE_CLASSES = new Set([
 	"QUOTA_EXHAUSTED",
+	"RATE_LIMITED",
+	"CONTEXT_LENGTH_EXCEEDED",
 	"AUTH_EXPIRED",
 	"MODEL_NOT_IN_PLAN",
 	"PROVIDER_UNAVAILABLE",
@@ -289,13 +292,14 @@ export function collectProjectTelemetry(opts: CollectProjectTelemetryOptions): P
 				bucket.model = model;
 			}
 
-			if (rec.status !== "completed" && isExcludedNoise(rec)) {
+			// One that was cut short says nothing of the quality of its profile: neither a success nor a failure.
+			if (!runSucceeded(rec) && (rec.status === "completed" || isExcludedNoise(rec))) {
 				bucket.excludedNoiseRuns += 1;
 				continue;
 			}
 
 			bucket.totalRuns += 1;
-			const succeeded = rec.status === "completed";
+			const succeeded = runSucceeded(rec);
 			if (succeeded) {
 				bucket.completedRuns += 1;
 			} else {

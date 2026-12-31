@@ -5,10 +5,11 @@
  * `idu_do` alone, without the user's instructions, skills, plugins or MCP servers, is here. The CLI keeps its own system prompt, which
  * says nothing about the user.
  */
-import { existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { getIduHome } from "../../config-defaults.js";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { formatModelForOpenCode } from "../../effort.js";
 import type { ReasoningEffort } from "../../types.js";
 import { PODA_PARENT_ENV, parentEnvNote } from "./parent-env.js";
@@ -134,21 +135,34 @@ function removeEntryIfExists(targetPath: string): void {
 	}
 }
 
+/** Whether they are already the same thing on disk. Made again, a link is missing for a moment, and another turn of that CLI may be reading it. */
+function sameEntry(source: string, target: string): boolean {
+	try {
+		const [one, two] = [statSync(source, { bigint: true }), statSync(target, { bigint: true })];
+		return one.ino !== 0n && one.ino === two.ino && one.dev === two.dev;
+	} catch {
+		return false;
+	}
+}
+
 /** Link a credential directory without copying or reading its contents (Windows junction / POSIX symlink). */
 export function linkDirWithoutReading(sourceDir: string, targetDir: string): boolean {
 	if (!existsSync(sourceDir)) return false;
+	if (sameEntry(sourceDir, targetDir)) return true;
 	removeEntryIfExists(targetDir);
 	try {
 		symlinkSync(sourceDir, targetDir, process.platform === "win32" ? "junction" : "dir");
 		return true;
 	} catch {
-		return false;
+		// Another turn that opened at the same time may have made it first.
+		return sameEntry(sourceDir, targetDir);
 	}
 }
 
 /** Link a single credential file without reading or copying secret bytes (symlink first, hardlink fallback on Windows). */
 export function linkFileWithoutReading(sourceFile: string, targetFile: string): boolean {
 	if (!existsSync(sourceFile)) return false;
+	if (sameEntry(sourceFile, targetFile)) return true;
 	removeEntryIfExists(targetFile);
 	try {
 		symlinkSync(sourceFile, targetFile, "file");
@@ -158,9 +172,49 @@ export function linkFileWithoutReading(sourceFile: string, targetFile: string): 
 			linkSync(sourceFile, targetFile);
 			return true;
 		} catch {
-			return false;
+			return sameEntry(sourceFile, targetFile);
 		}
 	}
+}
+
+const HOLDS_MAX_ENTRIES = 20_000;
+/**
+ * Whether a CLI kept a session there, by a file or folder named after it; null when there was too much to look at all of it. Links are not
+ * entered: the user's logins are behind them.
+ */
+function holdsSession(dir: string, sessionId: string): boolean | null {
+	const pending = [dir];
+	for (let seen = 0; pending.length > 0; ) {
+		let entries;
+		try {
+			entries = readdirSync(pending.pop()!, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (entry.name.includes(sessionId)) return true;
+			if (++seen > HOLDS_MAX_ENTRIES) return null;
+			if (entry.isDirectory() && !entry.isSymbolicLink()) pending.push(join(entry.parentPath, entry.name));
+		}
+	}
+	return false;
+}
+
+/**
+ * The folder of a CLI that reads from a file in it which project its `idu_do` serves: one for each project. With a single one for all,
+ * two screens that sent at the same time wrote the same file, and the turn of one could work in the folder of the other. A conversation
+ * begun when there was only that one goes on there, where its CLI kept it.
+ */
+export function projectFolder(base: string, name: string, params: Pick<CleanRecipeParams, "policy" | "sessionId">): string {
+	const shared = join(base, name);
+	if (!params.policy.PODA_DO_CWD) return shared;
+	const project = resolve(params.policy.PODA_DO_CWD);
+	const own = join(base, `${name}-${createHash("sha256").update(process.platform === "win32" ? project.toLowerCase() : project).digest("hex").slice(0, 12)}`);
+	const resumed = params.sessionId?.trim();
+	if (!resumed || !existsSync(shared) || (existsSync(own) && holdsSession(own, resumed))) return own;
+	// Not found by its name in any of them: before this project had its own, it can only be in the shared one. Nor is it said not to be
+	// there when it was not looked at whole.
+	return holdsSession(shared, resumed) !== false || !existsSync(own) ? shared : own;
 }
 
 function mkTmpCleanup(prefix: string): { root: string; cleanup(): void } {
@@ -197,8 +251,10 @@ export function codexCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	const tomlEnv = Object.entries(serverEnv)
 		.map(([k, v]) => `${JSON.stringify(k)}=${JSON.stringify(v)}`)
 		.join(",");
-	const mcpOverride = `mcp_servers.idu_pi={command=${JSON.stringify(params.nodePath)},args=[${JSON.stringify(params.serverPath)}],env={${tomlEnv}},default_tools_approval_mode="approve"}`;
-	const model = params.model && params.model !== "auto" ? params.model : null;
+	// `required`: without it Codex waits a second for idu_do, and then opens the session without it.
+	const mcpOverride = `mcp_servers.idu_pi={command=${JSON.stringify(params.nodePath)},args=[${JSON.stringify(params.serverPath)}],env={${tomlEnv}},default_tools_approval_mode="approve",required=true}`;
+	const rawModel = params.model && params.model !== "auto" ? params.model : null;
+	const model = rawModel ? rawModel.replace(/^(?:openai-codex|openai)\//i, "") : null;
 	const effort = params.effort && params.effort !== "auto" ? params.effort : null;
 	const resume = params.sessionId && params.sessionId.trim() ? params.sessionId.trim() : null;
 	const common = [
@@ -206,17 +262,24 @@ export function codexCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 		"--skip-git-repo-check",
 		"--ignore-user-config",
 		"--ignore-rules",
-		"--no-subagents",
+		// `resume` rejects the flag: there the same limit goes as a setting.
+		...(resume ? ["-c", "agents.enabled=false"] : ["--no-subagents"]),
 		"--disable", "view_image",
 		"--disable", "apps",
 		"--disable", "shell_tool",
 		"--disable", "goals",
-		"-c", 'web_search="disabled"',
+		// Its models call tools from `exec`, a script that does not tell PODA all it uses. So idu_do is offered by itself, and `exec` can run nothing: docs/poda/cli-events.md.
+		"-c", 'features.code_mode.direct_only_tool_namespaces=["mcp__idu_pi"]',
+		"--disable", "code_mode_host",
+		// A pause that PODA would stop: `wait` of idu_do is the one that knows what it waits for.
+		"--disable", "sleep_tool",
+		"--web-search", "disabled",
 		"-c", mcpOverride,
 		...(model ? ["-m", model] : []),
-		...(effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
+		...(effort ? ["--effort", effort] : []),
 	];
-	const args = resume ? ["exec", "resume", ...common, resume, "--", params.text] : ["exec", "-s", "read-only", ...common, "--", params.text];
+	// `codex exec resume` does not take `-s`: there the same limit goes as a setting, as in the read-only workers (src/cmdline.ts).
+	const args = resume ? ["exec", "resume", "-c", 'sandbox_mode="read-only"', ...common, resume, "--", params.text] : ["exec", "-s", "read-only", ...common, "--", params.text];
 	return {
 		args,
 		env,
@@ -245,7 +308,7 @@ export function mcodeCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	const home = params.userHome ?? homedir();
 	const base = runtimeBaseRoot(params.cwdRoot);
 	const cwd = cleanWorkingFolder("mcode", params.cwdRoot);
-	const dataDir = join(base, "home-mcode");
+	const dataDir = projectFolder(base, "home-mcode", params);
 	mkdirSync(dataDir, { recursive: true });
 	linkDirWithoutReading(join(home, ".minimax", "auth"), join(dataDir, "auth"));
 	const { root, cleanup } = mkTmpCleanup("poda-mcode-");
@@ -371,7 +434,7 @@ export function commandcodeCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 }
 
 /** agy's own tools that change something or start agents: an orchestrator does both through `idu_do`. A regular expression of whole names. */
-export const AGY_OWN_TOOLS = "run_command|write_file|edit_file|.*subagent.*";
+export const AGY_OWN_TOOLS = "run_command|write_file|edit_file|run_workflow|swarm|.*subagent.*";
 
 /**
  * antigravity: launches `agy acp --stdio` through PODA's local ACP bridge with isolated
@@ -384,11 +447,11 @@ export function antigravityCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	const cwd = cleanWorkingFolder("antigravity", params.cwdRoot);
 	const geminiDir = join(base, "home-agy-gemini");
 	mkdirSync(geminiDir, { recursive: true });
-	for (const stale of ["GEMINI.md", "skills", "rules", "hooks.json", "settings.json", "antigravity", "antigravity-cli", "antigravity-unified-session", "oauth_creds.json", "google_accounts.json"]) {
+	for (const stale of ["GEMINI.md", "skills", "rules", "hooks.json", "settings.json", "antigravity", "antigravity-cli"]) {
 		removeEntryIfExists(join(geminiDir, stale));
 	}
 	for (const authFile of ["antigravity-unified-session", "oauth_creds.json", "google_accounts.json"]) {
-		linkFileWithoutReading(join(home, ".gemini", authFile), join(geminiDir, authFile));
+		if (!linkFileWithoutReading(join(home, ".gemini", authFile), join(geminiDir, authFile))) removeEntryIfExists(join(geminiDir, authFile));
 	}
 	// agy cannot be opened without its own tools. The ones that act or start agents are denied before they run, and the refusal says
 	// what to use: without it, asked for "an agent", agy starts one of its own (measured with agy 1.6.4). It costs no text in the prompt.
@@ -431,6 +494,7 @@ export function antigravityCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 			"call_mcp_tool",
 			"read_file",
 			"manage_task",
+			"update_steps",
 			"send_message",
 			"schedule",
 			"generate_image",
@@ -452,7 +516,7 @@ export function kimiCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	const home = params.userHome ?? homedir();
 	const base = runtimeBaseRoot(params.cwdRoot);
 	const cwd = cleanWorkingFolder("kimi", params.cwdRoot);
-	const kimiHome = join(base, "home-kimi");
+	const kimiHome = projectFolder(base, "home-kimi", params);
 	const skillsDir = join(base, "empty-skills-kimi");
 	mkdirSync(kimiHome, { recursive: true });
 	mkdirSync(skillsDir, { recursive: true });
@@ -511,9 +575,11 @@ export function qwenCleanLaunch(params: CleanRecipeParams): CleanLaunch {
 	const home = params.userHome ?? homedir();
 	const base = runtimeBaseRoot(params.cwdRoot);
 	const cwd = cleanWorkingFolder("qwen", params.cwdRoot);
-	const qwenHome = join(base, "home-qwen");
+	// Its conversations are not in its home but in the runtime folder: an old one goes on from any home. Its memories are there too, and
+	// those of one project are not for another.
+	const qwenHome = projectFolder(base, "home-qwen", { policy: params.policy, sessionId: null });
 	const qwenDir = join(qwenHome, ".qwen");
-	const runtimeDir = join(base, "runtime-qwen");
+	const runtimeDir = projectFolder(base, "runtime-qwen", params);
 	mkdirSync(qwenDir, { recursive: true });
 	mkdirSync(runtimeDir, { recursive: true });
 	for (const stale of ["commands", "memory.md", "skills", "extensions"]) removeEntryIfExists(join(qwenDir, stale));
@@ -581,108 +647,327 @@ export function initToolsOfLine(line: string): string[] | null {
 	}
 }
 
+export type ToolCategory = "shell" | "files" | "web" | "subagent" | "mcp" | "code" | "pause" | "clock" | "message" | "question" | "resource" | "unknown";
+/** What the CLI said of the call. `unknown`: its protocol does not say it, or says it in a way that is not known here. */
+export type ToolState = "requested" | "started" | "finished" | "rejected" | "failed" | "unknown";
+
+export interface ToolSignal {
+	/** `tool`: an event of a call. `incomplete`: a cut one. `incompatible`: it speaks of tools and is not a call. `notice`: a kind that is not known and does not act. */
+	readonly kind: "tool" | "incomplete" | "incompatible" | "notice";
+	/** As the CLI calls it, only to compare it with what the session may use: it is never shown or kept. Null when the event does not say it. */
+	readonly name: string | null;
+	/** Its name when it is one of `KNOWN_TOOLS` or `INTERNAL_TOOLS`: that one can be shown. */
+	readonly known: string | null;
+	readonly category: ToolCategory;
+	readonly state: ToolState;
+	readonly event: string;
+	readonly id: string | null;
+}
+
 /**
- * One line of a CLI's JSON stream: the tool it used, if any. Never throws. A line that speaks of a tool in a way that is not understood
- * gives "?", so that it counts as a tool that is not idu_do: what cannot be read is not taken as nothing.
+ * The tools and kinds of item that PODA can name. A name is safe to show or keep because it is here, never because of how it looks: a
+ * model or a server can call a tool anything.
  */
-export function toolOfLine(line: string): string | null {
+const KNOWN_TOOLS: ReadonlyMap<string, ToolCategory> = new Map(
+	Object.entries({
+		shell: "shell bash powershell exec exec_command shell_command run_command run_shell_command command_execution write_stdin",
+		files: "file_change apply_patch patch read read_file write write_file create_file edit edit_file multiedit notebookedit glob grep ls list_directory view_image",
+		web: "web_search websearch search_web web_fetch webfetch",
+		// Codex's code mode: a script from which it calls its other tools, idu_do too. Each of those is told in an event of its own.
+		code: "exec",
+		subagent: "collab_tool_call spawn_agent send_input close_agent resume_agent agent task subtask invoke_subagent run_workflow swarm",
+		mcp: "mcp_tool_call",
+	} satisfies Partial<Record<ToolCategory, string>>).flatMap(([category, names]) => names.split(" ").map((name): [string, ToolCategory] => [name, category as ToolCategory])),
+);
+/**
+ * The ones that a CLI brings for itself, as Codex 0.180.0 announces them, with and without their group. Only to say which one it was: that
+ * a name is here allows nothing, and an item of a kind called like one of these is read as before.
+ */
+const INTERNAL_TOOLS: ReadonlyMap<string, ToolCategory> = new Map(
+	Object.entries({
+		pause: "sleep clock__sleep",
+		clock: "curr_time clock__curr_time",
+		code: "wait",
+		message: "send_message_to_user_async",
+		question: "request_user_input_async request_user_input message_user__request_user_input",
+		resource: "list_mcp_resources list_mcp_resource_templates read_mcp_resource codex.list_mcp_resources codex.list_mcp_resource_templates idu_pi.read_mcp_resource",
+	} satisfies Partial<Record<ToolCategory, string>>).flatMap(([category, names]) => names.split(" ").map((name): [string, ToolCategory] => [name, category as ToolCategory])),
+);
+/** The events that can be named in a diagnosis; any other is "other". */
+const KNOWN_EVENTS: ReadonlySet<string> = new Set([
+	"item.started", "item.updated", "item.completed", "assistant", "message_end", "tool_use", "tool_call", "tool_calls", "tool_queued", "tool_running", "tool_completed",
+	"tool_errored", "tool_execution_start", "tool_execution_end", "tool_result",
+]);
+const CALL_STATES: ReadonlyMap<string, ToolState> = new Map([
+	...["pending", "queued"].map((status): [string, ToolState] => [status, "requested"]),
+	...["in_progress", "running", "started"].map((status): [string, ToolState] => [status, "started"]),
+	...["completed", "succeeded", "success"].map((status): [string, ToolState] => [status, "finished"]),
+	...["declined", "rejected", "denied"].map((status): [string, ToolState] => [status, "rejected"]),
+	...["failed", "error", "errored"].map((status): [string, ToolState] => [status, "failed"]),
+]);
+const EVENT_STATES: ReadonlyMap<unknown, ToolState> = new Map<unknown, ToolState>([
+	["item.started", "started"], ["item.completed", "finished"], ["tool_queued", "requested"], ["tool_running", "started"], ["tool_execution_start", "started"],
+	["tool_completed", "finished"], ["tool_execution_end", "finished"], ["tool_result", "finished"], ["tool_errored", "failed"],
+]);
+/** Items of Codex and mcode that only tell something. */
+const TELLING_ITEMS: ReadonlySet<string> = new Set(["agent_message", "message", "reasoning", "todo_list", "error"]);
+/** An item of a kind that is not known and has one of these does something, whatever it is called. */
+const ACTING_FIELDS = ["tool", "toolName", "tool_name", "toolCall", "server", "arguments", "input", "command", "cmd", "changes", "patch", "query", "url", "action", "exit_code"] as const;
+const ENDS_ALONE: ReadonlySet<unknown> = new Set(["tool_execution_end", "tool_result"]);
+
+const fields = (value: unknown): Record<string, unknown> | null => (value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null);
+const textOf = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
+
+/** `type`: the kind of item, that tells the category when the name does not. */
+function toolSignal(name: string | null, state: ToolState, event: unknown, id: unknown, type: string | null = null, said: string | null = name): ToolSignal {
+	const own = said?.toLowerCase() ?? "";
+	const kind = type?.toLowerCase() ?? "";
+	// The `wait` of a subagent is not the one of the code mode.
+	const internal = KNOWN_TOOLS.get(kind) === "subagent" ? undefined : INTERNAL_TOOLS.get(own);
+	const category = KNOWN_TOOLS.get(own) ?? internal ?? KNOWN_TOOLS.get(kind) ?? (own.startsWith("mcp__") ? "mcp" : "unknown");
+	return { kind: "tool", name, known: KNOWN_TOOLS.has(own) || internal ? own : null, category, state, event: KNOWN_EVENTS.has(String(event)) ? String(event) : "other", id: textOf(id) };
+}
+/** A tool that is only named, as in an inventory. */
+export const namedTool = (name: string | null, state: ToolState = "unknown", event = "other"): ToolSignal => toolSignal(name, state, event, null);
+const otherSignal = (kind: "incomplete" | "incompatible" | "notice"): ToolSignal => ({ kind, name: null, known: null, category: "unknown", state: "unknown", event: "other", id: null });
+
+/** Every call of a message, not only the first: the ones after an allowed one count the same. */
+function callsOfBlocks(blocks: unknown, event: string): ToolSignal[] {
+	if (!Array.isArray(blocks)) return [];
+	return blocks.flatMap((raw) => {
+		const block = fields(raw);
+		return block && typeof block.type === "string" && /tool_?(?:use|call)$/i.test(block.type) ? [toolSignal(textOf(block.name), "requested", event, block.id)] : [];
+	});
+}
+
+/** An event of a call that says its kind in `type`: those of Command Code, Pi and the ones that nobody knows. */
+function callOfEvent(event: Record<string, unknown>, names: readonly unknown[], alone: "tool" | "incompatible"): ToolSignal[] {
+	const type = textOf(event.type);
+	const delegates = type !== null && /subagent/i.test(type);
+	if (type === null || !(delegates || /tool/i.test(type))) return [];
+	const name = names.map(textOf).find((one) => one !== null) ?? null;
+	const state = event.is_error === true || event.isError === true ? "failed" : (EVENT_STATES.get(type) ?? "unknown");
+	if (delegates) return [{ ...toolSignal(null, state, type, event.toolCallId), category: "subagent" }];
+	// An end that does not say of what: the call was already seen when it was asked for or when it started.
+	if (name === null && ENDS_ALONE.has(type)) return [];
+	if (name === null && alone === "incompatible" && !EVENT_STATES.has(type) && type !== "tool_call") return [otherSignal("incompatible")];
+	return [toolSignal(name, state, type, event.toolCallId)];
+}
+
+function callOfItem(item: Record<string, unknown>, event: unknown): ToolSignal[] {
+	const type = textOf(item.type);
+	if (type !== null && TELLING_ITEMS.has(type)) return [];
+	const status = textOf(item.status);
+	const state = status ? (CALL_STATES.get(status) ?? "unknown") : (EVENT_STATES.get(event) ?? "unknown");
+	if (type === "command_execution") return [toolSignal("shell", state, event, item.id)];
+	if (type === "file_change" || type === "web_search") return [toolSignal(type, state, event, item.id)];
+	if (type === "mcp_tool_call") return [toolSignal(textOf(item.tool) ? `${textOf(item.server) ?? "mcp"}.${String(item.tool)}` : null, state, event, item.id, type)];
+	if (type === "tool_call") {
+		const call = fields(item.toolCall);
+		return [toolSignal(textOf(call?.name) ?? textOf(fields(call?.function)?.name) ?? textOf(item.name) ?? textOf(item.tool), state, event, item.id)];
+	}
+	if (!(type !== null && (KNOWN_TOOLS.has(type) || /tool/i.test(type))) && !ACTING_FIELDS.some((field) => field in item)) return [otherSignal("notice")];
+	const said = textOf(item.tool) ?? textOf(item.name);
+	// With its kind before it: an `idu_do` in a kind of item that is not known is not the one that the session may use.
+	return [toolSignal(said ? `${type ?? ""}/${said}` : null, state, event, item.id, type, said)];
+}
+
+/**
+ * What one line of a CLI's JSON stream says of its tools. Never throws. A line that speaks of a tool in a way that is not understood
+ * gives a signal without a name, so that it counts as a tool that is not idu_do: what cannot be read is not taken as nothing.
+ */
+export function toolSignalsOfLine(line: string): ToolSignal[] {
 	let event: unknown;
 	try {
 		event = JSON.parse(line);
 	} catch {
-		return /"tool/i.test(line) ? "?" : null;
+		// A cut event, or the end of one. A notice in plain text is no event, also when it quotes the name of a tool.
+		const cut = /^\s*[[{]/.test(line) ? /"tool|tool_call|command_execution|file_change|web_search/i : /"\w*tool\w*"\s*:|"type"\s*:\s*"[^"]*(?:tool|command_execution|file_change|web_search)/i;
+		return cut.test(line) ? [otherSignal("incomplete")] : [];
 	}
-	if (!event || typeof event !== "object") return null;
-	const record = event as Record<string, unknown>;
+	const record = fields(event);
+	if (!record) return [];
 
-	// OpenCode: {"part":{"type":"tool","tool":"..."}}
-	const part = record.part && typeof record.part === "object" ? (record.part as Record<string, unknown>) : null;
+	// OpenCode: {"part":{"type":"tool","tool":"...","state":{"status":"..."}}}
+	const part = fields(record.part);
 	if (part) {
-		if (typeof part.tool === "string") return part.tool;
-		if (typeof part.type === "string" && /tool/i.test(part.type)) return "?";
-		return null;
+		const name = textOf(part.tool);
+		const type = textOf(part.type);
+		if (name === null && !(type !== null && (KNOWN_TOOLS.has(type) || /tool/i.test(type)))) return [];
+		return [toolSignal(name, CALL_STATES.get(String(fields(part.state)?.status)) ?? "unknown", record.type, part.callID ?? part.id, type)];
 	}
 
 	// Command Code: {"type":"event","event":{"type":"message_end","content":[...]}} or tool_execution_start
-	if (record.type === "event" && record.event && typeof record.event === "object") {
-		const inner = record.event as Record<string, unknown>;
-		if (inner.type === "message_end" && Array.isArray(inner.content)) {
-			for (const block of inner.content) {
-				if (block && typeof block === "object") {
-					const b = block as Record<string, unknown>;
-					if (b.type === "tool_use" || b.type === "toolCall") return typeof b.name === "string" ? b.name : "?";
-				}
-			}
-			return null;
-		}
-		if (inner.type === "tool_execution_start") return typeof inner.toolName === "string" ? inner.toolName : "?";
-		if (inner.type === "tool_execution_end" || inner.type === "tool_result") return null;
-		if (typeof inner.type === "string" && /tool/i.test(inner.type)) return typeof inner.toolName === "string" ? inner.toolName : typeof inner.name === "string" ? inner.name : "?";
-		return null;
-	}
+	const inner = record.type === "event" ? fields(record.event) : null;
+	if (inner) return inner.type === "message_end" ? callsOfBlocks(inner.content, "message_end") : callOfEvent(inner, [inner.toolName, inner.name], "tool");
 
 	// Claude / Qwen / Antigravity bridge: {"type":"assistant","message":{"content":[...]}} (ignore user tool_result)
-	if (record.type === "assistant" && record.message && typeof record.message === "object") {
-		const msg = record.message as Record<string, unknown>;
-		if (Array.isArray(msg.content)) {
-			for (const block of msg.content) {
-				if (block && typeof block === "object") {
-					const b = block as Record<string, unknown>;
-					if (b.type === "tool_use" || b.type === "toolCall") return typeof b.name === "string" ? b.name : "?";
-				}
-			}
-		}
-		return null;
-	}
-	if (record.type === "user" || record.type === "result" || record.type === "system") return null;
+	if (record.type === "assistant" && fields(record.message)) return callsOfBlocks(fields(record.message)!.content, "assistant");
+	if (record.type === "user" || record.type === "result" || record.type === "system") return [];
 
-	// Codex & mcode: item.started / item.completed
-	if (record.item && typeof record.item === "object" && !Array.isArray(record.item)) {
-		const item = record.item as Record<string, unknown>;
-		if (record.type === "item.started") {
-			if (item.type === "command_execution") return "shell";
-			if (item.type === "file_change") return "file_change";
-			if (item.type === "web_search") return "web_search";
-			if (item.type === "mcp_tool_call") {
-				const srv = typeof item.server === "string" ? item.server : "mcp";
-				const tool = typeof item.tool === "string" ? item.tool : "?";
-				return `${srv}.${tool}`;
-			}
-		}
-		if ((record.type === "item.started" || record.type === "item.completed") && item.type === "tool_call") {
-			const call = item.toolCall && typeof item.toolCall === "object" ? (item.toolCall as Record<string, unknown>) : null;
-			const fn = call?.function && typeof call.function === "object" ? (call.function as Record<string, unknown>) : null;
-			const name = call?.name ?? fn?.name ?? item.name;
-			return typeof name === "string" ? name : "?";
-		}
-		if (record.type === "item.started" && typeof item.type === "string" && /tool/i.test(item.type)) return "?";
-		return null;
-	}
+	// Codex & mcode: item.started / item.updated / item.completed
+	const item = fields(record.item);
+	if (item) return callOfItem(item, record.type);
 
 	// Kimi stream-json: {"role":"assistant","tool_calls":[...]} or content blocks
 	if (record.role === "assistant") {
-		if (Array.isArray(record.tool_calls) && record.tool_calls.length > 0) {
-			const first = record.tool_calls[0] as { name?: unknown; function?: { name?: unknown } } | undefined;
-			const name = first?.function?.name ?? first?.name;
-			return typeof name === "string" ? name : "?";
-		}
-		if (Array.isArray(record.content)) {
-			for (const block of record.content) {
-				if (block && typeof block === "object") {
-					const b = block as Record<string, unknown>;
-					if (b.type === "tool_use" || b.type === "toolCall") return typeof b.name === "string" ? b.name : "?";
-				}
-			}
-		}
-		return null;
+		const calls = Array.isArray(record.tool_calls) ? record.tool_calls.map((raw) => toolSignal(textOf(fields(fields(raw)?.function)?.name) ?? textOf(fields(raw)?.name), "requested", "tool_calls", fields(raw)?.id)) : [];
+		return [...calls, ...callsOfBlocks(record.content, "assistant")];
 	}
-	if (record.role === "tool" || record.role === "meta") return null;
+	if (record.role === "tool") return textOf(record.name) ? [toolSignal(textOf(record.name), "finished", "tool_result", record.tool_call_id)] : [];
+	if (record.role === "meta") return [];
 
 	// Pi / generic top-level tool_execution_start or unknown tool event types.
-	if (record.type === "tool_execution_start") return typeof record.toolName === "string" ? record.toolName : "?";
-	if (record.type === "tool_execution_end" || record.type === "tool_result") return null;
-	if (typeof record.type === "string" && /tool/i.test(record.type)) return typeof record.name === "string" ? record.name : typeof record.tool === "string" ? record.tool : "?";
-	return null;
+	return callOfEvent(record, record.type === "tool_execution_start" ? [record.toolName] : [record.toolName, record.name, record.tool], "incompatible");
+}
+
+/** The first tool that a line speaks of; "?" when it does not say which. */
+export function toolOfLine(line: string): string | null {
+	const found = toolSignalsOfLine(line).find((signal) => signal.kind !== "notice");
+	return found ? (found.name ?? "?") : null;
+}
+
+export type IsolationReason =
+	| "tool_not_allowed"
+	| "tool_unidentified"
+	| "event_incomplete"
+	| "event_incompatible"
+	| "inventory_not_clean"
+	| "request_not_clean"
+	| "unexpected_result"
+	| "session_mismatch";
+
+/** Why a session was stopped. Every value is of a closed list, a number or a version: nothing that the CLI or the model wrote. */
+export interface IsolationDiagnosis {
+	readonly reason: IsolationReason;
+	readonly event: string;
+	readonly category: ToolCategory;
+	readonly state: ToolState;
+	/** `identified`: what kind of tool it was is known. It does not say that it ran. */
+	readonly certainty: "identified" | "unidentified";
+	/** Which tool, when its name is one of the closed lists; null when it is not, and then it is not told. */
+	readonly tool: string | null;
+	/** Where it was in the turn. Null when the reader of that CLI does not follow the calls. */
+	readonly trace: CallTrace | null;
+	/** Size of the event. */
+	readonly bytes: number | null;
+	readonly version: string | null;
+}
+
+/** One call among those of its turn, in numbers that PODA gives as it sees them: nothing of what the CLI calls them. */
+export interface CallTrace {
+	/** Whether it is one of the calls that the session could make, or another. `unknown`: its event has no id. */
+	readonly relation: "same_call" | "other_call" | "unknown";
+	/** Its number in the turn. */
+	readonly call: number | null;
+	/** The calls that the session could make seen before it, and how many of them had not ended. Null when one of them had no id. */
+	readonly before: number | null;
+	readonly open: number | null;
+}
+
+/** The calls that a session could make in one turn. The ids of the CLI stay here, in memory, and only to be compared. */
+export class TurnCalls {
+	private readonly numbers = new Map<string, number>();
+	private readonly open = new Set<string>();
+	private unnumbered = false;
+
+	public has(id: string): boolean {
+		return this.numbers.has(id);
+	}
+
+	public accept(signals: readonly ToolSignal[]): void {
+		for (const { id, state } of signals) {
+			if (id === null) {
+				this.unnumbered = true;
+				continue;
+			}
+			if (!this.numbers.has(id)) this.numbers.set(id, this.numbers.size + 1);
+			if (state === "finished" || state === "failed" || state === "rejected") this.open.delete(id);
+			else this.open.add(id);
+		}
+	}
+
+	public trace(id: string | null): CallTrace {
+		const own = id === null ? undefined : this.numbers.get(id);
+		return {
+			relation: id === null ? "unknown" : own === undefined ? "other_call" : "same_call",
+			call: own ?? (id === null || this.unnumbered ? null : this.numbers.size + 1),
+			before: this.unnumbered ? null : this.numbers.size,
+			open: this.unnumbered ? null : this.open.size,
+		};
+	}
+}
+
+export function isolationOf(reason: IsolationReason, line: string | null = null, signal: ToolSignal | null = null, trace: CallTrace | null = null): IsolationDiagnosis {
+	const category = signal?.category ?? "unknown";
+	return { reason, event: signal?.event ?? "other", category, state: signal?.state ?? "unknown", certainty: category === "unknown" ? "unidentified" : "identified", tool: signal?.known ?? null, trace, bytes: line === null ? null : Buffer.byteLength(line), version: null };
+}
+
+/** Only the numbers of a version: what comes beside them can be anything. */
+export const versionNumbers = (said: string | undefined): string | null => /(?:^|[^\d.])(\d{1,4}\.\d{1,4}\.\d{1,4})(?![\d.])/.exec(said ?? "")?.[1] ?? null;
+
+/** The first signal of a line that this session must not give. `accepted`: the ids of the calls it could make, whose end may come without a name. */
+export function forbiddenSignal(signals: readonly ToolSignal[], allowed: ReadonlySet<string>, accepted: Pick<ReadonlySet<string>, "has">): ToolSignal | null {
+	return signals.find((signal) => {
+		if (signal.kind === "notice") return false;
+		if (signal.kind !== "tool") return true;
+		if (signal.name !== null) return !allowed.has(signal.name);
+		return signal.category !== "unknown" || signal.state === "requested" || signal.state === "started" || signal.id === null || !accepted.has(signal.id);
+	}) ?? null;
+}
+
+export function reasonOf(signal: ToolSignal): IsolationReason {
+	if (signal.kind === "incomplete") return "event_incomplete";
+	if (signal.kind === "incompatible") return "event_incompatible";
+	return signal.name === null && signal.category === "unknown" ? "tool_unidentified" : "tool_not_allowed";
+}
+
+const CATEGORY_WORDS: Readonly<Record<ToolCategory, string>> = {
+	shell: "una herramienta de consola",
+	files: "una herramienta de archivos",
+	web: "una herramienta web",
+	subagent: "una herramienta de subagentes",
+	mcp: "una herramienta de un servidor MCP",
+	code: "una herramienta que ejecuta código",
+	pause: "una herramienta de pausa",
+	clock: "una herramienta que da la hora",
+	message: "una herramienta de mensajes al usuario",
+	question: "una herramienta de preguntas al usuario",
+	resource: "un lector de recursos MCP",
+	unknown: "una herramienta que PODA no conoce",
+};
+/** What to call a tool on the screen: its name only when it is one of the known ones. */
+export const toolWords = (signal: Pick<ToolSignal, "known" | "category">): string => (signal.known ? `la herramienta «${signal.known}»` : CATEGORY_WORDS[signal.category]);
+
+/** What the user reads when a session is stopped: what was seen, and no more than that. */
+export function stopWords(cli: string, signal: ToolSignal): string {
+	const reason = reasonOf(signal);
+	if (reason === "event_incomplete") return `${cli} envió un evento cortado que hablaba de una herramienta. Detuve la sesión por precaución: no sé cuál era ni si llegó a usarla.`;
+	if (reason === "event_incompatible") return `${cli} envió un evento sobre herramientas con un formato que PODA no reconoce. Detuve la sesión por precaución: puede deberse a un cambio de versión de ${cli}, y no sé si llegó a usar algo.`;
+	const words: Readonly<Record<ToolState, readonly [string, string]>> = {
+		requested: ["pidió", "No sé si llegó a ejecutarse."],
+		started: ["empezó a usar", "No sé qué llegó a hacer: comprueba si cambió algo."],
+		finished: ["terminó de usar", "La acción ya había acabado cuando la detecté, así que no la impedí: comprueba si cambió algo."],
+		rejected: ["intentó usar", `${cli} dice que la rechazó.`],
+		failed: ["intentó usar", `${cli} dice que falló, pero eso no prueba que no hiciera nada.`],
+		unknown: ["mencionó", "No sé si llegó a ejecutarse."],
+	};
+	const [did, effects] = words[signal.state];
+	if (reason === "tool_unidentified") return `La sesión ${did} una herramienta que ${cli} no identifica de una forma que PODA entienda. La detuve por precaución: puede deberse a un cambio de versión de ${cli}. ${effects}`;
+	const codeMode = cli === "codex" && signal.known === "exec" ? " Es su modo de código, que PODA apaga al abrir codex: o el modelo lo pidió de todas formas, o esta versión de codex no respeta ese ajuste. Si se repite, es lo segundo." : signal.known && INTERNAL_TOOLS.has(signal.known) ? ` Es una herramienta propia de ${cli}, que no pasa por PODA.` : "";
+	return `La sesión ${did} ${toolWords(signal)}, que no es idu_do. La detuve.${codeMode} ${effects}`;
+}
+
+/** The same for whoever goes on with the task, in one line. */
+export function isolationNote(cli: string, found: IsolationDiagnosis): string {
+	const effects = { finished: "the CLI says it finished, so it may have changed something", rejected: "the CLI says it refused it", failed: "the CLI says it failed, effects unknown", requested: "effects unknown", started: "effects unknown", unknown: "effects unknown" }[found.state];
+	const { trace } = found;
+	const where = !trace ? [] : [
+		trace.relation === "same_call" ? "same call as an accepted one" : trace.relation === "other_call" ? "not one of the accepted calls" : "without an id to compare",
+		...(trace.before === null ? [] : [`${trace.before} accepted before, ${trace.open} still open`]),
+	];
+	const seen = [found.reason, `tool ${found.category}${found.tool ? ` ${found.tool}` : ""}`, `state ${found.state}`, `event ${found.event}`, found.certainty, ...where, ...(found.bytes === null ? [] : [`${found.bytes} B`])].join(", ");
+	return `${cli} isolation${found.version ? ` (version ${found.version})` : ""}: PODA stopped the session [${seen}]; ${effects}. Not a quota or provider failure. Check the files before repeating its work.`;
 }
 
 /** The context of the last request of a run: CLIs report each step, and only the last one is the size of the conversation now. */

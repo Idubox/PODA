@@ -43,8 +43,13 @@ export function readClaudeLiveMessagesPreference(path = podaLiveMessagesPrefPath
 	}
 }
 
-/** Saves the preference, keeping the other settings of the file. It throws when the file is there and cannot be read: it is not written over. */
+/** Saves the preference, keeping the other settings of the file. */
 export function saveClaudeLiveMessagesPreference(enabled: boolean, path = podaLiveMessagesPrefPath()): void {
+	savePodaTerminalSetting(LIVE_MESSAGES_PREF, enabled, path);
+}
+
+/** Saves one setting of the terminal, keeping the others. It throws when the file is there and cannot be read: it is not written over. */
+export function savePodaTerminalSetting(name: string, value: unknown, path = podaLiveMessagesPrefPath()): void {
 	let saved: object = {};
 	if (existsSync(path)) {
 		const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
@@ -52,7 +57,7 @@ export function saveClaudeLiveMessagesPreference(enabled: boolean, path = podaLi
 		saved = parsed;
 	}
 	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, `${JSON.stringify({ ...saved, [LIVE_MESSAGES_PREF]: enabled }, null, 2)}\n`, "utf8");
+	writeFileSync(path, `${JSON.stringify({ ...saved, [name]: value }, null, 2)}\n`, "utf8");
 }
 
 /** `PODA_CLAUDE_LIVE_MESSAGES=1` or `0` wins; without it, the saved preference, off by default. */
@@ -120,6 +125,39 @@ const signatureOf = (address: PodaInboxAddress, seq: number, text: string, criti
 /** What the result that carries a message says of it: seen in the output of the orchestrator, it proves that the result arrived. */
 const receiptOf = (address: PodaInboxAddress, seq: number): string => createHmac("sha256", address.key).update(JSON.stringify(["receipt", basename(address.dir), seq])).digest("hex").slice(0, 32);
 
+/** What the screen notes for `idu_do` about the turn, apart from the messages: it is no text of the user and nobody is told of it. */
+const NOTE_FILE = "turn.note";
+/** An agent that the user named did not start because of the maximum of its quota: `idu_do` writes it and the screen tells the user. */
+const REFUSED_FILE = /^limit-[a-z0-9][\w.-]{0,63}\.refused$/;
+/** The user allows one run of that agent past the maximum: the screen writes it and `idu_do` spends it. */
+const exceptionFile = (slot: string): string => `limit-${slot.toLowerCase()}.allowed`;
+const refusedFile = (slot: string): string => `limit-${slot.toLowerCase()}.refused`;
+
+// The name of the file is signed too: one of these cannot be passed off as another.
+const sideSignatureOf = (address: PodaInboxAddress, name: string, text: string): string => createHmac("sha256", address.key).update(JSON.stringify(["side", basename(address.dir), name, text])).digest("hex");
+
+/** Whole or not at all: it gets its name once it is written. Throws. */
+function writeSide(address: PodaInboxAddress, name: string, text: string): void {
+	const draft = join(address.dir, `${name}-${randomBytes(4).toString("hex")}.draft`);
+	writeFileSync(draft, JSON.stringify({ text, mac: sideSignatureOf(address, name, text) }), { encoding: "utf8", flag: "wx", mode: 0o600 });
+	renameSync(draft, join(address.dir, name));
+}
+
+/** The text of one of those files, or null when it is not there or was not written by the other side of this turn. `at`: where it is now. */
+function readSide(address: PodaInboxAddress, name: string, at = name): string | null {
+	try {
+		const path = join(address.dir, at);
+		const info = lstatSync(path);
+		if (!info.isFile() || info.size > MAX_FILE_BYTES) return null;
+		const { text, mac } = JSON.parse(readFileSync(path, "utf8")) as { text?: unknown; mac?: unknown };
+		if (typeof text !== "string" || typeof mac !== "string") return null;
+		const [given, own] = [Buffer.from(mac), Buffer.from(sideSignatureOf(address, name, text))];
+		return given.length === own.length && timingSafeEqual(given, own) ? text : null;
+	} catch {
+		return null;
+	}
+}
+
 /** True when this rename happened. False when the file was not there any more, or could not be moved. */
 function moved(from: string, to: string): boolean {
 	try {
@@ -155,8 +193,11 @@ export class PodaTurnOutbox {
 	private native = false;
 	/** Not known to be delivered. Without a `seq`, it was never written. */
 	private items: OutboxItem[] = [];
-	/** Taken or written to stdin before the turn was over, without a receipt so far. */
+	/** Taken or written to stdin before the turn was over, without a CLI receipt so far. */
 	private doubtful: OutboxItem[] = [];
+	/** Confirmed only as returned by `idu_do` over loopback MCP (not yet echoed by the CLI). */
+	private mcpReturned = new Set<string>();
+	private mcpNews: PodaHeldMessage[] = [];
 	/** Delivered and not told yet by `collect`. */
 	private news: PodaHeldMessage[] = [];
 	private count = 0;
@@ -189,7 +230,13 @@ export class PodaTurnOutbox {
 		this.native = true;
 	}
 
-	/** Every line that the orchestrator prints goes through here, also after `withdraw`: only a replay with the message's top-level uuid is proof. */
+	/**
+	 * Every line that the orchestrator prints goes through here, also after `withdraw`:
+	 * - Native mode: only a top-level replay with the message's uuid is proof.
+	 * - Bridge structured receipt (`poda_mcp_receipt`):
+	 *   - `stage: "mcp_returned"` proves ONLY that `idu_do` returned the message to the CLI bridge (intermediate state, NOT delivered).
+	 *   - `stage: "cli_received"` proves the CLI echoed the verified receipt (same evidence bar as Claude/OpenCode/Codex `tool_result`).
+	 */
 	public heard(line: string): void {
 		if (this.native) {
 			const uuid = replayUuidOf(line);
@@ -201,16 +248,46 @@ export class PodaTurnOutbox {
 			for (const { seq } of known) if (seq !== null) moved(join(this.address.dir, fileOf(seq, "json")), join(this.address.dir, fileOf(seq, "taken")));
 			return;
 		}
+		if (line.includes('"poda_mcp_receipt"')) {
+			try {
+				const parsed = JSON.parse(line) as { type?: unknown; stage?: unknown; receipts?: unknown };
+				if (parsed.type === "poda_mcp_receipt" && Array.isArray(parsed.receipts)) {
+					const tokens = new Set(parsed.receipts.filter((r): r is string => typeof r === "string" && /^[0-9a-f]{32}$/i.test(r)));
+					const known = [...this.doubtful, ...this.items].filter(({ seq }) => seq !== null && tokens.has(receiptOf(this.address, seq)));
+					if (known.length === 0) return;
+					if (parsed.stage === "mcp_returned") {
+						for (const item of known) {
+							if (this.mcpReturned.has(item.id)) continue;
+							this.mcpReturned.add(item.id);
+							this.mcpNews.push({ id: item.id, text: item.text });
+						}
+						return;
+					}
+					if (parsed.stage === "cli_received") {
+						this.settle(known);
+						return;
+					}
+					return;
+				}
+			} catch {
+				// Fall through to plain check only for valid structured lines; malformed bridge receipt proves nothing.
+				return;
+			}
+		}
 		const known = [...this.doubtful, ...this.items].filter(({ seq }) => seq !== null && line.includes(receiptOf(this.address, seq)));
 		if (known.length === 0) return;
 		this.settle(known);
 	}
 
 	private settle(known: readonly OutboxItem[]): void {
+		const seenIds = new Set(this.given.map((item) => item.id));
+		const fresh = known.filter((item) => !seenIds.has(item.id));
 		this.doubtful = this.doubtful.filter((item) => !known.includes(item));
 		this.items = this.items.filter((item) => !known.includes(item));
-		this.given.push(...known);
-		this.news.push(...known);
+		for (const item of known) this.mcpReturned.delete(item.id);
+		if (fresh.length === 0) return;
+		this.given.push(...fresh);
+		this.news.push(...fresh);
 	}
 
 	/** Keeps a message for this turn and returns its id, or null when there is no room for it. */
@@ -222,7 +299,18 @@ export class PodaTurnOutbox {
 	}
 
 	private find(id: string): OutboxItem | undefined {
-		return this.items.find((item) => item.id === id) ?? this.doubtful.find((item) => item.id === id);
+		return this.items.find((item) => item.id === id) ?? this.doubtful.find((item) => item.id === id) ?? (this.given.find((item) => item.id === id) as OutboxItem | undefined);
+	}
+
+	/** Sequence number of a message in this turn, when assigned. */
+	public seqOf(id: string): number | null {
+		return this.find(id)?.seq ?? null;
+	}
+
+	/** HMAC receipt token of a message in this turn (never persisted raw; hash before saving). */
+	public receiptOfId(id: string): string | null {
+		const seq = this.find(id)?.seq ?? null;
+		return seq !== null ? receiptOf(this.address, seq) : null;
 	}
 
 	/** The top-level uuid of the message's JSON line. */
@@ -248,15 +336,55 @@ export class PodaTurnOutbox {
 		if (item) item.sent = false;
 	}
 
+	private openDir(): void {
+		if (existsSync(this.address.dir)) return;
+		mkdirSync(this.root, { recursive: true });
+		sweep(this.root);
+		mkdirSync(this.address.dir, { mode: 0o700 });
+	}
+
+	/** Leaves the note of the turn for `idu_do`, once. Without it `idu_do` goes on as if there was none. */
+	public note(text: string): void {
+		if (!this.open) return;
+		try {
+			this.openDir();
+			writeSide(this.address, NOTE_FILE, text);
+		} catch {
+			// Only what it said is missing.
+		}
+	}
+
+	/** Lets one run of that agent start past the maximum of its quota, in this turn. False when it could not be left there. */
+	public allowOnce(slot: string): boolean {
+		if (!this.open) return false;
+		try {
+			this.openDir();
+			writeSide(this.address, exceptionFile(slot), randomUUID());
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** The agents that did not start since the last time this was asked, as `idu_do` tells it. */
+	public refusals(): readonly string[] {
+		try {
+			return readdirSync(this.address.dir).filter((name) => REFUSED_FILE.test(name)).flatMap((name) => {
+				const text = readSide(this.address, name);
+				rmSync(join(this.address.dir, name), { force: true });
+				return text === null ? [] : [text];
+			});
+		} catch {
+			// No folder: nothing was refused. One that could not be removed is told again at worst.
+			return [];
+		}
+	}
+
 	private write(text: string, critico: boolean): number | null {
 		const seq = this.seq + 1;
 		const { dir } = this.address;
 		try {
-			if (!existsSync(dir)) {
-				mkdirSync(this.root, { recursive: true });
-				sweep(this.root);
-				mkdirSync(dir, { mode: 0o700 });
-			}
+			this.openDir();
 			// Whole or not at all: it gets the name that `idu_do` looks for once it is written.
 			const draft = join(dir, `${seq}.draft`);
 			writeFileSync(draft, JSON.stringify({ seq, text, critico, mac: signatureOf(this.address, seq, text, critico) }), { encoding: "utf8", flag: "wx", mode: 0o600 });
@@ -267,6 +395,11 @@ export class PodaTurnOutbox {
 			this.open = false;
 			return null;
 		}
+	}
+
+	/** Messages newly confirmed at loopback MCP reply stage (`idu_do` returned them to the CLI, echo still pending). */
+	public collectMcpReturned(): readonly PodaHeldMessage[] {
+		return this.mcpNews.splice(0);
 	}
 
 	/** The messages known to be delivered since the last time this was asked. */
@@ -283,7 +416,7 @@ export class PodaTurnOutbox {
 		const back: OutboxItem[] = [];
 		const doubtful: OutboxItem[] = [];
 		for (const item of this.items) {
-			if (item.sent) doubtful.push(item);
+			if (item.sent || this.mcpReturned.has(item.id)) doubtful.push(item);
 			else if (item.seq === null || this.takeBack(item.seq)) back.push(item);
 			else doubtful.push(item);
 		}
@@ -360,6 +493,32 @@ export class PodaUserInbox {
 		} catch {
 			return null;
 		}
+	}
+
+	private noted: string | null = null;
+
+	/** The note that the screen of this turn left, or null while there is none, or when it is not its own. */
+	public note(): string | null {
+		return (this.noted ??= readSide(this.address, NOTE_FILE));
+	}
+
+	/** Tells the screen that an agent named by the user did not start. False when it could not be told. */
+	public refuse(slot: string, text: string): boolean {
+		try {
+			if (!REFUSED_FILE.test(refusedFile(slot))) return false;
+			mkdirSync(this.address.dir, { recursive: true, mode: 0o700 });
+			writeSide(this.address, refusedFile(slot), text);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Spends the exception that the user gave for that agent, if there is one. Of two runs that want it, one gets it. */
+	public takeException(slot: string): boolean {
+		const name = exceptionFile(slot);
+		const spent = `${name}-${randomBytes(4).toString("hex")}.spent`;
+		return moved(join(this.address.dir, name), join(this.address.dir, spent)) && readSide(this.address, name, spent) !== null;
 	}
 
 	/** The messages that nobody took, oldest first, up to the first that cannot be read now: those after it wait, so that the order holds. */

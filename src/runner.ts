@@ -13,10 +13,11 @@ import {
 	existsSync,
 	readSync,
 } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, relative, resolve, sep } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IDU_HOME } from "./config.js";
+import { getIduHome } from "./config-defaults.js";
 import type { FailureOrigin, RunnerSpec, RunRecord, SessionTreeEntry, StructuredErrorClass } from "./types.js";
 import { trustedUsage } from "./cli-capabilities.js";
 import { captureCliFingerprint, computeBriefHash } from "./cli-fingerprint.js";
@@ -31,7 +32,7 @@ import { closeLeftoverServers } from "./leftover-servers.js";
 import { isProcessAlive, sampleProcessRssBytes } from "./process-utils.js";
 import { killChildTreeAsync, probeRunDescendants } from "./poda/terminal/process-kill.js";
 import { cleanupRunTmp, prepareRunTmp, sweepStaleRunTmp } from "./run-tmp.js";
-import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
+import { shouldCountTurn, canonicalHarnessName, runSucceeded } from "./session-policy.js";
 import { higherTier } from "./data-tiers.js";
 import { getSessionKey, extractNativeSessionId } from "./session-ids.js";
 import { describeOutcome, extractSummaryOutcome } from "./summary.js";
@@ -54,8 +55,10 @@ import { resolveEcosystemEnvOverrides } from "./ecosystem/env-overrides.js";
 import {
 	detectOpenCodeEngramServer,
 	ensureReadOnlyEngramShim,
+	findRealEngramBinary,
 	mergeOpenCodeReadOnlyEngramConfig,
 } from "./worker-memory.js";
+import { stripDirFromPath } from "./engram-readonly-shim.js";
 import { cleanupWorkerCapsule, sweepStaleCapsules } from "./worker-capsule.js";
 import {
 	OPENCODE_BACKGROUND_SILENCE_MS,
@@ -164,45 +167,67 @@ export function buildWorkerSpawnEnv(
 	}
 	// Prepend the platform-native read-only `engram` shim (`engram.exe` on
 	// Windows via built-in csc.exe, executable `engram` script on POSIX) to
-	// PATH and point ENGRAM_BIN at it so ANY harness (`cmdc`, `agy`, `mcode`,
-	// `codex`, `pi`, `gentle-shell`, `claude`, `qwen`) or shell command
-	// invoking `engram` is enforced at the Engram MCP server boundary.
+	// PATH and point ENGRAM_BIN at it ONLY when a real `engram` binary exists
+	// outside the shim directory. When Engram is absent, strip any inherited
+	// shim entry from PATH/env without deleting binaries on disk so workers
+	// never hit a dangling shim (which can hang Windows with a modal dialog).
 	if (merged.IDU_WORKER === "true" && merged.IDU_WORKER_ENGRAM_WRITE === "false") {
 		try {
-			const shimScriptPath = join(dirname(fileURLToPath(import.meta.url)), "engram-readonly-shim.js");
-			const shim = ensureReadOnlyEngramShim(iduHome ?? IDU_HOME, shimScriptPath);
-			if (shim) {
-				const { shimDir, shimBin } = shim;
-				const normShimDir = resolve(shimDir).toLowerCase();
-				const pathKeys = Object.keys(merged).filter((k) => k.toLowerCase() === "path");
-				const primaryPathKey = pathKeys[0] ?? "PATH";
-				const currentPath = pathKeys.map((k) => merged[k]).find((v) => Boolean(v)) ?? "";
+			const shimDirCandidate = join(iduHome ?? IDU_HOME, "runtime", "readonly-engram-bin");
+			const normShimDir = resolve(shimDirCandidate).toLowerCase();
+			const pathKeys = Object.keys(merged).filter((k) => k.toLowerCase() === "path");
+			const primaryPathKey = pathKeys[0] ?? "PATH";
+			const currentPath = pathKeys.map((k) => merged[k]).find((v) => Boolean(v)) ?? "";
+			const realEngram = findRealEngramBinary(merged, shimDirCandidate);
 
-				// Only forward IDU_REAL_ENGRAM_BIN when the host explicitly supplied an
-				// out-of-PATH ENGRAM_BIN; otherwise let the shim resolve `engram` on
-				// stripped PATH so we do not needlessly hand the unshimmed binary path
-				// to shell-capable workers.
-				const explicitRealBin = merged.ENGRAM_BIN?.trim();
-				if (explicitRealBin && !resolve(explicitRealBin).toLowerCase().startsWith(normShimDir)) {
-					merged.IDU_REAL_ENGRAM_BIN = explicitRealBin;
-				} else {
-					delete merged.IDU_REAL_ENGRAM_BIN;
-				}
-				merged.IDU_ENGRAM_SHIM_DIR = shimDir;
-				merged.ENGRAM_BIN = shimBin;
-
-				const alreadyPrepended = currentPath
-					.split(delimiter)
-					.some((seg) => seg && resolve(seg).toLowerCase() === normShimDir);
-				const nextPath = alreadyPrepended
-					? currentPath
-					: currentPath
-						? `${shimDir}${delimiter}${currentPath}`
-						: shimDir;
+			if (!realEngram) {
+				const cleanedPath = stripDirFromPath(currentPath, shimDirCandidate);
 				for (const key of pathKeys) {
 					if (key !== primaryPathKey) delete merged[key];
 				}
-				merged[primaryPathKey] = nextPath;
+				if (cleanedPath) merged[primaryPathKey] = cleanedPath;
+				else delete merged[primaryPathKey];
+				if (merged.IDU_ENGRAM_SHIM_DIR && resolve(merged.IDU_ENGRAM_SHIM_DIR).toLowerCase() === normShimDir) {
+					delete merged.IDU_ENGRAM_SHIM_DIR;
+				}
+				if (merged.ENGRAM_BIN && resolve(merged.ENGRAM_BIN).toLowerCase().startsWith(normShimDir)) {
+					delete merged.ENGRAM_BIN;
+				}
+				if (merged.IDU_REAL_ENGRAM_BIN && resolve(merged.IDU_REAL_ENGRAM_BIN).toLowerCase().startsWith(normShimDir)) {
+					delete merged.IDU_REAL_ENGRAM_BIN;
+				}
+			} else {
+				const shimScriptPath = join(dirname(fileURLToPath(import.meta.url)), "engram-readonly-shim.js");
+				const shim = ensureReadOnlyEngramShim(iduHome ?? IDU_HOME, shimScriptPath);
+				if (shim) {
+					const { shimDir, shimBin } = shim;
+					const resolvedShimDir = resolve(shimDir).toLowerCase();
+					// Only forward IDU_REAL_ENGRAM_BIN when the host explicitly supplied an
+					// out-of-PATH ENGRAM_BIN; otherwise let the shim resolve `engram` on
+					// stripped PATH so we do not needlessly hand the unshimmed binary path
+					// to shell-capable workers.
+					const explicitRealBin = merged.ENGRAM_BIN?.trim();
+					if (explicitRealBin && !resolve(explicitRealBin).toLowerCase().startsWith(resolvedShimDir)) {
+						merged.IDU_REAL_ENGRAM_BIN = explicitRealBin;
+					} else {
+						delete merged.IDU_REAL_ENGRAM_BIN;
+					}
+					merged.IDU_ENGRAM_SHIM_DIR = shimDir;
+					merged.ENGRAM_BIN = shimBin;
+
+					const alreadyPrepended = currentPath
+						.split(delimiter)
+						.some((seg) => seg && resolve(seg).toLowerCase() === resolvedShimDir);
+					const nextPath = alreadyPrepended
+						? currentPath
+						: currentPath
+							? `${shimDir}${delimiter}${currentPath}`
+							: shimDir;
+					for (const key of pathKeys) {
+						if (key !== primaryPathKey) delete merged[key];
+					}
+					merged[primaryPathKey] = nextPath;
+				}
 			}
 		} catch {
 			// Best-effort OS shim: never block worker startup.
@@ -262,7 +287,7 @@ function usageBefore(spec: RunnerSpec): (RunRecord["usage"] | undefined)[] {
 	try {
 		const runs = loadSessionTree()[getSessionKey(spec.workingDir, spec.sessionId)]?.runs ?? [];
 		const records = runs.filter((id) => id !== spec.runId).map((id) => JSON.parse(readFileSync(join(dirname(spec.sessionPath), `${id}.json`), "utf8")) as RunRecord);
-		const counted = records.filter((run) => run.usage?.captured || run.status === "completed").map((run) => run.usage);
+		const counted = records.filter((run) => run.usage?.captured || runSucceeded(run)).map((run) => run.usage);
 		return counted.length > 0 ? counted : [undefined];
 	} catch {
 		return [undefined];
@@ -648,7 +673,12 @@ async function runDaemon(): Promise<void> {
 					record.failureOrigin = "worker_exit";
 				}
 				record.resultSummary = redactSecretsInText(describeOutcome(summaryOutcome)) || `Process exited with code ${exitCode}`;
-				if (summaryOutcome.incomplete) record.incomplete = true;
+				if (summaryOutcome.incomplete) {
+					record.incomplete = true;
+					// Keep the origin of a cut that did not fail the CLI (for example a provider cut on exit 0).
+					if (summaryOutcome.errorClass) record.errorClass = summaryOutcome.errorClass;
+					if (summaryOutcome.failureOrigin) record.failureOrigin = summaryOutcome.failureOrigin;
+				}
 			}
 		}
 
@@ -1065,9 +1095,19 @@ export function cleanupFiles(spec: RunnerSpec): void {
 			unlinkSync(spec.specPath);
 		} catch {}
 	}
-	if (spec.capsuleDir) {
+	// The capsule of another run that is still at work is never taken away, whatever this spec says.
+	if (spec.capsuleDir && !capsuleOfAnotherAtWork(spec.capsuleDir, spec.runId)) {
 		cleanupWorkerCapsule(spec.capsuleDir);
 	}
+}
+
+/** Whether a folder is, or is inside, the capsule of a different run whose pid files are still there. */
+function capsuleOfAnotherAtWork(capsuleDir: string, runId: string): boolean {
+	const runtime = join(getIduHome(), "runtime");
+	const [name = ""] = relative(join(runtime, "capsules"), resolve(capsuleDir)).split(sep);
+	// Some capsules carry the kind of home before the id of the run.
+	const owner = name.replace(/^(?:codex|qwen)-home-/, "");
+	return owner !== "" && owner !== ".." && owner !== runId && ["pid", "runner.pid"].some((kind) => existsSync(join(runtime, `${owner}.${kind}`)));
 }
 
 // Only start the daemon when this file is the process entry point. Importing it

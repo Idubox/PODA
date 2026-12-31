@@ -128,17 +128,19 @@ test("role: with all its agents out of quota or paused, none is started and the 
 });
 
 test("audits: the work that an auditor was shown whole is what it judged, also of several agents", () => {
-	const first = run("work-1", 30, { wrote: true, changed: ["src/a.ts"] });
-	const second = run("work-3", 20, { wrote: true, changed: ["src/b.ts", "src/c.ts"] });
-	const other = run("work-1", 20, { wrote: true, changed: ["src/a.ts"], parent: "poda-terminal:otra:1" });
+	const first = run("work-1", 30, { wrote: true, changed: ["src/a.ts"], fileHashes: { "src/a.ts": "a1" } });
+	const second = run("work-3", 20, { wrote: true, changed: ["src/b.ts", "src/c.ts"], fileHashes: { "src/b.ts": "b1", "src/c.ts": "c1" } });
+	const other = run("work-1", 40, { wrote: true, changed: ["src/a.ts"], parent: "poda-terminal:otra:1" });
 	const past = [first, second, other];
 	const shown = (files: string[]) => reviewedRuns(past, "poda-terminal:t:3", NOW, files);
 	assert.deepEqual(shown(["src/a.ts", "src\\b.ts", "src/c.ts"]), [first.runId, second.runId]);
 	assert.deepEqual(shown(["src/a.ts", "src/b.ts"]), [first.runId], "half of the second was not shown");
 	assert.deepEqual(shown([]), []);
-	const audit = (fields: Partial<PodaDelegationRecord>) => run("audit-1", 5, { reviewed: [first.runId!, second.runId!], ...fields });
+	const audit = (fields: Partial<PodaDelegationRecord>, a = "a1") => run("audit-1", 5, { reviewed: [first.runId!, second.runId!], evidence: { files: ["src/a.ts", "src/b.ts", "src/c.ts"], coverage: "full", hashes: { "src/a.ts": a, "src/b.ts": "b1", "src/c.ts": "c1" } }, ...fields });
 	assert.deepEqual([...verifiedRuns([...past, audit({ clean: true, verdict: "clean" })])], [first.runId, second.runId]);
 	assert.equal(verifiedRuns([...past, audit({ verdict: "inconclusive" })]).size, 0);
+	const between = run("work-2", 10, { wrote: true, changed: ["src/a.ts"], fileHashes: { "src/a.ts": "a2" } });
+	assert.deepEqual([...verifiedRuns([...past, between, audit({ clean: true, verdict: "clean" }, "a2")])], [second.runId], "what the auditor saw is no longer what the first one left");
 	assert.deepEqual([...verifiedRuns([...past, audit({ clean: true }), audit({ attributed: { [first.runId!]: 1 }, defects: 1 })])], [second.runId], "another audit found something in it");
 });
 

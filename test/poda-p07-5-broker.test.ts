@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { request as httpRequest } from "node:http";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { P07_5_BROKER_SCRIPT, podaRealUsageReadingRefusal, startPodaOperationalBroker, type PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
 import { readPodaUsageReport } from "../src/poda/p07-5-usage-report.js";
+import { ownPort } from "./poda-broker-port.js";
 
 function sha256(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
@@ -69,7 +70,6 @@ async function startTestBroker(overrides: {
 	mkdirSync(controlDir, { recursive: true });
 	writeFileSync(join(controlDir, "commands.jsonl"), "", "utf8");
 	const token = "test-capability-token-0123456789";
-	const port = 18000 + Math.floor(Math.random() * 1000);
 	const config = {
 		schemaVersion: 1,
 		missionId: "broker-test",
@@ -77,7 +77,6 @@ async function startTestBroker(overrides: {
 		executionId: "execution-assigned-by-controller",
 		expectedModel: overrides.expectedModel ?? "poda-fake-chat",
 		modelMaxTokens: 64,
-		port,
 		tokenSha256: sha256(token),
 		tokenExpiresAtEpochMs: overrides.tokenExpiresAtEpochMs ?? Date.now() + 60_000,
 		deadlineEpochMs: overrides.deadlineEpochMs ?? Date.now() + 60_000,
@@ -97,9 +96,10 @@ async function startTestBroker(overrides: {
 	};
 	const configPath = join(dir, "broker-config.json");
 	writeFileSync(configPath, JSON.stringify(config, null, 2), "utf8");
+	const own = ownPort(configPath);
 	const scriptPath = join(dir, "broker.cjs");
 	writeFileSync(scriptPath, P07_5_BROKER_SCRIPT, "utf8");
-	const child = spawn(process.execPath, [scriptPath], {
+	const child = spawn(process.execPath, [...own.args, scriptPath], {
 		env: {
 			...process.env,
 			PODA_BROKER_CONFIG: configPath,
@@ -115,7 +115,7 @@ async function startTestBroker(overrides: {
 	});
 	await waitFor(() => logs.includes("PODA_BROKER_READY"));
 	return {
-		url: `http://127.0.0.1:${port}`,
+		url: `http://127.0.0.1:${own.port()}`,
 		token,
 		dir,
 		child,
@@ -698,12 +698,14 @@ test("P07.5 operational broker re-checks revocation, cancellation, deadline and 
 	try {
 		const exited = new Promise<void>((resolve) => closing.child.once("close", () => resolve()));
 		const slow = openSlowRequest(closing);
+		// Listened to from the start: the broker may cut it before the rest of the body is sent, and nobody would be waiting for it yet.
+		const answered = slow.response.catch((error: NodeJS.ErrnoException) => error);
 		await sleep(30);
 		closing.appendControl({ cmd: "close" });
 		await fastWaitFor(() => closing.readStatus()?.closeRequested === true);
 		slow.finish();
 		// The broker leaves 120 ms after it is told to: on a loaded machine the rest of the body finds the connection already cut.
-		const reply = await slow.response.catch((error: NodeJS.ErrnoException) => error);
+		const reply = await answered;
 		if (reply instanceof Error) assert.match(String(reply.code), /^(?:ECONNRESET|EPIPE|ECONNREFUSED)$/);
 		else {
 			assert.equal(reply.status, 503);
@@ -716,6 +718,18 @@ test("P07.5 operational broker re-checks revocation, cancellation, deadline and 
 	} finally {
 		if (!closed && closing.child.exitCode === null && closing.child.signalCode === null) await closing.stop();
 	}
+});
+
+test("P07.5 operational broker: its last status is written although somebody was reading the file when it was told to close", async () => {
+	const broker = await startTestBroker();
+	const exited = new Promise<void>((resolve) => broker.child.once("close", () => resolve()));
+	// On Windows an open file cannot be replaced: held for longer than the 120 ms after which the broker used to leave.
+	const reader = openSync(join(broker.dir, "state", "status.json"), "r");
+	broker.appendControl({ cmd: "close" });
+	await sleep(600);
+	closeSync(reader);
+	await exited;
+	assert.equal(broker.readStatus()?.closeRequested, true);
 });
 
 test("P07.5 operational broker: a client that leaves is never admitted half read, and gives back its slot when it leaves in the middle", async () => {

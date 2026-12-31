@@ -19,7 +19,9 @@ export interface FakeUsage {
 export type FakeAnswer =
 	| { readonly kind: "text"; readonly text: string; readonly usage: FakeUsage }
 	/** Calls the first tool offered whose name matches; its arguments are filled from the tool's own schema. */
-	| { readonly kind: "tool"; readonly tools: readonly RegExp[]; readonly file: string; /** Writes this text in the file instead of reading it. */ readonly write?: string; /** Codex code mode: call apply_patch with this patch instead of the shell. */ readonly patch?: { readonly path: string; readonly text: string }; readonly usage: FakeUsage }
+	| { readonly kind: "tool"; readonly tools: readonly RegExp[]; readonly file: string; /** Writes this text in the file instead of reading it. */ readonly write?: string; /** Codex code mode: call apply_patch with this patch instead of the shell. */ readonly patch?: { readonly path: string; readonly text: string }; /** What a tool that takes source text is given (Codex: a script for `exec`, a patch), instead of any of that. */ readonly script?: string; /** The arguments, instead of those of `file` and `write`. */ readonly args?: Record<string, unknown>; readonly usage: FakeUsage }
+	/** Calls a tool by this exact name even if the CLI did not offer it (a forbidden tool the provider asks for). */
+	| { readonly kind: "call"; readonly name: string; readonly args?: Record<string, unknown>; readonly usage: FakeUsage }
 	/** Never answers: to see whether the CLI can be stopped. */
 	| { readonly kind: "hang" };
 
@@ -30,6 +32,8 @@ export interface FakeRequest {
 	readonly toolNames: readonly string[];
 	/** What was answered; null for a helper request, one that offers no tools (a title, a summary). */
 	readonly answer: FakeAnswer | null;
+	/** Helper kind when the request is not a main turn (`memoria` for Qwen's incremental memory extractor). */
+	readonly helper: string | null;
 	/** The tool that was called in the answer, if any. */
 	readonly called: string | null;
 }
@@ -47,6 +51,8 @@ interface OfferedTool {
 	readonly schema: Record<string, unknown>;
 	/** A freeform custom tool (`exec`), called with source text instead of JSON arguments. */
 	readonly custom?: boolean;
+	/** Responses: the group it was offered in. The call has to say it apart from the name. */
+	readonly namespace?: string;
 }
 
 const HELPER_USAGE: FakeUsage = { newInput: 1, cacheRead: 0, output: 1, reasoning: 0 };
@@ -63,7 +69,7 @@ function collectTools(raw: unknown, prefix: string, out: OfferedTool[]): void {
 		}
 		const inner = tool.function ? record(tool.function) : tool;
 		if (typeof inner.name !== "string" || out.some((item) => item.name === `${prefix}${inner.name}`)) continue;
-		out.push({ name: `${prefix}${inner.name}`, schema: record(inner.parameters ?? inner.input_schema), ...(tool.type === "custom" ? { custom: true } : {}) });
+		out.push({ name: `${prefix}${inner.name}`, schema: record(inner.parameters ?? inner.input_schema), ...(tool.type === "custom" ? { custom: true } : {}), ...(prefix ? { namespace: prefix.slice(0, -2) } : {}) });
 	}
 }
 
@@ -143,7 +149,7 @@ async function bodyOf(req: IncomingMessage): Promise<string> {
 
 interface Reply {
 	readonly text: string | null;
-	readonly call: { readonly id: string; readonly name: string; readonly args: string; readonly custom?: boolean } | null;
+	readonly call: { readonly id: string; readonly name: string; readonly args: string; readonly custom?: boolean; readonly namespace?: string } | null;
 	readonly usage: FakeUsage;
 }
 
@@ -191,7 +197,7 @@ function answerResponses(res: ServerResponse, reply: Reply, model: string, strea
 	const item = reply.call
 		? custom
 			? { type: "custom_tool_call", id: `ctc_${id}`, call_id: reply.call.id, name: reply.call.name, input: reply.call.args, status: "completed" }
-			: { type: "function_call", id: `fc_${id}`, call_id: reply.call.id, name: reply.call.name, arguments: reply.call.args, status: "completed" }
+			: { type: "function_call", id: `fc_${id}`, call_id: reply.call.id, ...(reply.call.namespace ? { namespace: reply.call.namespace, name: reply.call.name.slice(reply.call.namespace.length + 2) } : { name: reply.call.name }), arguments: reply.call.args, status: "completed" }
 		: { type: "message", id: `msg_${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: reply.text ?? "", annotations: [] }] };
 	const response = { id, object: "response", created_at: 1, model, status: "in_progress", output: [] as unknown[] };
 	const completed = {
@@ -231,6 +237,13 @@ function answerMessages(res: ServerResponse, reply: Reply, model: string, stream
 	]);
 }
 
+/** Requests that are not a main turn: no tools, or Qwen's incremental-memory-extractor helper with its one tool. */
+function helperKind(raw: string, tools: readonly OfferedTool[]): string | null {
+	if (tools.length === 0) return "sin herramientas";
+	if (tools.every((tool) => tool.name === "respond_in_schema") || /incremental-memory-extractor/i.test(raw)) return "memoria";
+	return null;
+}
+
 export async function startFakeProvider(): Promise<FakeProvider> {
 	const requests: FakeRequest[] = [];
 	let answers: readonly FakeAnswer[] = [];
@@ -247,24 +260,29 @@ export async function startFakeProvider(): Promise<FakeProvider> {
 		const raw = await bodyOf(req);
 		const body = record(JSON.parse(raw));
 		const tools = offeredTools(body);
-		const answer = tools.length === 0 ? null : (answers[Math.min(next++, answers.length - 1)] ?? null);
+		const helper = helperKind(raw, tools);
+		const answer = helper !== null ? null : (answers[Math.min(next++, answers.length - 1)] ?? null);
 		const id = `check_${++serial}`;
 		let reply: Reply = { text: "ok", call: null, usage: HELPER_USAGE };
 		if (answer?.kind === "text") reply = { text: answer.text, call: null, usage: answer.usage };
-		if (answer?.kind === "tool") {
+		if (answer?.kind === "call") {
+			reply = { text: null, call: { id: `call_${serial}`, name: answer.name, args: JSON.stringify(answer.args ?? {}) }, usage: answer.usage };
+		} else if (answer?.kind === "tool") {
 			const tool = answer.tools.map((pattern) => tools.find((candidate) => pattern.test(candidate.name))).find(Boolean);
 			const exec = tools.find((candidate) => candidate.custom && candidate.name === "exec");
-			if (tool) {
-				reply = { text: null, call: { id: `call_${serial}`, name: tool.name, args: JSON.stringify(toolArguments(tool.schema, answer.file, answer.write)) }, usage: answer.usage };
+			if (tool?.custom && answer.script !== undefined) {
+				reply = { text: null, call: { id: `call_${serial}`, name: tool.name, args: answer.script, custom: true }, usage: answer.usage };
+			} else if (tool) {
+				reply = { text: null, call: { id: `call_${serial}`, name: tool.name, args: JSON.stringify(answer.args ?? toolArguments(tool.schema, answer.file, answer.write)), ...(tool.namespace ? { namespace: tool.namespace } : {}) }, usage: answer.usage };
 			} else if (exec) {
 				// Codex's code mode: the only visible tool is custom exec, whose script calls a nested tool.
-				const script = answer.patch ? applyPatchSourceFor(answer.patch) : execSourceFor(shellCommand(answer.file, answer.write));
+				const script = answer.script ?? (answer.patch ? applyPatchSourceFor(answer.patch) : execSourceFor(shellCommand(answer.file, answer.write)));
 				reply = { text: null, call: { id: `call_${serial}`, name: exec.name, args: script, custom: true }, usage: answer.usage };
 			} else {
 				reply = { text: "that tool was not offered", call: null, usage: answer.usage };
 			}
 		}
-		requests.push({ protocol, headers: req.headers, body: raw, toolNames: tools.map((tool) => tool.name), answer, called: reply.call?.name ?? null });
+		requests.push({ protocol, headers: req.headers, body: raw, toolNames: tools.map((tool) => tool.name), answer, helper, called: reply.call?.name ?? null });
 		if (answer?.kind === "hang") return;
 		const model = typeof body.model === "string" ? body.model : "check";
 		const stream = body.stream === true;

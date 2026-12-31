@@ -4,6 +4,7 @@ import os from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
+import { ASCII_JSON } from "../../process-start.js";
 import {
 	parseDarwinProbe,
 	parseDarwinPsAndLsof,
@@ -141,7 +142,8 @@ const WINDOWS_PROCESS_LISTING_SCRIPT = [
 	"  }",
 	"});",
 	"$listeners = @(Get-NetTCPConnection -State Listen | ForEach-Object { [pscustomobject]@{ port = [int]$_.LocalPort; pid = [int]$_.OwningProcess; protocol = 'tcp'; address = [string]$_.LocalAddress } });",
-	"[pscustomobject]@{ bootTime = if ($os.LastBootUpTime) { $os.LastBootUpTime.ToUniversalTime().ToString('o') } else { 'unknown' }; logicalProcessors = [int]$env:NUMBER_OF_PROCESSORS; processes = $items; listeners = $listeners } | ConvertTo-Json -Depth 5 -Compress",
+	"[pscustomobject]@{ bootTime = if ($os.LastBootUpTime) { $os.LastBootUpTime.ToUniversalTime().ToString('o') } else { 'unknown' }; logicalProcessors = [int]$env:NUMBER_OF_PROCESSORS; processes = $items; listeners = $listeners } | ConvertTo-Json -Depth 5 -Compress |",
+	ASCII_JSON,
 ].join(" ");
 
 function createWindowsAdapter(): OsAdapter {

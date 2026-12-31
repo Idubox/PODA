@@ -4,11 +4,14 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createNativeOsAdapter } from "../src/ecosystem/adapters/index.js";
+import { idupiUpdatesPort } from "../src/poda/terminal/updates.js";
 import { askStartTime } from "../src/process-start.js";
 import { isProcessAlive } from "../src/process-utils.js";
 import {
 	killChildTreeAsync,
 	probeRunDescendants,
+	readProcessRows,
 	runProcessKind,
 	sharedServiceName,
 	type ProcessRows,
@@ -57,6 +60,19 @@ test("on Windows an idle hidden program shows no work of its own, and one with a
 	};
 	assert.equal(await workOf(idle.pid!), 0);
 	assert.equal(await workOf(busy.pid!), 1);
+});
+
+test("on Windows the list of processes is read whatever quotes and letters are in the command line of any of them", { skip: process.platform !== "win32" && "Windows only", timeout: 60_000 }, async (t) => {
+	const said = "dice “adiós” y ″fin″ «ñ» ＂€＂ 日本";
+	const one = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", said], { stdio: "ignore", windowsHide: true });
+	t.after(() => killChildTreeAsync(one));
+	await settle(500);
+	const found = await readProcessRows();
+	assert.equal(found.ok, true);
+	assert.ok(found.ok && found.rows.find((row) => row.pid === one.pid)?.commandLine.includes(said), "its command line comes whole");
+	for (const [name, list] of [["updates", await idupiUpdatesPort().processes()], ["machine", await createNativeOsAdapter().listProcesses!()]] as const) {
+		assert.ok(list.find((row) => row.pid === one.pid)?.commandLine.includes(said), name);
+	}
 });
 
 test("the probe follows only children of the tree that are not older and never crosses a shared service", async () => {
