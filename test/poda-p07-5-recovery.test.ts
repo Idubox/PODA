@@ -25,6 +25,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { P07_5_BROKER_SCRIPT, recoverPodaBrokerState } from "../src/poda/p07-5-operational-broker.js";
+import { ownPort } from "./poda-broker-port.js";
 
 const BROKER_MODULE = fileURLToPath(new URL("../src/poda/p07-5-operational-broker.js", import.meta.url));
 const MODEL = "poda-model";
@@ -196,12 +197,9 @@ async function makeLab(mode: ProviderMode, onBody?: () => void): Promise<Lab> {
 	mkdirSync(join(dir, "control"));
 	writeFileSync(join(dir, "control", "commands.jsonl"), "");
 	const start = async (fault = "") => {
-		const free = createServer();
-		await new Promise<void>((resolve) => free.listen(0, "127.0.0.1", resolve));
-		const port = (free.address() as AddressInfo).port;
-		await new Promise((resolve) => free.close(resolve));
+		const own = ownPort(join(dir, "config.json"));
 		writeFileSync(join(dir, "config.json"), JSON.stringify({
-			missionId: "m", sessionId: "s", executionId: "e", expectedModel: MODEL, modelMaxTokens: 256, port, script: [],
+			missionId: "m", sessionId: "s", executionId: "e", expectedModel: MODEL, modelMaxTokens: 256, script: [],
 			tokenSha256: createHash("sha256").update(TOKEN).digest("hex"),
 			tokenExpiresAtEpochMs: Date.now() + 120_000, deadlineEpochMs: Date.now() + 120_000,
 			requestLimits: { maxBytes: 262_144, maxConcurrent: 3, maxRequests: 64 },
@@ -211,17 +209,19 @@ async function makeLab(mode: ProviderMode, onBody?: () => void): Promise<Lab> {
 				proxy: { host: "egress-proxy", port: 8080 }, activationSha256: createHash("sha256").update(ACTIVATION).digest("hex"),
 			},
 		}));
-		const child = spawn(process.execPath, ["--require", join(dir, "preload.cjs"), join(dir, "broker.cjs")], {
+		const child = spawn(process.execPath, ["--require", join(dir, "preload.cjs"), ...own.args, join(dir, "broker.cjs")], {
 			env: {
 				...process.env, PODA_BROKER_CONFIG: join(dir, "config.json"), PODA_BROKER_STATE: state, PODA_BROKER_CONTROL: join(dir, "control"),
 				FAKE_PROVIDER_PORT: String((proxy.address() as AddressInfo).port), FAKE_ACTIVATION: ACTIVATION, FAULT: fault,
 			},
 			stdio: ["pipe", "pipe", "pipe"],
 		});
+		let said = "";
+		child.stderr!.on("data", (chunk) => (said += chunk));
 		const closed = new Promise((resolve) => child.once("close", resolve));
 		child.stdin!.write("fake-credential\n");
-		await Promise.race([new Promise((resolve) => child.stdout!.once("data", resolve)), closed.then(() => Promise.reject(new Error("the broker did not start")))]);
-		return { child, port, closed };
+		await Promise.race([new Promise((resolve) => child.stdout!.once("data", resolve)), closed.then(() => Promise.reject(new Error(`the broker did not start (${child.exitCode ?? child.signalCode}): ${said.slice(-800)}`)))]);
+		return { child, port: own.port(), closed };
 	};
 	const close = async () => {
 		for (const socket of sockets) socket.destroy();

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -307,7 +307,8 @@ test("canary wait: global wait counts once across 3 active runs, tracks firstAle
 	await flush();
 });
 
-test("opencode 2.6.7 real opencodeCleanConfig probe: check whether idu-pi_idu_do or execute is offered (isolated fake HTTP + fake MCP)", async () => {
+test("opencode 2.6.7 real opencodeCleanConfig probe: check whether idu-pi_idu_do or execute is offered (isolated fake HTTP + fake MCP)", async (t) => {
+	if (spawnSync(process.platform === "win32" ? "where" : "which", ["opencode"], { windowsHide: true }).status !== 0) return t.skip("opencode CLI not installed on this runner");
 	const root = mkdtempSync(join(tmpdir(), "poda-oc-codemode-"));
 	let fakeServer: ReturnType<typeof createServer> | null = null;
 	const seenTools: string[][] = [];
@@ -388,8 +389,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			let err = "";
 			child.stdout.on("data", (c) => (out += String(c)));
 			child.stderr.on("data", (c) => (err += String(c)));
-			const code = await new Promise<number | null>((resolveExit) => {
+			const code = await new Promise<number | null>((resolveExit, reject) => {
 				const kill = setTimeout(() => child.kill(), 45_000);
+				// One that cannot start fails here. Without this, the server below stayed open and the file never ended.
+				child.once("error", (error) => {
+					clearTimeout(kill);
+					reject(error);
+				});
 				child.once("close", (exitCode) => {
 					clearTimeout(kill);
 					resolveExit(exitCode);
@@ -403,6 +409,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		}
 	} finally {
 		fakeServer?.close();
+		fakeServer?.closeAllConnections();
 		// Windows keeps the folder of the CLI busy for a moment after it ended.
 		rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
 	}

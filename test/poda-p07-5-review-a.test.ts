@@ -11,11 +11,12 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, type ServerResponse } from "node:http";
-import { createServer, type AddressInfo } from "node:net";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { P07_5_BROKER_SCRIPT } from "../src/poda/p07-5-operational-broker.js";
 import { podaRecoverReservations } from "../src/poda/p07-5-reservation-recovery.js";
+import { ownPort } from "./poda-broker-port.js";
 
 const MODEL = "poda-model";
 const TOKEN = "test-capability-token-0123456789";
@@ -56,22 +57,19 @@ async function oneRequest(provider: (res: ServerResponse, leave: () => void) => 
 		req.on("data", (chunk: Buffer) => { received += chunk.length; }).once("end", () => provider(res, () => client.abort()));
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-	const free = createServer();
-	await new Promise<void>((resolve) => free.listen(0, "127.0.0.1", resolve));
-	const port = (free.address() as AddressInfo).port;
-	await new Promise((resolve) => free.close(resolve));
+	const own = ownPort(join(dir, "config.json"));
 	mkdirSync(join(dir, "control"));
 	writeFileSync(join(dir, "control", "commands.jsonl"), "");
 	writeFileSync(join(dir, "preload.cjs"), PRELOAD);
 	writeFileSync(join(dir, "broker.cjs"), P07_5_BROKER_SCRIPT);
 	writeFileSync(join(dir, "config.json"), JSON.stringify({
-		missionId: "m", sessionId: "s", executionId: "e", expectedModel: MODEL, modelMaxTokens: 256, port, script: [], tokenSha256: sha(TOKEN),
+		missionId: "m", sessionId: "s", executionId: "e", expectedModel: MODEL, modelMaxTokens: 256, script: [], tokenSha256: sha(TOKEN),
 		tokenExpiresAtEpochMs: Date.now() + 60_000, deadlineEpochMs: Date.now() + 60_000,
 		requestLimits: { maxBytes: 262_144, maxConcurrent: 3, maxRequests: 64 }, budget: { maxGrossTokens: 60_000, maxNewTokens: 60_000 },
 		upstream: { mode: "real_provider", allowedHost: "api.commandcode.ai", providerPath: "/provider/v1/chat/completions", proxy: { host: "egress-proxy", port: 8080 }, activationSha256: sha(ACTIVATION) },
 	}));
 	const state = join(dir, "state");
-	const broker = spawn(process.execPath, ["--require", join(dir, "preload.cjs"), join(dir, "broker.cjs")], {
+	const broker = spawn(process.execPath, ["--require", join(dir, "preload.cjs"), ...own.args, join(dir, "broker.cjs")], {
 		env: { ...process.env, ...env, PODA_BROKER_CONFIG: join(dir, "config.json"), PODA_BROKER_STATE: state, PODA_BROKER_CONTROL: join(dir, "control"), FAKE_PROVIDER_PORT: String((server.address() as AddressInfo).port), FAKE_ACTIVATION: ACTIVATION },
 		stdio: ["pipe", "pipe", "inherit"],
 	});
@@ -80,7 +78,7 @@ async function oneRequest(provider: (res: ServerResponse, leave: () => void) => 
 	try {
 		broker.stdin!.write("fake-credential\n");
 		await new Promise((resolve) => broker.stdout!.once("data", resolve));
-		await fetch(`http://127.0.0.1:${port}/provider/v1/chat/completions`, {
+		await fetch(`http://127.0.0.1:${own.port()}/provider/v1/chat/completions`, {
 			method: "POST", signal: client.signal, headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
 			body: JSON.stringify({ model: MODEL, stream: true, max_tokens: 256, messages: [{ role: "user", content: "x".repeat(6_000) }] }),
 		}).then((response) => response.text()).catch(() => "");

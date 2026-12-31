@@ -2,13 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { request as httpRequest } from "node:http";
-import { createServer } from "node:net";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdtempSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { P07_5_BROKER_SCRIPT, podaRealUsageReadingRefusal, startPodaOperationalBroker, type PodaBrokerScriptStep } from "../src/poda/p07-5-operational-broker.js";
 import { readPodaUsageReport } from "../src/poda/p07-5-usage-report.js";
+import { ownPort } from "./poda-broker-port.js";
 
 function sha256(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
@@ -36,19 +36,6 @@ async function fastWaitFor<T>(fn: () => T | null | undefined | false, timeoutMs 
 		await sleep(2);
 	}
 	throw new Error("fastWaitFor timed out");
-}
-
-/** A port the system says is free: one taken at random may be in use, and the broker then never says it is ready. */
-async function freePort(): Promise<number> {
-	const probe = createServer();
-	await new Promise<void>((resolve, reject) => {
-		probe.once("error", reject);
-		probe.listen(0, "127.0.0.1", resolve);
-	});
-	const address = probe.address();
-	await new Promise<void>((resolve) => probe.close(() => resolve()));
-	if (!address || typeof address === "string") throw new Error("no free port");
-	return address.port;
 }
 
 interface TestBroker {
@@ -83,7 +70,6 @@ async function startTestBroker(overrides: {
 	mkdirSync(controlDir, { recursive: true });
 	writeFileSync(join(controlDir, "commands.jsonl"), "", "utf8");
 	const token = "test-capability-token-0123456789";
-	const port = await freePort();
 	const config = {
 		schemaVersion: 1,
 		missionId: "broker-test",
@@ -91,7 +77,6 @@ async function startTestBroker(overrides: {
 		executionId: "execution-assigned-by-controller",
 		expectedModel: overrides.expectedModel ?? "poda-fake-chat",
 		modelMaxTokens: 64,
-		port,
 		tokenSha256: sha256(token),
 		tokenExpiresAtEpochMs: overrides.tokenExpiresAtEpochMs ?? Date.now() + 60_000,
 		deadlineEpochMs: overrides.deadlineEpochMs ?? Date.now() + 60_000,
@@ -111,9 +96,10 @@ async function startTestBroker(overrides: {
 	};
 	const configPath = join(dir, "broker-config.json");
 	writeFileSync(configPath, JSON.stringify(config, null, 2), "utf8");
+	const own = ownPort(configPath);
 	const scriptPath = join(dir, "broker.cjs");
 	writeFileSync(scriptPath, P07_5_BROKER_SCRIPT, "utf8");
-	const child = spawn(process.execPath, [scriptPath], {
+	const child = spawn(process.execPath, [...own.args, scriptPath], {
 		env: {
 			...process.env,
 			PODA_BROKER_CONFIG: configPath,
@@ -129,7 +115,7 @@ async function startTestBroker(overrides: {
 	});
 	await waitFor(() => logs.includes("PODA_BROKER_READY"));
 	return {
-		url: `http://127.0.0.1:${port}`,
+		url: `http://127.0.0.1:${own.port()}`,
 		token,
 		dir,
 		child,
