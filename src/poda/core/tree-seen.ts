@@ -103,8 +103,9 @@ const normDir = (dir: string): string => {
 
 /** Reads and fingerprints the files, without blocking the event loop, within the snapshot's time and byte limits. */
 async function hashFiles(dir: string, files: readonly string[], budget: Budget): Promise<Hashed> {
-	const hashes: Record<string, string> = {};
-	const blobs: Record<string, string> = {};
+	// Null prototype so a file named __proto__ is an own key, not a prototype change.
+	const hashes: Record<string, string> = Object.create(null) as Record<string, string>;
+	const blobs: Record<string, string> = Object.create(null) as Record<string, string>;
 	const base = normDir(dir);
 	for (const rel of files) {
 		const why = budgetWhy(budget);
@@ -326,10 +327,10 @@ async function changesAttempt(before: TreeState, dir: string, git: GitAsync, bud
 		else if (clean || (was !== undefined && is !== undefined)) modified.push(path);
 		else unsure.push(path);
 	}
-	const fileHashes: Record<string, string> = {};
+	const hashEntries: [string, string][] = [];
 	for (const path of [...added, ...modified, ...deleted]) {
 		const hash = second.hashes[path];
-		if (hash !== undefined) fileHashes[path] = hash;
+		if (hash !== undefined) hashEntries.push([path, hash]);
 	}
 	return {
 		from: printOf(before),
@@ -338,7 +339,8 @@ async function changesAttempt(before: TreeState, dir: string, git: GitAsync, bud
 		modified,
 		deleted,
 		...(unsure.length > 0 ? { unsure } : {}),
-		...(Object.keys(fileHashes).length > 0 ? { fileHashes } : {}),
+		// Object.fromEntries keeps __proto__ as an own key in a plain object, the shape the record stores.
+		...(hashEntries.length > 0 ? { fileHashes: Object.fromEntries(hashEntries) } : {}),
 	};
 }
 
