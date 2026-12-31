@@ -20,7 +20,7 @@ The first screen is a conversation with the **orchestrator**: a CLI, a model and
   | opencode | `idu-pi_idu_do` alone, its own prompt of 1,675 characters | opened |
   | claude | `mcp__idu-pi__idu_do` alone, 0 slash commands, 0 skills, 0 plugins | opened |
   | pi / gentle-shell | `idu_do` alone via `pi-idu-do.js` request/inventory verification | opened |
-  | codex | isolated `CODEX_HOME`, `auth.json` linked, `view_image`/`apps`/`shell_tool`/`goals`/`web_search` off; `idu_do` + harmless MCP resource/message helpers | opened |
+  | codex | isolated `CODEX_HOME`, `auth.json` linked, `view_image`/`apps`/`shell_tool`/`goals`/`web_search`/`code_mode_host`/`sleep_tool` off; `idu_do` offered directly + harmless MCP resource/message helpers | opened |
   | mcode | isolated `MINIMAX_DATA_DIR`, minimal YAML disables 20 file/shell/web tools; `idu_do` + internal `task_*`/`tool_search`/`mcp_invoke` | opened |
   | commandcode | `--no-skills --no-plugins --mod cmdc-idu-do.js` sets active tools to `["idu_do"]`; `idu_do` + `search_tools` placeholder | opened |
   | antigravity | isolated `agy acp --stdio` via `agy-acp-bridge.js` with `--include-default-customizations=false`, isolated `--gemini-dir` (only auth dirs junctioned) & `--app-data-dir`, local HTTP `idu-pi` MCP; `idu_do` + built-ins | opened |
@@ -28,6 +28,9 @@ The first screen is a conversation with the **orchestrator**: a CLI, a model and
   | qwen | isolated `HOME`/`USERPROFILE`/`QWEN_RUNTIME_DIR`, OAuth files linked if present, `--core-tools none --exclude-tools ... --extensions __none__ --allowed-mcp-server-names idu-pi`; `idu_do` alone | opened |
 
   For `kimi` and `qwen`, credentials remain in the user's home and are linked without reading secrets into PODA memory; each CLI still requires a valid login/key configured by the user (`kimi login`/provider, `qwen auth`/API env, etc.).
+
+  What each CLI prevents by itself, what PODA only detects afterwards, and what stops a session: `cli-events.md`. Codex is
+  offered `idu_do` by itself, its code mode (`exec`) can run nothing, and it does not open a session until the server of idu_do answers.
 
 **opencode.** Its configuration folder is replaced by a private one (`XDG_CONFIG_HOME`) that declares only the server of idu_do and turns
 every tool off but that one, with `OPENCODE_DISABLE_CLAUDE_CODE` and `OPENCODE_DISABLE_PROJECT_CONFIG`; any `OPENCODE_*` variable of the
@@ -129,6 +132,10 @@ its reader never processes. The rule is that no message is lost in silence and n
   agent that writes. What an agent may touch is still its profile's, as idu-pi resolves it.
 - *Files.* `files` must lie inside the folder of the project, links followed, with a path of up to 500 characters and no control
   characters.
+- *Outside the project.* `look` also reads a public repository of GitHub, without credentials, or one exact file, and only if you asked for it
+  in this task or allowed it with `/fuentes`. The permission is an authorization of the task, written by the screen: no model can write
+  one, another task does not inherit it, and agents do not have it. Details: section 10 of
+  [orchestrator-capability-audit.md](orchestrator-capability-audit.md).
 - *Data.* If anything you said asks for paid models only (a password, a key, a customer), every later delegation of the session goes to
   the paid fleet, however the orchestrator words it. It can go up, never down.
 - *Spend.* Up to 4 delegations at once and 12 attempts in a turn (a refused one counts), and anything returned to the orchestrator, an
@@ -175,12 +182,15 @@ left before and after, read without calling any model. What those readings prove
   of the fleet talks to it, on an agent at work opens its terminal, on a modified file opens its diff, and on the chips (CLI, model,
   effort, agent) opens their list; a click on a list or on the `/` menu chooses. The wheel scrolls what is under it. In Windows Terminal,
   Shift and drag still selects the terminal's own way.
-- **Summary and suggestion.** After each answer of the orchestrator, a small separate call to Claude haiku writes one line about the
+- **Summary and suggestion.** Off until the user turns it on; the choice is kept in `terminal.json` (`suggestions`). `/sugerencias si` is for
+  what was talked with Claude, `todas` also for what was talked with another provider, `no` for nothing. Without a choice, also in an
+  installation that had them, nothing is sent. Nor is it with critical data or a critical fleet, or when the task has any restriction.
+  It spends the quota of Claude. After each answer of the orchestrator, a small separate call to Claude haiku writes one line about the
   session (shown after `◇` under the conversation) and a guess of the next message (in grey in the empty editor; Tab or → takes it).
   That call has no tools, no MCP server (an empty config in a private folder of its own, removed after), no settings and no saved session;
   it reads the last six messages, redacted before they are cut, and leaves out any that holds the registered key or looks like a secret.
   A suggestion that would be a command (`/...`) is dropped, so Tab never prepares one. It cost
-  about 0.001 dollars and 5 seconds when measured. It is a model, not PODA's probabilistic decider. `/sugerencias` turns it off.
+  about 0.001 dollars and 5 seconds when measured. It is a model, not PODA's probabilistic decider.
 - **Splash.** Every new session, and every start, shows the duck of the reference swimming in from outside, bobbing and leaving a wake,
   while the word PODA fades in behind it with its shadow; a few sparkles light up at the end, and after a few seconds the picture stays
   still. The first message ends it. `/nueva` and a change of CLI clear the old conversation and start again.
@@ -280,8 +290,10 @@ worker: its read-only memory policy line and, when you mention commits or branch
   repeating the final message.
 - **Token accounting.** One disjoint accounting of cache, input, output and reasoning is used by the screen, the record and the
   orchestrator; old records remain readable through their earlier tokens.
-- **`/limite`.** Shows plan and remaining quota per account, and sets a per-turn account ceiling (`/limite <account> <percent|no>`):
-  delegations are measured before and after, shared slots are marked, and an unreadable quota does not block.
+- **`/limite`.** Shows each quota group with its windows, what is left, the age of the reading and the renewal, and sets a maximum per turn
+  (`/limite <account> <percent|no>`). Past it no new agent starts on that group, named or not; `/limite permitir <agent>` allows one
+  run in that turn. The orchestrator is never stopped, the user is told once.
+  An unknown quota is not an exhausted one and does not block. See "The maximum per turn" in `spend-telemetry.md`.
 - **Audit attribution.** Writing runs record the files they changed (git status and bounded content fingerprints) and whether another
   writer overlapped them. Audit problems are attributed by their cited files, or all to a run id named in the request, and can split
   across runs. Unattributed problems are counted and visible, without blame; a role with recent unattributed problems is not called
