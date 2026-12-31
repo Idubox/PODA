@@ -1393,7 +1393,36 @@ function viewerLines(viewer: PodaViewer, width: number): Rows {
 	return { lines, meta, calls: [] };
 }
 
+function updatePickerLines(picker: PodaPicker, rows: number, actions: (PodaHitAction | null)[], width: number): (Line | { readonly line: Line; readonly selected: true })[] {
+	const head: Line[] = [];
+	const room = Math.max(1, rows - 2);
+	type Row = { readonly line: Line; readonly selected: boolean; readonly id: string };
+	const all: Row[] = [];
+	for (const [index, item] of picker.items.entries()) {
+		const selected = index === picker.index;
+		const color = item.tone === "dim" ? "dim" : item.tone === "plain" ? "plain" : item.tone;
+		const marker = selected ? "› " : "  ";
+		for (const piece of wrap(item.label, Math.max(10, width - 2))) {
+			all.push({ line: [span(marker, "title"), span(piece, color)], selected, id: item.id });
+		}
+		const parts = item.detail.split(/\s+·\s+|\r?\n/).map((part) => part.trim()).filter(Boolean);
+		for (const part of parts) {
+			for (const piece of wrap(part, Math.max(10, width - 4))) {
+				all.push({ line: [span("    ", "dim"), span(piece, item.tone === "plain" ? "dim" : item.tone)], selected, id: item.id });
+			}
+		}
+	}
+	// Keep the selected item in the window; each item may take several rows in a narrow terminal.
+	const selectedIndex = Math.max(0, all.findIndex((row) => row.selected));
+	const first = Math.max(0, Math.min(selectedIndex - Math.floor(room / 2), Math.max(0, all.length - room)));
+	const shown = all.slice(first, first + room);
+	for (const row of shown) actions.push({ kind: "picker", id: row.id });
+	const items = shown.map((row) => (row.selected ? { line: row.line, selected: true as const } : row.line));
+	return [...head, ...(items.length > 0 ? items : [[span("Sin coincidencias.", "dim")] as Line]), [], [span(picker.hint, "dim")]];
+}
+
 function pickerLines(picker: PodaPicker, rows: number, actions: (PodaHitAction | null)[] = [], width = 80): (Line | { readonly line: Line; readonly selected: true })[] {
+	if (picker.kind === "updates" || picker.kind === "update") return updatePickerLines(picker, rows, actions, width);
 	const tabLine: Line[] =
 		picker.tabs && picker.tabs.length > 0
 			? [
