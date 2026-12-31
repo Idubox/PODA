@@ -37,7 +37,7 @@ import type { PodaInfoPort } from "./info.js";
 import { isolationNote } from "./clean-clis.js";
 import { interruptCause, claudeNativeFallbackActive, PODA_CLIS, PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, podaModelsFor, promptRoom } from "./orchestrator.js";
 import type { PodaInsightCall, PodaInsightPort, PodaInsightPreference } from "./insight.js";
-import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates.js";
+import { isUpdatePending, planPodaUpdate, podaUpdateStateText, type PodaUpdateItem, type PodaUpdater } from "./updates.js";
 import type { PodaMouseEvent } from "./input.js";
 import { trimSessionMessages, type PodaProjectMemory } from "./project-memory.js";
 import { buildTaskFingerprint, classifyOperationSafety, classifyTaskTurn, extractCriticalConstraints, referenceKey, type LiveMessageState, type OperationState, type PodaTaskStore, type RecoveryPacket, type TaskAuthorization, type TaskContinuationInfo, type TaskFingerprint } from "./task-recovery.js";
@@ -121,7 +121,7 @@ export interface PodaConversationDeps {
 	readonly delegations?: PodaDelegationLedger;
 	/** Free quota readers and limit files, injectable for tests. */
 	readonly limits?: QuotaReaderDeps;
-	readonly updates?: Pick<PodaUpdater, "feed" | "auto" | "checking" | "pending" | "state" | "item" | "check" | "setAuto" | "notes" | "preview" | "request" | "cancel" | "queued">;
+	readonly updates?: Pick<PodaUpdater, "feed" | "auto" | "checking" | "pending" | "notOperational" | "state" | "item" | "lastAttempt" | "check" | "setAuto" | "notes" | "preview" | "request" | "cancel" | "queued">;
 }
 
 /** Exact agent slots named in the user's turn message, with or without @. */
@@ -2485,25 +2485,29 @@ export class PodaConversation {
 		if (kind === "updates" || kind === "update") this.openPicker(kind, true);
 	}
 
+	private updateCapabilityText(item: PodaUpdateItem): string {
+		const capability = item.capability;
+		if (!capability) return "";
+		if (capability.state === "works") return "operativa como agente · como orquestador: sin comprobar";
+		if (capability.state === "not-checked") return capability.reason === "sin comprobación local" ? "sin comprobación local" : "sin comprobar";
+		const checked = [capability.version ? `versión comprobada ${capability.version}` : "", capability.at ? `comprobada ${ago(Date.parse(capability.at))}` : ""].filter(Boolean).join(", ");
+		// A doubtful one already says so, with its date.
+		return `${capability.doubtful ? "" : "no operativa: "}${capability.reason}${checked ? ` · ${checked}` : ""}`;
+	}
+
 	private updatesList(): { title: string; items: PodaPickerItem[]; hint: string } | null {
 		const updates = this.deps.updates;
 		if (!updates) return null;
 		const pending = updates.pending();
+		const degraded = (updates.notOperational?.() ?? []).filter((item) => !pending.some((one) => one.id === item.id));
 		const checked = updates.feed ? ago(Date.parse(updates.feed.checkedAt)) : null;
 		const items: PodaPickerItem[] = [
 			{ id: "__check", label: "↻ Buscar actualizaciones", detail: updates.checking ? "buscando…" : checked ? `revisado ${checked}` : "nunca revisado", tone: "plain" },
 			{ id: "__auto", label: `${updates.auto ? "●" : "○"} Actualizar automáticamente (solo compatibles)`, detail: updates.auto ? "sí: cada una cuando nada la use" : "no: tú decides cada una", tone: updates.auto ? "good" : "dim" },
 			...pending.map((item): PodaPickerItem => {
 				const state = updates.state(item.id);
-				const text = podaUpdateStateText(state) || (updates.queued(item.id) ? "en cola" : !planPodaUpdate(item) ? "a mano" : "");
-				const capability =
-					item.capability?.state === "not-operational"
-						? `no operativa: ${item.capability.reason}`
-						: item.capability?.state === "works"
-							? "operativa"
-							: item.capability
-								? "sin comprobar"
-								: "";
+				const text = podaUpdateStateText(state) || (updates.queued(item.id) ? "en cola" : item.requiresAdmin ? "requiere administrador" : !planPodaUpdate(item) ? "a mano" : "");
+				const capability = this.updateCapabilityText(item);
 				return {
 					id: item.id,
 					label: `${item.name}  ${item.installed ?? "?"} → ${item.latest ?? "?"}`,
@@ -2516,8 +2520,22 @@ export class PodaConversation {
 								: "plain",
 				};
 			}),
+			...degraded.map((item): PodaPickerItem => {
+				const state = podaUpdateStateText(updates.state(item.id));
+				const back = updates.lastAttempt?.(item.id)?.rollback;
+				return {
+					id: item.id,
+					label: `${item.name}  ${item.installed ?? "?"}`,
+					detail: [item.status === "broken" ? "roto" : "sin actualización", this.updateCapabilityText(item), item.usedBy.length ? `lo usa: ${item.usedBy.join(", ")}` : "", state, back ? `volver: ${back}` : ""].filter(Boolean).join(" · "),
+					tone: "warn",
+				};
+			}),
 		];
-		return { title: `Actualizaciones · ${pending.length} pendientes${updates.feed ? ` de ${updates.feed.tracked}` : ""}`, items, hint: "↑↓ mover   Enter elegir   Esc cerrar" };
+		return {
+			title: `Actualizaciones · ${pending.length} pendientes${degraded.length ? ` · ${degraded.length} no operativas` : ""}${updates.feed ? ` de ${updates.feed.tracked}` : ""}`,
+			items,
+			hint: "↑↓ mover   Enter elegir   Esc cerrar",
+		};
 	}
 
 	private updateActions(): { title: string; items: PodaPickerItem[]; hint: string } | null {
@@ -2525,14 +2543,24 @@ export class PodaConversation {
 		if (!this.deps.updates || !item) return null;
 		const plan = planPodaUpdate(item);
 		const queued = this.deps.updates.queued(item.id);
+		const attempt = this.deps.updates.lastAttempt?.(item.id);
 		const items: PodaPickerItem[] = [
 			{ id: "notes", label: "Ver novedades", detail: item.notesUrl ?? "notas de la versión entre la instalada y la nueva", tone: "plain" },
 			{ id: "preview", label: "Comprobar compatibilidad", detail: "idu-pi instala la nueva en una carpeta temporal y compara lo que le pasa a la CLI", tone: "plain" },
-			plan
-				? queued
-					? { id: "cancel", label: "Quitar de la cola", detail: podaUpdateStateText(this.deps.updates.state(item.id)) || "en cola", tone: "warn" }
-					: { id: "apply", label: "Aplicar", detail: `${(item.update ?? []).join(" ")} · si está en uso, espera a que lo cierres`, tone: "good" }
-				: { id: "manual", label: "Se actualiza a mano", detail: item.notes.join(" · ") || "idu-pi no tiene un comando para esta", tone: "dim" },
+			item.requiresAdmin
+				? { id: "manual", label: "Necesita administrador", detail: "ámbito máquina: actualízala desde una terminal elevada", tone: "warn" }
+				: plan
+					? queued
+						? { id: "cancel", label: "Quitar de la cola", detail: podaUpdateStateText(this.deps.updates.state(item.id)) || "en cola", tone: "warn" }
+						: {
+								id: "apply",
+								label: "Aplicar",
+								detail: `${(item.update ?? []).join(" ")} · si está en uso, espera a que lo cierres${attempt?.rollback ? ` · volver a ${attempt.from ?? "?"}: ${attempt.rollback}` : ""}`,
+								tone: "good",
+							}
+					: isUpdatePending(item)
+						? { id: "manual", label: "A mano", detail: item.notes.join(" · ") || "PODA no reconoce la orden de instalación: actualízala tú", tone: "dim" }
+						: { id: "manual", label: "Sin versión nueva", detail: item.notes.join(" · ") || "no hay una candidata más nueva que la instalada; vuelve a buscar actualizaciones", tone: "dim" },
 			{ id: "back", label: "← Volver", detail: "", tone: "dim" },
 		];
 		const state = podaUpdateStateText(this.deps.updates.state(item.id));
@@ -2559,11 +2587,19 @@ export class PodaConversation {
 		if (id === "back" || !target || !item) return this.openPicker("updates");
 		if (id === "notes") {
 			this.openViewer(`novedades · ${item.name}`, "Leyendo…");
-			return void updates.notes(target).then((text) => this.openViewer(`novedades · ${item.name} ${item.installed ?? "?"} → ${item.latest ?? "?"}`, text), (err) => this.say("error", message(err)));
+			return void updates
+				.notes(target)
+				.then(
+					(text) => this.openViewer(`novedades · ${item.name} ${item.installed ?? "?"}${item.latest && item.latest !== item.installed ? ` → ${item.latest}` : ""}`, text),
+					(err) => this.say("error", message(err)),
+				);
 		}
 		if (id === "preview") {
 			this.host.notify(`Comprobando ${item.name}… puede tardar: instala la nueva en una carpeta temporal.`);
-			void updates.preview(target).then((state) => this.say(state.kind === "failed" ? "error" : "system", `${item.name} ${item.latest ?? ""}: ${podaUpdateStateText(state)}`)).catch((err) => this.say("error", message(err)));
+			void updates
+				.preview(target)
+				.then((state) => this.say(state.kind === "failed" ? "error" : "system", `${item.name} ${item.latest && item.latest !== item.installed ? item.latest : ""}: ${podaUpdateStateText(state)}`))
+				.catch((err) => this.say("error", message(err)));
 			return this.openPicker("update");
 		}
 		if (id === "apply") {
