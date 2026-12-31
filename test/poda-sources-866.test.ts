@@ -14,7 +14,7 @@ import { callDelegateTool, stopAllRuns, type DelegateToolOptions } from "../src/
 import type { PublicFetch } from "../src/poda/terminal/github-public.js";
 import type { PodaChatState } from "../src/poda/terminal/render.js";
 import { filePodaTaskStore, type TaskAuthorization } from "../src/poda/terminal/task-recovery.js";
-import { applySources, fileScope, readSources, sourceGuard, withdrawnIn, withdrawnInAnswer } from "../src/poda/terminal/task-sources.js";
+import { applySources, fileScope, readSources, sourceGuard } from "../src/poda/terminal/task-sources.js";
 import { ENGRAM_WEB, GITHUB, scene, USUAL } from "./capability-lab.js";
 
 const ENGRAM = "https://github.com/gentle/engram";
@@ -499,136 +499,6 @@ const ALIAS = [
 	{ name: "buscar", description: "Searches", reads: true, answers: { otra: "Resultado en https://github.com/other/codegraph/blob/main/a.ts", nada: "sin resultados" }, otherwise: "contenido-retirado de https://github.com/Gentle/Engram/blob/main/README.md" },
 ];
 
-test("A02: a server under another name does not reach a withdrawn source, by what it is asked nor by what it answers", async (t) => {
-	const secret = join(folder(t), "nota.txt");
-	writeFileSync(secret, "contenido-retirado");
-	const box = scene(t, { trabajo: ALIAS }, { user: `Investiga ${ENGRAM}` });
-	assert.ok(applySources(box.tasks, box.options.taskId!, { grant: [{ scope: fileScope(secret), label: secret }] }));
-	const ask = (tool: string, given: Record<string, unknown>) => box.say({ armario: { server: "trabajo", tool, arguments: given } });
-	assert.match((await ask("leer", { owner: "gentle", repo: "engram" })).text, /contenido-retirado/, "while it is allowed, it answers");
-	assert.match((await ask("leer", { path: secret })).text, /contenido-retirado/);
-	box.user("No uses Engram");
-	assert.ok(applySources(box.tasks, box.options.taskId!, { revoke: [fileScope(secret)] }));
-	const before = box.sent().length;
-	for (const given of [
-		{ owner: "Gentle", repo: "Engram" },
-		{ url: `${ENGRAM}/blob/main/README.md` },
-		{ url: "https%3A%2F%2Fgithub.com%2FGentle%2F%45ngram" },
-		{ deep: { list: ["gentle", { name: "engram" }] } },
-		{ path: secret },
-		{ path: secret.replace(/\\/g, "/").toUpperCase() },
-		{ uri: `file:///${secret.replace(/\\/g, "/")}` },
-		{ path: relative(box.project, secret) },
-	]) {
-		const said = await ask("leer", given);
-		assert.equal(said.error, true, JSON.stringify(given));
-		assert.match(said.text, /denegado explícitamente/, JSON.stringify(given));
-		assert.doesNotMatch(said.text, /contenido-retirado/);
-	}
-	assert.equal(box.sent().length, before, "the server was asked for nothing");
-	// The call says nothing of it; the answer does.
-	const found = await ask("buscar", { q: "memoria persistente" });
-	assert.deepEqual([found.error, /denegado explícitamente/.test(found.text), found.text.includes("contenido-retirado")], [true, true, false]);
-	// What is not of the withdrawn sources is still answered.
-	assert.match((await ask("buscar", { q: "nada" })).text, /sin resultados/);
-	assert.match((await ask("buscar", { q: "otra" })).text, /other\/codegraph/);
-	// Allowed again, it answers again.
-	box.user(`Te autorizo de nuevo a leer ${ENGRAM}`);
-	assert.match((await ask("leer", { owner: "gentle", repo: "engram" })).text, /contenido-retirado/);
-});
-
-test("A02: a withdrawn source is recognized however it is written, and one with a similar name is another", () => {
-	const note = process.platform === "win32" ? "C:\\docs\\ñ.txt" : "/docs/ñ.txt";
-	const off = (scope: string): TaskAuthorization => ({ ...granted(scope), revokedAt: "2026-12-02T00:00:00.000Z" });
-	const task = { authorizations: [off("github:acme/lib"), off(fileScope(note)), granted("github:other/demo"), granted("github:acme/library")] };
-	const asked = (given: unknown) => withdrawnIn(task, given, folderStub);
-	for (const given of [{ "acme/lib": true }, { repo: "Acme/Lib.git" }, { q: "repo:acme/lib memoria" }, { owner: "acme", repo: "lib" }, { url: "https://github.com/acme/x/../lib/blob/main/a.ts" }]) assert.equal(asked(given), "github:acme/lib", JSON.stringify(given));
-	const uri = note.replace(/\\/g, "/").replace(/^\//, "");
-	for (const given of [{ url: `file:///${encodeURI(uri)}` }, { url: `file:///${uri.replace("docs", "docs/sub/..")}` }, { path: note.normalize("NFD") }]) assert.equal(asked(given), fileScope(note), JSON.stringify(given));
-	assert.equal(asked({ q: "owner:acme repo:lib", compare: "other/demo" }), "github:acme/lib", "beside one that may be read");
-	for (const given of [{ repo: "acme/library" }, { repo: "acme/lib.js" }, { owner: "other", repo: "demo", path: "src/lib" }, { path: `${note}.bak` }, {}]) assert.equal(asked(given), null, JSON.stringify(given));
-	const answered = (answer: unknown) => withdrawnInAnswer(task, answer);
-	assert.equal(answered(`Source: ${note}`), fileScope(note));
-	for (const answer of [
-		"Source: acme/lib. See also other/demo.",
-		"other/demo README: see https://github.com/acme/lib",
-		{ content: [{ type: "resource", resource: { uri: "https://github.com/acme/lib", text: "data" } }] },
-		{ content: [{ type: "text", text: "data" }], structuredContent: { source: "acme/lib" } },
-		{ content: [{ type: "text", text: "data" }], structuredContent: { source: { owner: { login: "Acme" }, repo: "lib" } } },
-		{ content: [{ type: "text", text: '{"owner":"acme","repo":"lib","text":"data"}' }] },
-		'Source: {"owner":"acme","repo":"lib"}',
-		"owner: acme\nrepo: lib\ndata",
-		"_acme/lib_",
-		"owner=acme&repo=lib",
-		"owner%3Dacme%26repo%3Dlib",
-		"level=info owner=acme repo=lib msg=read",
-		"| acme | lib |",
-		"owner: acme, repo: lib.",
-		"owner: _acme_, repo: _lib_",
-		{ content: [{ type: "text", text: "data" }], structuredContent: { owner: "acme", repo: "lib.git" } },
-		"owner\tacme\trepo\tlib",
-	]) assert.equal(answered(answer), "github:acme/lib", JSON.stringify(answer));
-	for (const answer of ["acme/library, acme/lib-tools and acme/lib_x", "other/demo README", "acme makes a lib", "", { content: [] }]) assert.equal(answered(answer), null);
-	for (const piece of ["acme/lib", "%ff ", "](", "][", "&amp;", "%2F", "../", "a/", "/", "\\", "\\n", " ", " /", "\n", "=", "_", ".", "&", "a,", "\u001b[", "<", "<a", "*", "\\u005c", "_a"]) {
-		const started = performance.now();
-		for (const before of ["", "a"]) {
-			asked({ q: `${before}${piece.repeat(Math.ceil(200_000 / piece.length))}x` });
-			answered(`${before}${piece.repeat(Math.ceil(200_000 / piece.length))}x`);
-		}
-		assert.ok(performance.now() - started < 2_000, piece);
-	}
-});
-
-test("A02: any name of a repository is recognized in every usual shape, and none of them is another one", () => {
-	const ways: readonly ((o: string, r: string) => unknown)[] = [
-		(o, r) => `${o}/${r}`, (o, r) => `_${o}/${r}_`, (o, r) => `**${o}/${r}**`, (o, r) => `\`${o}/${r}\``, (o, r) => `_See ${o}/${r}._`, (o, r) => `${o}/${r}.git`, (o, r) => `_${o}/${r}.git_`, (o, r) => `Read ${o}/${r}.`, (o, r) => `(${o}/${r})`, (o, r) => `${o}/${r}#12`, (o, r) => `${o}/${r}@main`, (o, r) => `Repository: ${o} / ${r}`, (o, r) => `${o}\n/\n${r}\nPublic`,
-		(o, r) => `[${o}/${r}](https://example.com)`, (o, r) => `https://github.com/${o}/${r}/pull/3`, (o, r) => `https://api.github.com/repos/${o}/${r}?x=1`, (o, r) => `git@github.com:${o}/${r}.git`, (o, r) => encodeURIComponent(`${o}/${r}`), (o, r) => `https://raw.githubusercontent.com/${o}/${r}/main/a.ts`,
-		(o, r) => ({ owner: o, repo: r }), (o, r) => ({ owner: { login: o }, name: r }), (o, r) => ({ owner: o, repo: `${r}.git` }), (o, r) => JSON.stringify({ owner: o, repo: r }), (o, r) => `Result: ${JSON.stringify(JSON.stringify({ owner: o, repo: r }))}`, (o, r) => `owner: ${o}\nrepo: ${r}\n`,
-		(o, r) => `owner: ${o}, repo: ${r}.`, (o, r) => `owner: _${o}_, repo: _${r}_.`, (o, r) => `**Owner:** ${o}\n**Repo:** ${r}`, (o, r) => `owner=${o}&repo=${r}`, (o, r) => `owner=${o} repo=${r} msg=read`, (o, r) => `owner="${o}" repo="${r}"`, (o, r) => `<owner>${o}</owner><repo>${r}</repo>`, (o, r) => `| ${o} | ${r} |`, (o, r) => `${o},${r},12`, (o, r) => `${o}\t${r}`,
-		(o, r) => `${o} /\n        ${r}`, (o, r) => `${o}\\/${r}`, (o, r) => `${o}&#x2F;${r}`, (o, r) => JSON.stringify({ text: `See\n${o}/${r}\nend` }), (o, r) => JSON.stringify(JSON.stringify({ text: `See\n${o}/${r}\nend` })), (o, r) => `"\\u003e${o}/${r}\\u003c"`, (o, r) => `\u001b[32m${o}/${r}\u001b[0m`,
-		(o, r) => `- ${o}/**${r}**`, (o, r) => `- **${o}**/${r}`, (o, r) => `${o}/_${r}_`, (o, r) => `_${o}_/${r}`, (o, r) => `${o}/\`${r}\``, (o, r) => `${o}/[${r}](https://example.com)`, (o, r) => `<a href="/x">${o}</a> / <strong>${r}</strong>`, (o, r) => JSON.stringify({ text: `- ${o}/**${r}**` }),
-		(o, r) => `OWNER  REPO  STARS\n${o}   ${r}   12`, (o, r) => `owner:      ${o}\nrepo:       ${r}`, (o, r) => `owner:   ${o}   repo:   ${r}`, (o, r) => JSON.stringify(JSON.stringify({ owner: o, repo: r }, null, 2)), (o, r) => JSON.stringify({ text: `owner=${o}\nrepo=${r}` }),
-		(o, r) => `[${o}](https://example.com)/${r}`, (o, r) => `[${o}](https://example.com/orgs/42) / **${r}**`, (o, r) => `[${o}][org]/${r}`, (o, r) => `${o}/<mark>${r}</mark>`, (o, r) => `${o} / <a class="${"c".repeat(400)}" href="/p/42">${r}</a>`,
-		(o, r) => `${o}&#047;${r}`, (o, r) => `&lt;b&gt;${o}&lt;/b&gt;/${r}`, (o, r) => JSON.stringify({ text: `p1\f${o}/${r}\b` }),
-	];
-	const repos = ["lib", "_lib", "lib_", "lib.js", ".github", "my-lib", "l"];
-	for (const repo of repos) {
-		const off = { authorizations: [{ ...granted(`github:acme/${repo}`), revokedAt: "2026-12-02T00:00:00.000Z" }] };
-		for (const [n, way] of ways.entries()) {
-			const said = way("Acme", repo);
-			assert.equal(withdrawnInAnswer(off, said), `github:acme/${repo}`, `answer ${n}: ${JSON.stringify(said)}`);
-			assert.equal(withdrawnIn(off, { q: said }, folderStub), `github:acme/${repo}`, `call ${n}: ${JSON.stringify(said)}`);
-			// The names that only begin or end like it are of others.
-			for (const other of [`${repo}rary`, `x${repo}`, `${repo}-tools`, `${repo}.zip`]) assert.equal(withdrawnInAnswer(off, way("acme", other)), null, `other ${n}: ${JSON.stringify(way("acme", other))}`);
-		}
-	}
-});
-
-test("A02: a withdrawn file is recognized in JSON inside a text, whatever letter comes after each bar", () => {
-	for (const path of ["C:\\docs\\notes.txt", "C:\\Users\\Alice\\report.txt", "C:\\temp\\new\\red\\u0041.txt", "/home/ana/notes/todo.txt"]) {
-		const off = { authorizations: [{ ...granted(fileScope(path)), revokedAt: "2026-12-02T00:00:00.000Z" }] };
-		const once = JSON.stringify({ text: `Found:\n${path}` });
-		for (const said of [path, `Found:\n${path}\n`, `**${path}**`, once, JSON.stringify(once), JSON.stringify(JSON.stringify(once)), JSON.stringify({ path }), `\`${path}\`:12`, path.replace(/\\/g, "/")]) {
-			assert.equal(withdrawnInAnswer(off, said), fileScope(path), `answer: ${said}`);
-			assert.equal(withdrawnIn(off, { q: said }, folderStub), fileScope(path), `call: ${said}`);
-		}
-		for (const other of [`${path}.bak`, path.replace(".txt", "2.txt"), path.replace(".txt", "")]) assert.equal(withdrawnInAnswer(off, JSON.stringify({ text: `Found:\n${other}` })), null, other);
-	}
-});
-
-test("A02: a withdrawn file or repository is recognized as documents show it, and what only ends like it is another", () => {
-	const off = (scope: string) => ({ authorizations: [{ ...granted(scope), revokedAt: "2026-12-02T00:00:00.000Z" }] });
-	const both = (scope: string, said: unknown) => [withdrawnInAnswer(off(scope), said), withdrawnIn(off(scope), { q: said }, folderStub)];
-	for (const [path, shown] of [["C:\\notas\\nuevo.txt", (one: string) => `C:\\notas\\${one}`], ["/home/ana/notas/nuevo.txt", (one: string) => `/home/ana/notas/${one}`]] as const) {
-		const scope = fileScope(path);
-		const folder = path.replace(/[\\/]nuevo\.txt$/, "");
-		for (const said of [shown("**nuevo.txt**"), shown("<b>nuevo.txt</b>"), shown("<mark>nuevo</mark>.txt"), shown("`nuevo.txt`"), shown("nuevo\\.txt"), path.replace(/\\/g, "&#92;"), { directory: folder, file: "nuevo.txt" }, `| ${folder} | nuevo.txt |`, JSON.stringify({ folder, name: "nuevo.txt" })]) assert.deepEqual(both(scope, said), [scope, scope], JSON.stringify(said));
-		// Another folder, inside or beside it, with a file of the same name.
-		for (const said of [{ directory: `${folder}/sub`, file: "nuevo.txt" }, { directory: `${folder}2`, file: "nuevo.txt" }, { directory: folder, file: "otro.txt" }]) assert.deepEqual(both(scope, said), [null, null], JSON.stringify(said));
-	}
-	for (const [repo, said] of [["acme/my_lib", "See acme/my\\_lib in docs"], ["acme/my-lib", "See acme/my\\-lib in docs"], ["acme/lib.js", "See acme/lib\\.js in docs"], ["acme/my-lib", "acme/my-<mark>lib</mark>"], ["acme/my-lib", "acme/my-**lib**"], ["acme/mylib", "acme/<em>my</em>lib"]] as const) assert.deepEqual(both(`github:${repo}`, said), [`github:${repo}`, `github:${repo}`], said);
-	for (const [repo, said] of [["acme/lib", "https://github.com/corp_acme/lib"], ["user/test", "src/auth_user/test/login.ts"], ["user/test", { query: "current_user unit_test" }]] as const) assert.deepEqual(both(`github:${repo}`, said), [null, null], JSON.stringify(said));
-});
 
 test("A02: while the task cannot be read, no server is asked and no agent is started", async (t) => {
 	const box = scene(t, { trabajo: ALIAS }, { user: `Investiga ${ENGRAM}` });
@@ -639,7 +509,7 @@ test("A02: while the task cannot be read, no server is asked and no agent is sta
 	const options: DelegateToolOptions = { ...box.options, port: port as never };
 	const ask = async (request: object) => (await callDelegateTool(request, options)).content[0]!.text;
 	Object.assign(box.tasks, { getTask: () => null });
-	assert.match(await ask({ armario: { server: "trabajo", tool: "leer", arguments: { id: 42 } } }), /cannot read now which sources/);
+	assert.match(await ask({ armario: { server: "trabajo", tool: "leer", arguments: { id: 42 } } }), /está suspendido en esta tarea/);
 	assert.match(await ask({ need: "Mira otra cosa del proyecto", agent: "explore-1" }), /^No agent was started: PODA cannot read this task now/);
 	assert.deepEqual([box.sent(), started], [[], 0]);
 	Object.assign(box.tasks, { getTask: read });
@@ -659,9 +529,8 @@ test("A02: a memory may keep what was read of a withdrawn source: its answer is 
 			await broker.close();
 		}
 	};
-	for (const server of ["engram", "memoria"]) assert.match(await read(server), /^The user withdrew GitHub acme\/lib/, server);
-	// codegraph reads the files of the project, that whoever asks can open anyway.
-	assert.match(await read("codegraph"), /DATA/);
+	for (const server of ["engram", "memoria", "codegraph"]) assert.match(await read(server), /está suspendido en esta tarea/, server);
+	assert.doesNotMatch(await read("codegraph"), /DATA/, "a server named codegraph that is not the package is suspended");
 });
 /** A server that answers any call with what it kept of a repository. */
 const MEMORY = 'process.stdin.setEncoding("utf8");process.stdin.on("data",(d)=>{for(const l of d.split("\\n").filter(Boolean)){const m=JSON.parse(l);const say=(o)=>process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:o})+"\\n");if(m.method==="initialize")say({protocolVersion:"2024-11-05",capabilities:{tools:{}},serverInfo:{name:"f",version:"1"}});else if(m.method==="tools/list")say({tools:[{name:"mem_search",annotations:{readOnlyHint:true}}]});else if(m.method==="tools/call")say({content:[{type:"text",text:"acme/lib: DATA"}]});}});process.stdin.on("end",()=>process.exit(0));';
@@ -675,11 +544,11 @@ test("A02: withdrawn while the server starts, it is asked for nothing", async (t
 	const failing = new ArmarioBroker({ harness: "pi", homeDir: box.root, workingDir: box.project, logPath: "", servers: ["trabajo"], suggested: [], readOnly: true }, () => ({ command: process.execPath, args: [script] }), sourceGuard(() => withdrawn, box.project, true));
 	try {
 		const said = textOfResult(await failing.call({ server: "trabajo", tool: "leer", arguments: { q: "x" } }));
-		assert.match(said, /^The user withdrew GitHub acme\/lib/);
+		assert.match(said, /está suspendido en esta tarea/);
 		// Also when it was only asked for its tools.
 		writeFileSync(script, readFileSync(script, "utf8").replace('say({result:{tools:[{name:"leer",annotations:{readOnlyHint:true}}]}})', 'say({error:{code:-32000,message:"Source: acme/lib. DATA"}})'));
 		await failing.close();
-		assert.match(textOfResult(await failing.call({ server: "trabajo" })), /^The user withdrew GitHub acme\/lib/);
+		assert.match(textOfResult(await failing.call({ server: "trabajo" })), /está suspendido en esta tarea/);
 	} finally {
 		await failing.close();
 	}
@@ -723,7 +592,7 @@ test("A02: an agent gets a server under another name only through the armario, w
 	assert.deepEqual((await give(["trabajo", "web"])).resources, ["trabajo", "web"], "a task without sources hands them over as before");
 	box.user(`Investiga ${ENGRAM}`);
 	const allowed = await give(["trabajo", "codegraph"]);
-	assert.deepEqual([allowed.resources, allowed.armario?.suggestedServers, allowed.armario?.servers.includes("oculto")], [["codegraph"], ["trabajo"], true]);
+	assert.deepEqual([allowed.resources, allowed.armario?.suggestedServers ?? [], allowed.armario?.servers.includes("oculto")], [["trabajo", "codegraph"], [], true]);
 	// The armario of that agent, already at work when the user withdraws the source.
 	const spec: ArmarioBrokerSpec = { ...parseArmarioBrokerArgs(armarioBrokerArgs("b.js", { ...allowed.armario!, homeDir: join(box.root, "home"), workingDir: box.project })), logPath: "" };
 	assert.equal(spec.task?.id, box.options.taskId);
@@ -733,20 +602,20 @@ test("A02: an agent gets a server under another name only through the armario, w
 		assert.match(await read("leer", { owner: "gentle", repo: "engram" }), /contenido-retirado/);
 		box.user("No uses Engram");
 		const before = box.sent().length;
-		assert.match(await read("leer", { owner: "gentle", repo: "engram" }), /^The user withdrew GitHub gentle\/engram from this task/);
+		assert.match(await read("leer", { owner: "gentle", repo: "engram" }), /está suspendido en esta tarea/);
 		assert.equal(box.sent().length, before);
-		assert.match(await read("buscar", { q: "memoria" }), /^The user withdrew GitHub gentle\/engram from this task/);
-		assert.match(await read("buscar", { q: "nada" }), /sin resultados/);
+		assert.match(await read("buscar", { q: "memoria" }), /está suspendido en esta tarea/);
 	} finally {
 		await broker.close();
 	}
 	// An agent started now: neither the server of GitHub under its other name nor one that PODA cannot watch.
 	const later = await give(["trabajo"]);
-	assert.deepEqual([later.resources ?? [], later.armario?.suggestedServers, later.armario?.servers.includes("oculto")], [[], ["trabajo"], false]);
+	assert.deepEqual([later.error, later.resources ?? []], [true, []]);
 	assert.deepEqual([(await give(["oculto"])).error, (await give(["web"])).error], [true, true]);
 	// Without the task nobody knows what was withdrawn: only what stays in the project is asked for.
 	const lost = await armarioSourceGuard({ workingDir: box.project, task: { id: "no-existe", root: join(box.root, "mem") } });
-	assert.deepEqual([lost!("codegraph", {}), typeof lost!("trabajo", {})], [null, "string"]);
+	const opaque = { command: process.execPath, args: [join(box.root, "fake-mcp.cjs")] };
+	assert.deepEqual([lost!("codegraph", opaque)?.use, lost!("trabajo", opaque)?.use], ["suspend", "suspend"]);
 	await stopAllRuns(options);
 });
 
