@@ -13,8 +13,9 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, 
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
-import { redactSecretsInText } from "../../security-scan.js";
-import { resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
+import { redactSecretsDeep, redactSecretsInText } from "../../security-scan.js";
+import { extractSummaryOutcome } from "../../summary.js";
+import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
@@ -26,7 +27,7 @@ import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentP
 import { within } from "./run-stop.js";
 import { takeUserInbox, type PodaTakenMessages, type PodaUserInbox } from "./user-inbox.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictArmarioShadow, predictSkills, predictSkillsShadow, readArmario, recordArmario, type ArmarioPrediction, type ArmarioRecord, type ArmarioShadow } from "./armario.js";
-import { ArmarioBroker, readArmarioRequests, type ArmarioBrokerSpec, type ArmarioRequest } from "./armario-broker.js";
+import { ARMARIO_FAILED, ArmarioBroker, readArmarioRequests, textOfResult, type ArmarioBrokerSpec, type ArmarioRequest } from "./armario-broker.js";
 import { logToolUsage, runActivity } from "./activity.js";
 import { recursiveDeleteWarnings } from "./delete-warning.js";
 import { processKillWarnings } from "./kill-warning.js";
@@ -161,7 +162,7 @@ function readLogTail(path: string): string {
 /** Keeping the record never decides what happens to an answer: one that cannot be written is lost, and only that. */
 function recordQuietly(ledger: PodaDelegationLedger | undefined, entry: PodaDelegationRecord): void {
 	try {
-		ledger?.record(entry);
+		ledger?.record(redactSecretsDeep(entry));
 	} catch {
 		// Learning nothing from it is better than losing the answer.
 	}

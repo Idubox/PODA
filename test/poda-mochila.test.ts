@@ -979,7 +979,9 @@ test("mochila: cleanServerEnv is a system allowlist for mochila servers, while t
 	const broker = new ArmarioBroker({ harness: "pi", homeDir: box.homeDir, workingDir: box.project, logPath: "", servers: ["mine"], suggested: [], readOnly: false });
 	try {
 		const env = JSON.parse((await broker.call({ server: "mine", tool: "env" })).content[0]!.text) as { FAKE_API_KEY: string | null };
-		assert.equal(env.FAKE_API_KEY, secret, "the environment of the user's own servers is restored as it was in HEAD");
+		// One without it answers null: this one has it, and what it tells of it is hidden on the way out.
+		assert.equal(typeof env.FAKE_API_KEY, "string", "the user's own servers keep the whole environment");
+		assert.ok(!env.FAKE_API_KEY!.includes(secret.slice(0, 8)), "and the agent does not get the value");
 	} finally {
 		await broker.close();
 	}

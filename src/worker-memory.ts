@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { IDU_HOME } from "./config.js";
 import { redactSecretsInText } from "./security-scan.js";
 import type { MemoryCandidate } from "./types.js";
@@ -636,6 +636,56 @@ export function ensurePosixReadOnlyEngramShim(
 		}
 	}
 	return shimDir;
+}
+
+/**
+ * Finds a real `engram` executable outside `shimDir` without ever launching it.
+ * Returns null when Engram is absent so workers never receive a dangling shim on PATH.
+ */
+export function findRealEngramBinary(
+	env: NodeJS.ProcessEnv,
+	shimDir?: string,
+): string | null {
+	const normDir = (dir: string): string => {
+		try {
+			const full = resolve(dir).replace(/[\\/]+$/, "");
+			return process.platform === "win32" ? full.toLowerCase() : full;
+		} catch {
+			return dir.replace(/[\\/]+$/, "").toLowerCase();
+		}
+	};
+	const normShim = shimDir ? normDir(shimDir) : null;
+	const isInsideShim = (candidate: string): boolean => {
+		if (!normShim) return false;
+		const norm = normDir(candidate);
+		return norm === normShim || norm.startsWith(`${normShim}\\`) || norm.startsWith(`${normShim}/`);
+	};
+	const isRunnableFile = (candidate: string): boolean => {
+		try {
+			if (!existsSync(candidate) || !statSync(candidate).isFile()) return false;
+			if (process.platform !== "win32") accessSync(candidate, fsConstants.X_OK);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	for (const key of ["ENGRAM_BIN", "IDU_REAL_ENGRAM_BIN"] as const) {
+		const raw = env[key]?.trim();
+		if (!raw || isInsideShim(raw)) continue;
+		if ((raw.includes("/") || raw.includes("\\")) && isRunnableFile(raw)) return raw;
+	}
+	const pathKeys = Object.keys(env).filter((k) => k.toLowerCase() === "path");
+	const currentPath = pathKeys.map((k) => env[k]).find((v) => Boolean(v)) ?? "";
+	const names = process.platform === "win32" ? ["engram.exe", "engram.cmd", "engram.bat"] : ["engram"];
+	for (const rawSeg of currentPath.split(delimiter)) {
+		const seg = rawSeg.trim().replace(/^"(.*)"$/, "$1");
+		if (!seg || (normShim && isInsideShim(seg))) continue;
+		for (const name of names) {
+			const candidate = join(seg, name);
+			if (isRunnableFile(candidate)) return candidate;
+		}
+	}
+	return null;
 }
 
 /**

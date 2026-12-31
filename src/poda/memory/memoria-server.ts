@@ -7,6 +7,7 @@
 import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
+import { redactSecretsInText } from "../../security-scan.js";
 import { MEMORIA_SERVER, engramPath, memoriaPath } from "./memoria-launch.js";
 import { deleteObservation, getObservation, importFromEngram, memoriaContext, memoriaProject, memoriaStats, openMemoria, saveObservation, savePrompt, searchMemoria, searchPrompts, updateObservation } from "./memoria.js";
 
@@ -91,7 +92,11 @@ export const MEMORIA_WRITE_TOOLS = [
 const MAX_SAVE_CHARS = 50_000;
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
-const textResult = (text: string, isError = false): ToolResult => ({ content: [{ type: "text", text: text.length > MAX_TEXT_CHARS ? `${text.slice(0, MAX_TEXT_CHARS)}\n\n[cut]` : text }], ...(isError ? { isError: true } : {}) });
+/** Every answer goes through here, errors and the words of the query too: what it says reaches a model. */
+const textResult = (raw: string, isError = false): ToolResult => {
+	const text = redactSecretsInText(raw);
+	return { content: [{ type: "text", text: text.length > MAX_TEXT_CHARS ? `${text.slice(0, MAX_TEXT_CHARS)}\n\n[cut]` : text }], ...(isError ? { isError: true } : {}) };
+};
 
 function snippet(text: string, length = 300): string {
 	const flat = text.replace(/\s+/g, " ").trim();
@@ -138,6 +143,9 @@ export class MemoriaTools {
 		const tooLong = ["title", "content"].find((key) => (text(key)?.length ?? 0) > MAX_SAVE_CHARS);
 		if (tooLong) return textResult(`\`${tooLong}\` is too long (${MAX_SAVE_CHARS} characters at most): save the conclusion, not the log.`, true);
 		const sessionId = text("session_id");
+		// These name a memory: hidden, two of them would become the same one.
+		const secret = ["topic_key", "session_id", "type", "scope"].find((key) => text(key) !== undefined && redactSecretsInText(text(key)!) !== text(key));
+		if (secret) return textResult(`\`${secret}\` looks like it holds a key or a token: use another name.`, true);
 		switch (name) {
 			case "mem_save": {
 				const title = text("title");
