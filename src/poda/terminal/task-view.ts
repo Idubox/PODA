@@ -4,7 +4,7 @@
  */
 import { costBreakdown, costParts, once, recordsOfTask, sharedPriceBook, type CostBreakdown, type CostFunction, type CostRow, type PriceBook, type RecoveryReason } from "./costs.js";
 import { outcomeOf, type PodaDelegationRecord, type PodaRunOutcome } from "./delegations.js";
-import { DAY_MS, defectsByRun, ranSlotOf, verifiedRuns } from "./learning.js";
+import { DAY_MS, defectsByRun, hashOf, normFile, ranSlotOf, runStages, sawFiles, testChecksOf, testHashProves, testScopeCovers, testScopeIncludes, type TestCheck } from "./learning.js";
 import { shortDuration, shortTurnTokens, wrapped } from "./results.js";
 import { sourceOf, tasksOf, type AccountUse, type QuotaUse } from "./spend.js";
 
@@ -45,36 +45,88 @@ const startOf = (record: PodaDelegationRecord): number => {
 	return Number.isFinite(started) ? started : Date.parse(record.at) - (record.turn?.wallMs ?? record.durationMs ?? 0);
 };
 
+/** What verified a run: tests that passed are not an audit, and are not said to be one. */
+function provedBy(stages: ReturnType<typeof runStages>, run: PodaDelegationRecord): "audit" | "tests" | null {
+	const stage = stages.get(run.runId ?? "");
+	return !stage?.verified ? null : stage.label === "verificado (auditado)" ? "audit" : "tests";
+}
+
 function summarize(id: string, records: readonly PodaDelegationRecord[], history: readonly PodaDelegationRecord[]): TaskSummary {
 	const turns = records.filter((record) => record.kind === "turn");
 	const runs = records.filter((record) => record.kind === "run" && outcomeOf(record) !== "not_started");
 	const last = turns[turns.length - 1];
-	const state: TaskState = !last?.turn ? "open" : last.turn.cancelled ? "cancelled" : last.turn.ok ? "finished" : "failed";
+	const state: TaskState = !last?.turn || last.turn.unfinished === "working" ? "open" : last.turn.cancelled ? "cancelled" : last.turn.ok ? "finished" : "failed";
 
 	const defects = defectsByRun(history);
-	const verified = verifiedRuns(history);
+	const stages = runStages(history);
 	const wrote = runs.filter((run) => run.wrote === true && (run.changed?.length ?? 0) > 0);
 	const edits = records.filter((record) => record.kind === "direct" && (record.direct === "edit" || record.direct === "undo") && record.ok !== false);
 	const problems = wrote.reduce((sum, run) => sum + (defects.get(run.runId ?? "") ?? 0), 0) + records.reduce((sum, record) => sum + (record.orchestrator ?? 0), 0);
 	// A correction that a later turn of the task took up was dealt with there.
 	const corrected = records.some((record) => record.kind === "correction" && record.parent === last?.parent);
 	const lastChange = Math.max(...[...wrote, ...edits].map((record) => Date.parse(record.at)), Number.NEGATIVE_INFINITY);
-	const test = records.filter((record) => record.kind === "direct" && record.direct === "test" && Date.parse(record.at) >= lastChange).at(-1);
+	/** Each file that the task changed, and what the last change left in it when that is known. */
+	const left = new Map(
+		[...wrote, ...edits]
+			.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+			.flatMap((record) => [...(record.changed ?? []), ...(record.file ? [record.file] : [])].map((file) => [normFile(file), hashOf(record.fileHashes, file)] as const)),
+	);
+	/** As in the stages of a run: a test proves the files it covered, with the content they had when it ran. */
+	const checks = testChecksOf(records).filter((check) => Date.parse(check.at) >= lastChange);
+	const wasRead = (tested: string | undefined): boolean => tested !== undefined && tested !== "missing" && tested !== "unknown";
+	/** The edits of the orchestrator do not say what they left: a test after the last of them read the content that there is. */
+	const proves = (tested: string | undefined, hash: string | undefined): boolean => (hash === undefined ? wasRead(tested) : testHashProves(tested, hash));
+	const provesScope = (check: TestCheck): boolean => {
+		if (check.scope.length === 0) return [...left].every(([file, hash]) => proves(hashOf(check.revision, file), hash));
+		return check.scope.every((file) => proves(hashOf(check.revision, file), left.get(file)));
+	};
+	const coversAll = (check: TestCheck): boolean => [...left].every(([file, hash]) => testScopeCovers(check.scope, file) && proves(hashOf(check.revision, file), hash));
+	const activeFailures: TestCheck[] = [];
+	let latestFullPassAt = Number.NEGATIVE_INFINITY;
+	for (const check of checks) {
+		if (!check.ok) {
+			const stale = [...left].some(([file, hash]) => {
+				if (!testScopeCovers(check.scope, file)) return false;
+				const tested = hashOf(check.revision, file);
+				// Without both fingerprints nothing says that it failed on another content.
+				return tested !== undefined && tested !== "unknown" && hash !== undefined && hash !== "unknown" && tested !== hash;
+			});
+			if (!stale) activeFailures.push(check);
+			continue;
+		}
+		if (!provesScope(check)) continue;
+		if (coversAll(check)) latestFullPassAt = Math.max(latestFullPassAt, Date.parse(check.at));
+		for (let index = activeFailures.length - 1; index >= 0; index--) {
+			const fail = activeFailures[index]!;
+			// As in the stages of a run: another script says nothing of this failure, and what failed with other files has to have seen them.
+			if (fail.name === check.name && testScopeIncludes(check.scope, fail.scope) && (check.scope.length > 0 || sawFiles(check.revision, Object.keys(fail.revision ?? {})))) activeFailures.splice(index, 1);
+		}
+	}
+	const testFailed = activeFailures.length > 0;
+	const wroteIds = new Set(wrote.flatMap((run) => (run.runId ? [run.runId] : [])));
+	const problemTimes = history
+		.filter((record) => {
+			if (record.attributed && Object.entries(record.attributed).some(([runId, count]) => count > 0 && wroteIds.has(runId))) return true;
+			return Boolean(record.audited && wroteIds.has(record.audited) && (record.defects ?? 0) > 0);
+		})
+		.map((record) => Date.parse(record.at));
+	for (const record of records) if ((record.orchestrator ?? 0) > 0) problemTimes.push(Date.parse(record.at));
+	const lastProblemAt = problemTimes.filter(Number.isFinite).reduce((latest, at) => Math.max(latest, at), Number.NEGATIVE_INFINITY);
+	const testAfterProblems = latestFullPassAt > lastProblemAt;
 	const evidence: TaskEvidence =
 		corrected ? "problems"
 		: wrote.length + edits.length === 0 ? "nothing_changed"
-		: test?.ok === false ? "tests_failed"
-		// Tests that pass after the last change are later than what an audit found before it.
-		: test?.ok === true ? "tested"
-		: problems > 0 ? "problems"
-		: edits.length === 0 && wrote.every((run) => verified.has(run.runId ?? "")) ? "audited"
+		: testFailed ? "tests_failed"
+		: problems > 0 ? (testAfterProblems ? "tested" : "problems")
+		: latestFullPassAt > Number.NEGATIVE_INFINITY ? "tested"
+		: edits.length === 0 && wrote.every((run) => provedBy(stages, run) !== null) ? (wrote.every((run) => provedBy(stages, run) === "audit") ? "audited" : "tested")
 		: "unverified";
 	return {
 		id, records, state, evidence, problems,
 		startedAt: Math.min(...records.map(startOf).filter(Number.isFinite)),
 		turns: turns.length,
 		runs: new Set(runs.map((run) => run.runId ?? run)).size,
-		wallMs: turns.length > 0 ? turns.reduce((sum, turn) => sum + (turn.turn?.wallMs ?? 0), 0) : null,
+		wallMs: turns.some((turn) => turn.turn?.unfinished !== "working") ? turns.reduce((sum, turn) => sum + (turn.turn?.wallMs ?? 0), 0) : null,
 	};
 }
 
@@ -183,10 +235,14 @@ function coverage(cost: CostBreakdown): string {
 	return parts.join(" · ");
 }
 
-function recovery(cost: CostBreakdown): string {
-	if (cost.recovery.jobs === 0) return "nada registrado";
+function recovery(cost: CostBreakdown, records: readonly PodaDelegationRecord[] = []): string {
+	const incomplete = records.filter((record) => record.kind === "run" && outcomeOf(record) === "incomplete").length;
+	const relays = records.filter((record) => record.kind === "run" && record.retry?.relayFrom).length;
+	const apart = [incomplete ? `${incomplete} a medias` : null, relays ? `${relays} ${relays === 1 ? "relevo" : "relevos"}` : null].filter(Boolean);
+	const extra = apart.length > 0 ? ` · ${apart.join(", ")}` : "";
+	if (cost.recovery.jobs === 0) return `sin fallos, reintentos o correcciones registrados (corrección = la tuya)${extra}`;
 	const reasons = cost.recoveryByReason.map((row) => `${REASONS[row.key as RecoveryReason]} ${money(row)}`).join(", ");
-	return `${money(cost.recovery)} en ${cost.recovery.jobs} ${cost.recovery.jobs === 1 ? "trabajo" : "trabajos"} (${reasons}) · ya está dentro del total`;
+	return `${money(cost.recovery)} en ${cost.recovery.jobs} ${cost.recovery.jobs === 1 ? "trabajo" : "trabajos"} (${reasons}) · ya está dentro del total${extra}`;
 }
 
 const GROUP_NAMES: Readonly<Record<string, string>> = { "antigravity:gemini-models": "antigravity (Gemini)", "antigravity:claude-and-gpt-models": "antigravity (Claude y GPT)" };
@@ -250,7 +306,7 @@ export function tasksSummary(history: readonly PodaDelegationRecord[], nowMs: nu
 		...tokenTotals(cost),
 		...waiting(week),
 		...table("Función", cost.byFunction, (key) => FUNCTIONS[key as CostFunction]),
-		...wrapped("Recuperación ", recovery(cost)),
+		...wrapped("Recuperación ", recovery(cost, week)),
 		...mainModel(cost),
 		"TAREAS RECIENTES · /resultados <número> abre su desglose",
 		...tasks.map((task, index) => {
@@ -267,18 +323,21 @@ export function taskDetail(history: readonly PodaDelegationRecord[], which: numb
 	if (!task) return null;
 	const cost = costBreakdown(task.records, history, book);
 	const defects = defectsByRun(history);
-	const verified = verifiedRuns(history);
-	const links = task.records.flatMap((record) => (record.kind === "turn" && record.link ? [{ continuation: "continuación", correction: "corrección", retry: "reintento" }[record.link.kind]] : []));
+	const stages = runStages(history);
+	const links = task.records.flatMap((record) => (record.kind === "turn" && record.link ? [{ continuation: "continuación", correction: "corrección tuya", retry: "reintento" }[record.link.kind]] : []));
 	const jobs = costParts(task.records, history, book).filter((part) => part.record.kind === "run");
 	const lines = jobs.slice(0, MAX_JOBS).map((part) => {
 		const { record } = part;
 		const found = defects.get(record.runId ?? "") ?? 0;
 		const audits = record.verdict || record.audited || record.attributed ? (record.verdict === "clean" || record.clean ? "no encontró problemas" : (record.defects ?? 0) > 0 ? `encontró ${record.defects}` : null) : null;
+		const outcome = outcomeOf(record);
+		const relay = record.retry ? (record.retry.relayFrom ? `relevo de ${record.retry.relayFrom}` : "reintento") : null;
 		const notes = [
-			OUTCOMES[outcomeOf(record)],
-			record.retry ? "reintento" : null,
+			OUTCOMES[outcome],
+			relay,
+			outcome === "incomplete" && record.failureOrigin === "provider_or_account" ? "corte del proveedor" : null,
 			audits,
-			found > 0 ? `auditado: ${found} ${found === 1 ? "problema" : "problemas"}` : verified.has(record.runId ?? "") ? "auditado sin problemas" : null,
+			found > 0 ? `auditado: ${found} ${found === 1 ? "problema" : "problemas"}` : { audit: "auditado sin problemas", tests: "sus pruebas pasan", none: null }[provedBy(stages, record) ?? "none"],
 		].filter(Boolean);
 		return wrapped(`  ${(ranSlotOf(record) ?? "?").padEnd(10)} `, `${part.model || "modelo sin dato"} · ${part.ms === null ? "tiempo sin dato" : shortDuration(part.ms)}${record.waited ? ` (bloqueó ${shortDuration(record.waited.ms)})` : ""} · ${money({ usd: part.cost.usd, estimatedUsd: part.cost.kind === "estimated" ? 1 : 0, atLeast: part.cost.atLeast === true, unpriced: 0 })} · ${notes.join(", ")}`);
 	});
@@ -292,7 +351,7 @@ export function taskDetail(history: readonly PodaDelegationRecord[], which: numb
 		...table("Función", cost.byFunction, (key) => FUNCTIONS[key as CostFunction]),
 		...table("Modelo", cost.byModel, (key) => key),
 		...table("Proveedor", cost.byProvider, (key) => (key === "?" ? "sin dato" : key)),
-		...wrapped("Recuperación ", recovery(cost)),
+		...wrapped("Recuperación ", recovery(cost, task.records)),
 		...mainModel(cost),
 		...accounts(cost, task.records),
 		...(lines.length > 0 ? ["Agentes", ...lines.flat()] : []),

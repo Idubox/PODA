@@ -1,4 +1,4 @@
-import type { SessionTreeEntry } from "./types.js";
+import type { RunRecord, SessionTreeEntry } from "./types.js";
 import { HARD_CAP_FLOOR_MS } from "./timeouts.js";
 
 /**
@@ -109,6 +109,11 @@ export function checkSessionHarnessAffinity(
  */
 export function shouldCountTurn(exitCode: number | null, status: string): boolean {
 	return exitCode === 0 && status === "completed";
+}
+
+/** Whether a run counts as a success: it ended completed and its answer was not cut short. */
+export function runSucceeded(record: Pick<RunRecord, "status" | "incomplete">): boolean {
+	return record.status === "completed" && record.incomplete !== true;
 }
 
 /** The CLIs idu-pi knows how to start. */

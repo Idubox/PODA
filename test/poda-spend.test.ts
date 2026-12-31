@@ -349,7 +349,7 @@ function conversation(limits?: QuotaReaderDeps, cli: "claude" | "codex" = "claud
 		},
 		orchestrator: { clis: () => [{ name: cli, available: true, clean: true }], send: () => ({ cancel: () => {}, done: new Promise<PodaOrchestratorReply>((done) => void (answer = done)) }) },
 		info: { status: async () => [], sessions: () => [], quota: async () => [], runs: () => [], runOutput: () => ({ status: "completed", text: "" }), stopRuns: async () => [], changes: async () => [], diff: async () => "", list: async () => "", copy: async () => true, cliSessions: () => [], sessionTail: () => [] },
-		insight: { ask: () => ({ cancel: () => {}, done: new Promise<PodaInsight | null>((done) => void (suggest = done)) }) },
+		insight: { preference: { read: () => "all", save: () => {} }, ask: () => ({ cancel: () => {}, done: new Promise<PodaInsight | null>((done) => void (suggest = done)) }) },
 		workingDir: "C:/proyecto", branch: null, isSecret: () => false, guardOk: () => true,
 		learning: () => records,
 		delegations: { record: (entry) => void records.push(entry), history: () => records },

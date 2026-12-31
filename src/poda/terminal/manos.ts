@@ -387,7 +387,8 @@ const LOCKFILES: ReadonlySet<string> = new Set([
 	"pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb",
 	"cargo.lock", "poetry.lock", "pipfile.lock", "composer.lock", "gemfile.lock",
 ]);
-const KEY_FILE = /^(?:id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|crt|cer|der)|\.npmrc|\.pypirc|\.netrc|\.git-credentials|auth\.json|keys\.json|credentials?(?:\.[a-z0-9]+)?|secrets?(?:\.[a-z0-9]+)?)$/i;
+/** Names of files that hold keys or credentials: neither edited, nor read outside the project. */
+export const KEY_FILE = /^(?:id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|crt|cer|der|ppk|kdbx|gpg)|\.npmrc|\.pypirc|\.netrc|\.git-credentials|auth\.json|keys\.json|credentials?(?:\.[a-z0-9]+)?|secrets?(?:\.[a-z0-9]+)?)$/i;
 
 function realTargetPath(target: string): string {
 	const missing: string[] = [];

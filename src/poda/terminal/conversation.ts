@@ -34,14 +34,15 @@ import { detectDataFloor } from "../../data-tiers.js";
 import { SPLASH_BOB_MS, SPLASH_MS } from "./duck.js";
 import { EMPTY_PODA_EDITOR, editPodaInput, parsePodaChatInput, podaTypedText, type PodaEditorRange } from "./chat.js";
 import type { PodaInfoPort } from "./info.js";
-import { claudeNativeFallbackActive, PODA_CLIS, PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, podaModelsFor } from "./orchestrator.js";
-import type { PodaInsightCall, PodaInsightPort } from "./insight.js";
+import { isolationNote } from "./clean-clis.js";
+import { interruptCause, claudeNativeFallbackActive, PODA_CLIS, PODA_CLI_REFUSALS, PODA_DEFAULT_ORCHESTRATOR, type PodaOrchestratorCall, type PodaOrchestratorPort, type PodaOrchestratorReply, podaEffortsFor, podaModelsFor, promptRoom } from "./orchestrator.js";
+import type { PodaInsightCall, PodaInsightPort, PodaInsightPreference } from "./insight.js";
 import { planPodaUpdate, podaUpdateStateText, type PodaUpdater } from "./updates.js";
 import type { PodaMouseEvent } from "./input.js";
 import { trimSessionMessages, type PodaProjectMemory } from "./project-memory.js";
 import { estimateTurnCostUsd } from "./model-catalog.js";
 import { approveTest, approvedScripts, isManosOn, readPackageScripts, setManos } from "./manos.js";
-import { accountOfOrchestrator, freshQuotaReading, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, QUOTA_LIST_TIMEOUT_MS, quotaLimitsReport, updateQuotaLimit, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
+import { accountOfOrchestrator, freshQuotaReading, limitAccountOf, limitsPathFor, QUOTA_ACCOUNTS, QUOTA_LIST_TIMEOUT_MS, quotaGroup, quotaGroupsOf, quotaLimitsDamaged, quotaLimitsReport, readQuotaLimits, shortWindowOfReading, updateQuotaLimit, type PodaLimitRefusal, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
 import { editorSelectionFromPoints, selectedText, type PodaChatEntry, type PodaChatState, type PodaHeldState, type PodaHitAction, type PodaLayout, type PodaMenu, type PodaPaneName, type PodaPicker, type PodaPickerItem, type PodaPoint, type PodaProgress, type PodaSelection } from "./render.js";
 
 /** Where Esc goes from a list opened from another one; the rest close. */

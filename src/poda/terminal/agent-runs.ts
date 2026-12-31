@@ -117,6 +117,27 @@ export interface PodaRunSigns {
 	readonly repeated: { readonly action: string; readonly times: number } | null;
 }
 
+/** Returns the last action when it is a command-execution tool running a quiet long command (build, test, download, search). */
+const COMMAND_ACTION = /^(?:shell|bash|exec|run_command|command_execution|terminal|powershell|cmd)\s*:/i;
+const QUIET_CMD = /\b(?:tsc|build|test|vitest|jest|pytest|cargo|go\s+(?:test|build)|pnpm|npm|yarn|curl|wget|clone|fetch|download|install|rg|grep|find|fd|tar|zip|ffmpeg)\b/i;
+export function quietCommandOf(activity: readonly string[]): string | null {
+	const last = actionsOf(activity).at(-1);
+	return last && COMMAND_ACTION.test(last) && QUIET_CMD.test(last) ? short(last) : null;
+}
+
+/**
+ * The one idle notice used by the canary, the listing and the screen: a long command still running is said
+ * as such, and silence without one is not called a live batch.
+ */
+export function idleNotice(activity: readonly string[], idleMs: number): string {
+	const time = shortDuration(idleMs);
+	const last = activity.at(-1) ?? "";
+	const activeOrder = COMMAND_ACTION.test(last.replace(/^→\s*/, ""));
+	const order = activeOrder ? (quietCommandOf(activity) ?? last.replace(/^→\s*/, "")) : null;
+	if (order) return `lleva ${time} con "${order}" en marcha (no activity for ${time}; may be a long command, thinking, or stuck; agent was NOT stopped)`;
+	return `sin señales desde hace ${time}; no se sabe si trabaja (no activity for ${time}; may be stuck or thinking; agent was NOT stopped)`;
+}
+
 /** What looks wrong in an agent at work, for whoever says it: the orchestrator is told by `idu_do`, the user by the screen. */
 export function runSigns(params: { readonly idleMs: number; readonly activity: readonly string[] }): PodaRunSigns {
 	const actions = actionsOf(params.activity);
@@ -130,7 +151,8 @@ export function runSigns(params: { readonly idleMs: number; readonly activity: r
 export function runWarnings(params: { readonly idleMs: number; readonly activity: readonly string[] }): string[] {
 	const { idleMs, repeated } = runSigns(params);
 	return [
-		...(idleMs !== null ? [`⚠ no activity for ${shortDuration(idleMs)}: it may be stuck, or only thinking`] : []),
+		// Keep the short English cue the orchestrator already knows, then the shared notice with the same distinction.
+		...(idleMs !== null ? [`⚠ no activity for ${shortDuration(idleMs)}: ${idleNotice(params.activity, idleMs)}`] : []),
 		...(repeated ? [`⚠ the same action ${repeated.times} times in a row: ${repeated.action}`] : []),
 	];
 }

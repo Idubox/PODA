@@ -27,6 +27,8 @@ export interface TokenAccount {
 	readonly cacheWrite: number | null;
 	/** How much of `cacheWrite` is kept one hour, which costs more; absent when the CLI does not say. */
 	readonly cacheWrite1h?: number;
+	/** True when the run was cut before its last step reported: the figures are a lower bound, not the whole spend. */
+	readonly partial?: true;
 	/** Output the user can see; reasoning is apart from it when separate, already inside it when inclusive. */
 	readonly outputVisible: number | null;
 	readonly reasoning: number | null;

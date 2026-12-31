@@ -23,7 +23,7 @@ import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, pod
 import { agentStandings, attributeDefects, auditedRun, auditVerdict, bestByRole, countDefects, defectsSeen, overconsumption, couldBeEven, reviewedRuns, roleOf, saysClean, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
 import { mayExist, PodaLineBuffer } from "./process-kill.js";
 import { pickForRole, type RolePick } from "./role-pick.js";
-import { idupiAgentPort, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
+import { idupiAgentPort, logEndedWithError, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
 import { within } from "./run-stop.js";
 import { takeUserInbox, type PodaTakenMessages, type PodaUserInbox } from "./user-inbox.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictArmarioShadow, predictSkills, predictSkillsShadow, readArmario, recordArmario, type ArmarioPrediction, type ArmarioRecord, type ArmarioShadow } from "./armario.js";
@@ -35,7 +35,7 @@ import { namesInText, removalWarning, topLevelDeclarationName, type SnapshotName
 import { agentRun, describeRun, WaitClock, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
-import { accountOfAgent, checkAccountLimit, freshQuotaReading, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
+import { accountOfAgent, checkAccountLimit, freshQuotaReading, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, quotaGroup, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, turnStartOf, type PodaLimitRefusal, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
 import { pricedLedger } from "./costs.js";
 import { accountReadingOf, freeToRead, readSpendQuota, spendSource, type PodaAccountReading } from "./spend.js";
 import { MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress } from "./manos.js";
@@ -2152,6 +2152,8 @@ async function runAgent(params: {
 	};
 	// Unit tests without an injected reader keep the exact start order: no real home is read there anyway.
 	const account = process.env.NODE_TEST_CONTEXT && !options.limits?.readQuota ? null : accountOfAgent(agent);
+	/** What is at work is counted by quota, not by account: Gemini and Claude/GPT in Antigravity do not hold each other back. */
+	const activityKey = account ? (quotaGroup(account, agent.model) ?? account) : null;
 	const accountSpend = accountSpendOf(options);
 	const activity = accountActivityOf(options);
 	const activityToken: object | null = account ? {} : null;
@@ -2176,7 +2178,9 @@ async function runAgent(params: {
 					slot: agent.slot,
 					model: agent.model,
 					agents: params.agents,
-					inFlightSlots: inFlightSlotsOn(activity, account),
+					// One whose quota nobody can tell is under the account itself, and may be on this one.
+					inFlightSlots: [...new Set([activityKey!, account])].flatMap((key) => inFlightSlotsOn(activity, key)),
+					turnStart: turnStartOf(options.inbox?.note()),
 					...(options.namedSlots ? { namedSlots: options.namedSlots } : {}),
 					...(options.limits ? { deps: options.limits } : {}),
 					accountSpend,
@@ -2338,6 +2342,8 @@ async function runAgent(params: {
 		const outcome: PodaStopOutcome | null = run.stoppedByUser ? "stopped" : run.stopping ? (reply.stop ?? (reply.ok ? "finished" : "unconfirmed")) : reply.stop === "unconfirmed" ? "unconfirmed" : null;
 		run.outcome = outcome;
 		const cut = outcome === "stopped" || outcome === "unconfirmed";
+		// The name that the CLI reports may not say which quota it was; the one asked for does, when the same agent worked.
+		const actualKey = actualAccount ? (quotaGroup(actualAccount, reply.model) ?? quotaGroup(actualAccount, actualAgent?.model ?? agent.model) ?? actualAccount) : null;
 		if (activityToken && registeredAccount) {
 			const endedMs = Date.now();
 			if (actualAccount) {

@@ -176,15 +176,9 @@ export function pricedLedger(ledger: PodaDelegationLedger, book?: PriceBook): Po
 	};
 	return {
 		...ledger,
-		record: (entry) => {
-			let priced = entry;
-			try {
-				priced = withRate(entry, book ?? sharedPriceBook());
-			} catch {
-				// A record without its price is better than none.
-			}
-			ledger.record(priced);
-		},
+		record: (entry) => ledger.record(priced(entry)),
+		// One that has only started spent nothing known yet.
+		...(ledger.draft ? { draft: (entry: PodaDelegationRecord) => ledger.draft!(entry.turn?.usage ? priced(entry) : entry) } : {}),
 	};
 }
 
@@ -376,7 +370,7 @@ export function costParts(records: readonly PodaDelegationRecord[], history: rea
 			...shared,
 			model: modelName(asked),
 			...tokensOf(account),
-			cost: dated(workCost(account, { provider, model: asked, free: source?.free === true, incomplete: (record.unreported ?? 0) > 0 }, prices)),
+			cost: dated(workCost(account, { provider, model: asked, free: source?.free === true, incomplete: (record.unreported ?? 0) > 0 || account?.partial === true || outcome === "stopped" }, prices)),
 			ms: typeof record.durationMs === "number" && Number.isFinite(record.durationMs) && record.durationMs >= 0 ? record.durationMs : null,
 		});
 	}

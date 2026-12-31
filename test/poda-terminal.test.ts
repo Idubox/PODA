@@ -29,7 +29,7 @@ import { removalWarning } from "../src/poda/terminal/removal-warning.js";
 import { callDelegateTool, containedPath, PODA_DO_TOOL, podaDoTool, runDelegateServer } from "../src/poda/terminal/delegate-server.js";
 import { buildSplash, DUCK_WIDTH, lettersWidth, splashScale, SPLASH_BOB_MS, SPLASH_MS, splashWidth } from "../src/poda/terminal/duck.js";
 import { decodeMouse, PodaInputSplitter, type PodaInputItem, type PodaMouseEvent } from "../src/poda/terminal/input.js";
-import { claudeInsightArgs, insightPrompt, parseInsight, type PodaInsight } from "../src/poda/terminal/insight.js";
+import { claudeInsightArgs, insightPrompt, parseInsight, type PodaInsight, type PodaInsightPreference } from "../src/poda/terminal/insight.js";
 import { claudeProjectDir, idupiInfoPort, readBounded } from "../src/poda/terminal/info.js";
 import { buildWorkerArgs } from "../src/cmdline.js";
 import { DEFAULT_CONFIG } from "../src/config-defaults.js";
@@ -87,6 +87,8 @@ interface SentToAgent {
 function harness(options: { readonly registered?: boolean; readonly mission?: PodaPreparedMission; readonly authorize?: PodaTerminalDeps["authorize"]; readonly agents?: readonly PodaAgentInfo[]; readonly revealFails?: boolean; readonly noInsight?: boolean; readonly updates?: PodaTerminalDeps["updates"]; readonly deferStartup?: boolean; readonly memory?: PodaTerminalDeps["memory"]; readonly delegations?: PodaTerminalDeps["delegations"]; readonly clis?: ReturnType<PodaTerminalDeps["orchestrator"]["clis"]> } = {}) {
 	const insightAsks: (readonly { role: "user" | "assistant"; text: string }[])[] = [];
 	const insightAnswers: ((value: PodaInsight | null) => void)[] = [];
+	// This user turned the suggestions on.
+	let insightChoice: PodaInsightPreference = "all";
 	const fake = {
 		runs: [] as PodaRunInfo[],
 		setModels: [] as { slot: string; model: string; workingDir: string; previous: string }[],
@@ -160,6 +162,7 @@ function harness(options: { readonly registered?: boolean; readonly mission?: Po
 		...(options.deferStartup ? { deferStartup: true } : {}),
 		...(options.noInsight ? {} : {
 			insight: {
+				preference: { read: () => insightChoice, save: (value: PodaInsightPreference) => void (insightChoice = value) },
 				ask: (history: readonly { role: "user" | "assistant"; text: string }[]) => {
 					insightAsks.push(history);
 					let cancelled = false;

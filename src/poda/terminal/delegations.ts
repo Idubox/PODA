@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
-import { redactSecretsInText } from "../../security-scan.js";
+import { redactSecretsDeep, redactSecretsInText } from "../../security-scan.js";
 import type { AwaitedTime } from "./agent-runs.js";
 import type { PodaTurnBuild } from "./build-info.js";
 import type { PodaTurnLink } from "./intent.js";
@@ -18,6 +18,7 @@ import type { PodaSpendSource } from "./spend.js";
 import { podaLearningDir } from "../learning-dir.js";
 import type { TokenAccount } from "./token-accounting.js";
 import type { TurnSessionTotal, TurnUsage } from "./turn-usage.js";
+import type { FailureOrigin, StructuredErrorClass } from "../../types.js";
 
 export { podaLearningDir } from "../learning-dir.js";
 
@@ -74,6 +75,41 @@ export interface PodaAuditSeverity {
 	readonly medium: number;
 }
 
+/** What an audit really received: the files shown to it and their content fingerprints when it was read. */
+export interface PodaAuditEvidence {
+	readonly files: readonly string[];
+	readonly coverage: "full" | "partial" | "none";
+	/** File path to content hash (same format as `hashTaskFiles`), for the files whose changes were given. */
+	readonly hashes?: Readonly<Record<string, string>>;
+	/** Digest of the whole evidence text, so two audits of different diffs are told apart. */
+	readonly digest?: string;
+}
+
+/** Defect lifecycle of an audit: new, repeated from an earlier round, or fixed since one. */
+export interface PodaDefectFindings {
+	readonly new: number;
+	readonly repeated: number;
+	readonly corrected: number;
+}
+
+/** Compact wait and canary telemetry stored on a run record when it was waited on. */
+export interface PodaRunWaitStats {
+	/** Wait calls attributed to this run (a global wait without `run` counts once across the turn: on the waking run, or the first active run). */
+	readonly totalWaits: number;
+	readonly emptyWaits: number;
+	readonly usefulWakeups: number;
+	readonly reasons: Readonly<Partial<Record<"finished" | "elapsed" | "cancelled" | "message" | "other" | "anomaly" | "immediate", number>>>;
+	/** Global waits where this run was also watched while another run owned the counted wait event. */
+	readonly sharedWaits?: number;
+	readonly anomalies: number;
+	/** Time from run start until the first anomaly condition occurred (not necessarily when it was polled). */
+	readonly firstAnomalyMs?: number;
+	/** Delay between when the first anomaly condition occurred and when the canary emitted its alert. */
+	readonly firstAlertDelayMs?: number;
+	/** Waiters still open when the run record was persisted (before settlement callbacks completed). */
+	readonly pendingWaits?: number;
+}
+
 export interface PodaDelegationRecord {
 	readonly v: 1;
 	readonly at: string;
@@ -91,20 +127,26 @@ export interface PodaDelegationRecord {
 	readonly source?: PodaSpendSource;
 	/** For a run: what its account had left before and after. What that proves is decided when it is read (`quotaUseOf`). */
 	readonly quota?: PodaTurnQuota;
-	/** For a run: the same request was sent before from this screen, to which run (null when it got no id) and how that one ended. */
-	readonly retry?: { readonly of: string | null; readonly after: PodaRunOutcome };
+	/** For a run: the same request was sent before from this screen, to which run (null when it got no id) and how that one ended. `relayFrom` names the other agent when the same request passed to it. */
+	readonly retry?: { readonly of: string | null; readonly after: PodaRunOutcome; readonly relayFrom?: string };
 	/** For a turn: the turn that opened its task, itself when it opens one. The rest of the turn's records join it by `parent`. */
 	readonly task?: string;
 	/** For a turn that goes on with the task of an earlier one: which one, and what the user's words said. */
 	readonly link?: { readonly kind: PodaTurnLink; readonly turn: string };
 	/** For `direct`: which action the user allowed or what PODA learned (prediction, hit, armario use, mochila add/remove). */
-	readonly direct?: "edit" | "undo" | "test" | "predict" | "hit" | "armario" | "add" | "remove";
+	readonly direct?: "edit" | "undo" | "test" | "predict" | "hit" | "armario" | "add" | "remove" | "need";
+	/** For `direct` need and armario: what the orchestrator needed and what came of it. Agents are never counted here. */
+	readonly capability?: PodaCapabilityUse;
 	/** For `direct` edit or undo: the file, also listed in `changed`. For a direct `hit`: the predicted file used. */
 	readonly file?: string;
 	/** For `direct` predict: the paths PODA predicted (never file contents or the need). */
 	readonly predicted?: readonly string[];
 	/** For `direct` test: the approved package.json script. */
 	readonly testName?: string;
+	/** For a direct `test`: files it covered; empty means the whole project's test command. */
+	readonly testScope?: readonly string[];
+	/** For a direct `test`: content hashes of the covered files when it ran, so later edits expire it. */
+	readonly testRevision?: Readonly<Record<string, string>>;
 	/** The screen and turn of PODA that asked; for a correction, the turn it corrects. */
 	readonly parent: string | null;
 	/** What the orchestrator named, and the slot it became. */
@@ -123,6 +165,9 @@ export interface PodaDelegationRecord {
 	/** idu-pi gave its answer without an error. What became of the task is `outcome`; records from before it lack it (`outcomeOf`). */
 	readonly ok?: boolean;
 	readonly outcome?: PodaRunOutcome;
+	/** Why the CLI or provider failed or cut this run, as the runner classified it. */
+	readonly errorClass?: StructuredErrorClass;
+	readonly failureOrigin?: FailureOrigin;
 	/** Only when `outcome` is `stopped`. */
 	readonly stoppedBy?: PodaStoppedBy;
 	/** ISO time when the run started (from the server's startedMs). */
@@ -144,6 +189,10 @@ export interface PodaDelegationRecord {
 	readonly wrote?: boolean;
 	/** Files that changed while this run worked, relative to the project, when it could write and git was readable. */
 	readonly changed?: readonly string[];
+	/** Which project it was, without its path: the record is one for all of them, and two may have files of the same name. */
+	readonly project?: string;
+	/** Their content hashes when the run ended, to tell later changes apart. */
+	readonly fileHashes?: Readonly<Record<string, string>>;
 	/** Those of `changed` that already had uncommitted changes before this work touched them: not all of their diff is its own. */
 	readonly dirty?: readonly string[];
 	/** False when another agent that writes overlapped it in time. */
@@ -152,7 +201,15 @@ export interface PodaDelegationRecord {
 	readonly audited?: string;
 	/** For an audit that got the changes from PODA: every run whose changed files were all among them. */
 	readonly reviewed?: readonly string[];
+	/** The evidence an audit actually received, including the file fingerprints of that moment. */
+	readonly evidence?: PodaAuditEvidence;
 	readonly defects?: number;
+	/** Fingerprints (hashes) of the reported defects, to count one defect once across rounds without keeping its text. */
+	readonly defectKeys?: readonly string[];
+	/** Per run, the fingerprints of the defects attributed to it. */
+	readonly attributedDefectKeys?: Readonly<Record<string, readonly string[]>>;
+	/** New, repeated and corrected findings of this round. */
+	readonly findings?: PodaDefectFindings;
 	/** For an audit that split its problems among several runs, by run id. */
 	readonly attributed?: Readonly<Record<string, number>>;
 	/** Problems of an audit in files edited directly by the orchestrator with `/manos`: counted on it, not on an agent. */
@@ -177,6 +234,44 @@ export interface PodaDelegationRecord {
 	readonly turn?: PodaTurnRecord;
 }
 
+/**
+ * What the orchestrator needed from outside the project and what came of it, as far as its calls show: never what it thought. Only
+ * names PODA knows (kinds of access, servers, skills and their tools): not the request, a path, an address or what was read.
+ */
+export interface PodaCapabilityUse {
+	/** `need`: it asked PODA what there is. `use`: it opened or used something of the armario itself. */
+	readonly phase: "need" | "use";
+	/** The kind of access that the request said it wanted. */
+	readonly kind?: string;
+	/** What PODA told it to use, and what the shadow predictor would have told it. */
+	readonly predicted?: readonly string[];
+	readonly shadow?: readonly string[];
+	/** Who could give it, when something could. */
+	readonly available?: string;
+	/** What was chosen: by PODA when it read it in the same call, by the orchestrator in a `use`. */
+	readonly selected?: string;
+	/** The server that was started for it, and the tool that answered. */
+	readonly loaded?: string;
+	readonly used?: string;
+	/** It used something that an earlier need of the turn was not told of. */
+	readonly recovered?: true;
+	/** Nothing gave it, or what gave it failed. */
+	readonly unmet?: true;
+	/** The source answered without the version or the file it was asked for. */
+	readonly insufficient?: true;
+	/** Used after another way of this turn fell short: that one. */
+	readonly instead?: string;
+	/** Why not: one of `CapabilityGapKind`. */
+	readonly reason?: string;
+	/** A source that the user had already let this task read, used without asking them again. */
+	readonly reused?: true;
+	/** The same request again in the turn: the answer before may not have been enough. */
+	readonly again?: true;
+	readonly ms?: number;
+	/** Characters that this added to the context of the orchestrator. */
+	readonly chars?: number;
+}
+
 export interface PodaTurnQuota {
 	readonly before: PodaQuotaReading | null;
 	readonly after: PodaQuotaReading | null;
@@ -184,7 +279,25 @@ export interface PodaTurnQuota {
 	readonly concurrent?: true;
 }
 
+/** When a turn reached the user's ceiling, as far as the readings show. */
+export interface PodaTurnLimit {
+	/** The reading that showed it. */
+	readonly at: string;
+	readonly group: string;
+	readonly window: string;
+	readonly max: number;
+	/** What the whole account went down, with everything that used it. */
+	readonly used: number;
+	/** Not from the start of the turn: from its first reading, or from a renewal in it. */
+	readonly partial?: "first" | "renewed";
+}
+
 export interface PodaTurnRecord {
+	/**
+	 * Absent once the turn is whole. `working`: it started and nobody wrote its end: it goes on, or PODA was cut in it. `reading`: it ended
+	 * and only its last quota reading is missing.
+	 */
+	readonly unfinished?: "working" | "reading";
 	readonly cli: string;
 	readonly model: string;
 	readonly effort: string;
@@ -199,6 +312,8 @@ export interface PodaTurnRecord {
 	readonly session?: PodaSessionTotal;
 	/** Which PODA did it and with which settings. Records from before it lack it, and are not compared with the rest. */
 	readonly build?: PodaTurnBuild;
+	/** The quota of the orchestrator went down the user's ceiling in this turn. It was told once and stopped nothing. */
+	readonly limit?: PodaTurnLimit;
 	/** What became of the messages that the user wrote during the turn, only when there were. */
 	readonly messages?: { readonly delivered: number; readonly unconfirmed: number; readonly returned: number };
 }
@@ -234,6 +349,8 @@ export interface PodaShadowChoice {
 
 export interface PodaDelegationLedger {
 	record(entry: PodaDelegationRecord): void;
+	/** Writes a turn that is not whole yet (`unfinished`): the next record of that turn takes its place. Without it, nothing is kept until its end. */
+	draft?(entry: PodaDelegationRecord): void;
 	/** The recent record, oldest first. Without it, nothing is learned from the past. */
 	history?(): readonly PodaDelegationRecord[];
 }
@@ -318,6 +435,22 @@ function parseLines(lines: readonly string[]): PodaDelegationRecord[] {
 	return records;
 }
 
+type OpenTurns = Map<string, PodaDelegationRecord>;
+
+/** Adds records in order. A turn is written as it starts and again as it ends: only its last line stays, so that nobody counts it twice. */
+function addRecords(records: PodaDelegationRecord[], open: OpenTurns, added: readonly PodaDelegationRecord[]): void {
+	for (const record of added) {
+		if (record.kind === "turn" && record.parent) {
+			const earlier = open.get(record.parent);
+			const at = earlier ? records.lastIndexOf(earlier) : -1;
+			if (at >= 0) records.splice(at, 1);
+			open.delete(record.parent);
+			if (record.turn?.unfinished) open.set(record.parent, record);
+		}
+		records.push(record);
+	}
+}
+
 /** The end of one file, whole lines only. */
 function tailOf(path: string, bytes: number): PodaDelegationRecord[] {
 	if (bytes <= 0 || !existsSync(path)) return [];
@@ -334,9 +467,15 @@ function tailOf(path: string, bytes: number): PodaDelegationRecord[] {
  * start over then. Never throws.
  */
 export function readPodaDelegations(path: string = podaDelegationsPath()): PodaDelegationRecord[] {
+	return readTurnsOnce(path, new Map());
+}
+
+function readTurnsOnce(path: string, open: OpenTurns): PodaDelegationRecord[] {
 	try {
 		const size = existsSync(path) ? statSync(path).size : 0;
-		return [...tailOf(`${path}.1`, TAIL_BYTES - size), ...tailOf(path, TAIL_BYTES)];
+		const records: PodaDelegationRecord[] = [];
+		addRecords(records, open, [...tailOf(`${path}.1`, TAIL_BYTES - size), ...tailOf(path, TAIL_BYTES)]);
+		return records;
 	} catch {
 		return [];
 	}
@@ -363,19 +502,20 @@ export function podaHistoryDays(nowMs: number = Date.now(), path: string = podaD
  * time. A file that got shorter was set aside, and is read again whole.
  */
 export function cachedDelegations(path: string): { read(): readonly PodaDelegationRecord[] } {
-	let known: { size: number; records: PodaDelegationRecord[]; partial: string } | null = null;
+	let known: { size: number; records: PodaDelegationRecord[]; partial: string; open: OpenTurns } | null = null;
 	return {
 		read: () => {
 			try {
 				const size = existsSync(path) ? statSync(path).size : 0;
 				if (!known || size < known.size) {
-					known = { size, records: readPodaDelegations(path), partial: "" };
+					const open: OpenTurns = new Map();
+					known = { size, records: readTurnsOnce(path, open), partial: "", open };
 					return known.records;
 				}
 				if (size > known.size) {
 					const lines = (known.partial + readFrom(path, known.size, size)).split("\n");
 					const partial = lines.pop() ?? "";
-					known.records.push(...parseLines(lines));
+					addRecords(known.records, known.open, parseLines(lines));
 					if (known.records.length > MAX_CACHED) known.records.splice(0, known.records.length - MAX_CACHED);
 					known.size = size;
 					known.partial = partial;
@@ -394,20 +534,23 @@ export const MAX_LEDGER_BYTES = 8 * 1024 * 1024;
 /** A ledger in a file. Writing never fails the delegation: a record lost is better than a turn lost. */
 export function filePodaDelegationLedger(path: string = podaDelegationsPath()): PodaDelegationLedger {
 	const cached = cachedDelegations(path);
-	return {
-		record: (entry) => {
+	const append = (entry: PodaDelegationRecord): void => {
+		try {
+			mkdirSync(dirname(path), { recursive: true });
 			try {
-				mkdirSync(dirname(path), { recursive: true });
-				try {
-					if (statSync(path).size > MAX_LEDGER_BYTES) renameSync(path, `${path}.1`);
-				} catch {
-					// Not there yet.
-				}
-				appendFileSync(path, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
+				if (statSync(path).size > MAX_LEDGER_BYTES) renameSync(path, `${path}.1`);
 			} catch {
-				// Not learning from one run is better than failing it.
+				// Not there yet.
 			}
-		},
+			// Hide secrets here too, whatever field they reached: the ledger is on disk.
+			appendFileSync(path, `${JSON.stringify(redactSecretsDeep(entry))}\n`, { encoding: "utf8", mode: 0o600 });
+		} catch {
+			// Not learning from one run is better than failing it.
+		}
+	};
+	return {
+		record: append,
+		draft: append,
 		history: () => cached.read(),
 	};
 }

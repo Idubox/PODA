@@ -28,7 +28,7 @@ import { redactSecretsInText } from "../../security-scan.js";
 import { assistantClosureIncomplete, contentText, extractSummaryOutcome } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
 import { accountInput, accountOutput, tokenAccount } from "./token-accounting.js";
-import { accountOfOrchestrator } from "./limits.js";
+import { accountOfOrchestrator, quotaGroup } from "./limits.js";
 import { extractNativeSessionId } from "../../session-ids.js";
 import { PODA_PARENT_ENV, parentEnvNote } from "./parent-env.js";
 import { claudeLiveMessagesEnabled, inboxEnv, type PodaInboxAddress } from "./user-inbox.js";
@@ -95,7 +95,57 @@ export interface PodaOrchestratorConfig {
 
 export const PODA_DEFAULT_ORCHESTRATOR: PodaOrchestratorConfig = Object.freeze({ cli: "claude", profile: "principal", model: "sonnet", effort: "auto" });
 
+import { classifyStructuredEnvelopeError, saysShortWindow } from "../../summary.js";
+
+export interface InterruptCause {
+	readonly cause: "quota" | "context" | "cancelled" | "timeout" | "network" | "frequency" | "permission" | "credentials" | "unknown";
+	readonly exit: number | null;
+	readonly confidence: "unknown" | "structured" | "probable";
+	readonly status?: number;
+	readonly providerCode?: string;
+}
+
+export function interruptCause(message:string, exit:number|null, signal?:{code?:string;type?:string;status?:number}): InterruptCause {
+	const specific = signal && interruptCode(signal);
+	const value = [specific, signal?.code, signal?.type, message].filter(Boolean).join(" ");
+	const base = classifyStructuredEnvelopeError({...signal,message}).errorClass;
+	// The last verified cause wins: an earlier 429 signal must not override a later cancellation, context cut or network failure.
+	const short = saysShortWindow(`${value} ${message}`);
+	const ranOut = !short && classifyStructuredEnvelopeError({ ...signal, message }).errorClass === "QUOTA_EXHAUSTED";
+	// The classifier knows more ways of saying that the context is full than the text below.
+	const cause = base === "CONTEXT_LENGTH_EXCEEDED" ? "context"
+		: /insufficient_quota|usage.limit|hit your limit|credit balance|cuota agotada/i.test(value) || (!short && /quota.exceeded/i.test(value)) ? "quota"
+		: /context.length|context.window|context_length|prompt (?:is )?too long|too many tokens/i.test(value) ? "context"
+		: /cancelled|canceled|cancelado|aborted|cancelado por el usuario/i.test(value) ? "cancelled"
+		: /timeout|timed out|etimedout|tiempo agotado/i.test(value) ? "timeout"
+		: /ECONN|ENOTFOUND|EAI_AGAIN|network|fetch failed/i.test(value) ? "network"
+		// "rate_limit_error" is also what a provider answers when the window of the week ran out: its text says which one.
+		: ranOut ? "quota"
+		: short || /rate.limit|too many requests/i.test(value) || base === "RATE_LIMITED" || (!specific && signal?.status === 429) ? "frequency"
+		: /permission.denied|EACCES|EPERM|forbidden/i.test(value) || base === "MODEL_NOT_IN_PLAN" ? "permission"
+		: /invalid_api_key|authentication_error/i.test(value) || base === "AUTH_EXPIRED" ? "credentials"
+		: base === "QUOTA_EXHAUSTED" ? "quota" : "unknown";
+	// The code of the provider is worth as proof only of the cause that it names by itself, not of one that the text gave.
+	const structured = Boolean(specific) && (message === "" || interruptCause("", exit, signal).cause === cause);
+	return {cause, exit, confidence:cause === "unknown" ? "unknown" : structured ? "structured" : "probable",
+		...(signal?.status && Number.isInteger(signal.status) && signal.status >= 100 && signal.status <= 599 ? {status:signal.status} : {}), ...(signal && interruptCode(signal) ? {providerCode:interruptCode(signal)} : {})};
+}
+
+function interruptCode(signal:{code?:string;type?:string;status?:number}) {
+	const key = signal.code || signal.type;
+	return key && /^(?:insufficient_quota|usage_limit_reached|quota_exceeded|rate_limit_(?:error|exceeded)|invalid_api_key|authentication_error|permission_denied|context_length_exceeded|ETIMEDOUT|ECONNRESET|cancelled)$/i.test(key) ? key : undefined;
+}
+
+/** PODA itself stopped the session: the cause is certain, what the tool did is not. */
+export interface IsolationInterruption {
+	readonly cause: "isolation";
+	readonly exit: number | null;
+	readonly confidence: "confirmed";
+	readonly isolation: IsolationDiagnosis;
+}
+
 export interface PodaOrchestratorReply extends PodaAgentReply {
+	readonly interruption?: ReturnType<typeof interruptCause> | IsolationInterruption;
 	/** Size of the context that the last request of the turn carried. */
 	readonly contextTokens: number | null;
 	/** Context window that the CLI reported for its served model, when it said. */
@@ -665,8 +715,32 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 			};
 			let cancelled = false;
 			let settle: ((reply: PodaOrchestratorReply) => void) | null = null;
-			const fail = (message: string): PodaOrchestratorReply => ({ ok: false, text: message, slot: config.cli, harness: config.cli, model: config.model, sessionId, durationMs: Date.now() - startedAt, tokens: null, notes: [], contextTokens: null });
-			const unconfirmed = (): PodaOrchestratorReply => fail(`No pude confirmar que ${config.cli} se detuviera (proceso ${child?.pid ?? "?"}). Puede seguir trabajando y gastando.`);
+			let signal: {code?:string;type?:string;status?:number} | undefined;
+			let exit: number | null = null;
+			function observeError(line:string) {
+				try {
+					const event = JSON.parse(line);
+					const error = event.error ?? event.response?.error ?? event.message?.error ?? event.data?.error ?? (event.type === "error" ? event : undefined);
+					const failedEvent = event.type === "error" || event.type === "turn.failed" || error != null || event.is_error === true;
+					if (!failedEvent) {
+						// A later valid event means the session went on: an earlier rate-limit signal is not its ending cause.
+						signal = undefined;
+						return;
+					}
+					if (typeof error === "string" && interruptCode({code:error})) signal = {code:error};
+					if (error && typeof error === "object") signal = {
+						...(typeof error.code === "string" ? {code:error.code} : {}),
+						...(typeof error.type === "string" ? {type:error.type} : {}),
+						...(typeof error.status === "number" ? {status:error.status} : {}),
+					};
+				} catch { /* ordinary output */ }
+			}
+			/** Why PODA stopped the session, once it did: it goes with whatever answer the turn ends with. */
+			let isolation: IsolationDiagnosis | null = null;
+			const why = (message: string): Pick<PodaOrchestratorReply, "interruption" | "violation"> =>
+				isolation ? { violation: true, interruption: { cause: "isolation", exit, confidence: "confirmed", isolation } } : { interruption: interruptCause(message, exit, signal) };
+			const fail = (message: string): PodaOrchestratorReply => ({ ok: false, ...why(message), text: message, slot: config.cli, harness: config.cli, model: config.model, sessionId, durationMs: Date.now() - startedAt, tokens: null, notes: [], contextTokens: null, ...(child?.pid === undefined ? { unsent: true } : {}) });
+			const unconfirmed = (): PodaOrchestratorReply => fail(`No pude confirmar que ${config.cli} se detuviera (proceso ${child?.pid ?? "?"}). Puede seguir trabajando y gastando.${isolation ? " La detuve porque hizo algo que una sesión limpia no hace." : ""}`);
 			/** The one way a process ends here: the deadline starts first, so a kill that hangs cannot hold anything. */
 			const terminate = (): void => {
 				setTimeout(() => {
@@ -678,26 +752,27 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				}, STOP_DEADLINE_MS).unref();
 				void killChildTreeAsync(child, began);
 			};
+			const account = accountOfOrchestrator(config.cli, config.model);
+			const group = account ? quotaGroup(account, config.model) : null;
+			const policyOf = (orchestratorSession: string): IduDoPolicy => ({
+				workingDir,
+				cleanSpecialists,
+				terminalId,
+				turnId,
+				dataFloor,
+				orchestratorCli: config.cli,
+				orchestratorSession,
+				orchestratorAccount: account,
+				...(group !== null && group !== account ? { orchestratorGroup: group } : {}),
+				...(inbox ? { inbox } : {}),
+				...(namedSlots ? { namedSlots } : {}),
+				...(sources ? { sources } : {}),
+				...(manos ? { manos } : {}),
+				...(taskId ? { taskId } : {}),
+			});
 			/** A CLI opened by a recipe of clean-clis.ts: its stream is read with the readers that idu-pi already has for it. */
 			const runRecipe = (recipe: (typeof CLEAN_RECIPES)[string]): Promise<PodaOrchestratorReply> => {
-				const learningDir = process.env.PODA_LEARNING_DIR?.trim();
-				const policy: Record<string, string> = {
-					...(learningDir ? { PODA_LEARNING_DIR: learningDir } : {}),
-					PODA_DO_CWD: workingDir,
-					PODA_DO_CLEAN: cleanSpecialists === false ? "0" : "1",
-					PODA_DO_FLOOR: dataFloor === "critico" ? "critico" : "normal",
-					PODA_TERMINAL_ID: terminalId ?? "unknown",
-					PODA_TURN_ID: turnId ?? "unknown",
-					PODA_ORCH_CLI: config.cli,
-					PODA_ORCH_SESSION: sessionId ?? "",
-					PODA_ORCH_ACCOUNT: accountOfOrchestrator(config.cli, config.model) ?? "",
-					PODA_DO_OWNER: String(process.pid),
-					PODA_DO_NAMED_SLOTS: namedSlotsValue(namedSlots),
-					PODA_DO_SOURCES: sourcesValue(sources),
-					PODA_DO_MANOS: manos ? "1" : "0",
-					...inboxEnv(inbox),
-					IDU_HOME: getIduHome(),
-				};
+				const policy = iduDoPolicyEnv(policyOf(sessionId ?? ""));
 				const configured = loadIduConfig().clis[config.cli];
 				let launch: ReturnType<typeof recipe>;
 				try {
@@ -732,7 +807,10 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					const stop = (reason: string, found: IsolationDiagnosis): void => {
 						if (stopReason) return;
 						stopReason = reason;
+						isolation = found;
 						terminate();
+						// Read from its package, without running it. A bridge of PODA (`launch.command`) would give PODA's own version.
+						if (!launch.command && /\.[cm]?js$/i.test(cli.args[0] ?? "")) isolation = { ...found, version: versionNumbers(captureCliFingerprint(cli.command, cli.args, { skipVersionProbe: true }).cliVersion) };
 					};
 					try {
 						child = spawn(cli.command, cli.args, { cwd: launch.cwd, env: { ...inherited, ...launch.env }, stdio: [launch.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true, shell: cli.isShell, detached: process.platform !== "win32" });
@@ -755,6 +833,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					const accepted = new TurnCalls();
 					let unknownEvents = 0;
 					const readLine = (line: string): void => {
+						observeError(line);
 						onLine?.(line);
 						stdout += `${line}\n`;
 						try {
@@ -804,6 +883,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					child.stderr!.setEncoding("utf8").on("data", (chunk: string) => void (errors = (errors + chunk).slice(-2400)));
 					child.once("error", (err) => end(fail(err.message)));
 					child.once("close", (code) => {
+						exit = code;
 						if (lines.rest().trim()) readLine(lines.rest());
 						if (cancelled) return end(fail("Cancelado."));
 						if (stopReason) return end(fail(stopReason));
@@ -811,7 +891,10 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						const usage = extractUsage(stdout, config.cli);
 						const nativeId = extractNativeSessionId(stdout, config.cli) ?? null;
 						// A resumed turn has to stay in its session: an answer from another one is not taken.
-						if (sessionId && nativeId && nativeId !== sessionId) return end({ ...fail(`${config.cli} contestó desde otra sesión (${nativeId}): no la uso.`), violation: true });
+						if (sessionId && nativeId && nativeId !== sessionId) {
+							isolation = isolationOf("session_mismatch");
+							return end(fail(`${config.cli} contestó desde otra sesión (${nativeId}): no la uso.`));
+						}
 						const ok = code === 0 && !outcome.protocolError && !outcome.emptyOutput && !outcome.incomplete && outcome.summary.trim().length > 0;
 						const account = tokenAccount(config.cli, usage);
 						const input = account ? accountInput(account) : null;
@@ -825,7 +908,8 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 								: null;
 						end({
 							ok,
-							text: ok ? outcome.summary : [outcome.incomplete, outcome.protocolError, outcome.summary, errors.trim()].filter(Boolean).join(" · ") || `${config.cli} terminó sin respuesta (código ${code}).`,
+							...(!ok ? {interruption:interruptCause([outcome.protocolError,outcome.errorClass,errors.trim()].join(" "),code,signal)} : {}),
+							text: ok ? outcome.summary : [refused, outcome.incomplete, outcome.protocolError, outcome.summary, errors.trim()].filter(Boolean).join(" · ") || `${config.cli} terminó sin respuesta (código ${code}).`,
 							slot: config.cli,
 							harness: config.cli,
 							model: config.model,
@@ -856,19 +940,10 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 				const configured = loadIduConfig().clis[config.cli];
 				const isPi = PI_CLIS.has(config.cli);
 				// Claude reaches idu_do through an MCP server; Pi has it in its own process, from the extension.
-				const orchestratorAccount = accountOfOrchestrator(config.cli, config.model);
-				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { workingDir, cleanSpecialists, terminalId, turnId, dataFloor, orchestratorCli: config.cli, orchestratorSession: id, ...(orchestratorAccount ? { orchestratorAccount } : {}), ...(inbox ? { inbox } : {}), ...(namedSlots ? { namedSlots } : {}), ...(sources ? { sources } : {}), ...(manos ? { manos } : {}), ...(wantsNative ? { nativeMessages: true } : {}) });
-				const learningDir = process.env.PODA_LEARNING_DIR?.trim();
+				const mcpConfigPath = isPi ? null : writeIduDoMcpConfig(undefined, { ...policyOf(id), ...(wantsNative ? { nativeMessages: true } : {}) });
 				const policy: Record<string, string> = {
 					// Claude and Pi get their session from PODA, so it is known from the first turn.
-					PODA_ORCH_SESSION: id,
-					PODA_ORCH_ACCOUNT: orchestratorAccount ?? "",
-					PODA_DO_OWNER: String(process.pid),
-					PODA_DO_NAMED_SLOTS: namedSlotsValue(namedSlots),
-					PODA_DO_SOURCES: sourcesValue(sources),
-					PODA_DO_MANOS: manos ? "1" : "0",
-					...inboxEnv(inbox),
-					IDU_HOME: getIduHome(),
+					...iduDoPolicyEnv(policyOf(id)),
 					// The extension checks that the prompt that reached Pi is this one, and whether the conversation is new.
 					PODA_PROMPT_SHA256: createHash("sha256").update(text).digest("hex"),
 					PODA_RESUMED: sessionId !== null ? "1" : "0",
@@ -914,6 +989,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						if (stopReason === null) {
 							stopReason = reason;
 							stopViolation = violation;
+							if (violation) isolation = { ...(state.isolation ?? isolationOf(state.violations.length > 0 ? "unexpected_result" : "event_incompatible")), version: versionNumbers(state.cliVersion) };
 						}
 						if (wantsNative && violation && state.violations.length > 0) claudeNativeDown = true;
 						if (terminating) return;
@@ -987,6 +1063,7 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 					const lines = new PodaLineBuffer(MAX_LINE_CHARS);
 					let errors = "";
 					const readLine = (line: string): void => {
+						observeError(line);
 						if (wantsNative && !nativeInputClosed) {
 							try {
 								const event = JSON.parse(line) as unknown;
@@ -1020,21 +1097,22 @@ export function idupiOrchestratorPort(options: { readonly launcher?: (args: stri
 						end(fail(err.message));
 					});
 					child.once("close", (code) => {
+						exit = code;
 						if (lines.rest().trim()) readLine(lines.rest());
 						if (wantsNative && !cancelled && (!state.initSeen || state.results === 0 || state.violations.length > 0 || nativeInputBroken)) claudeNativeDown = true;
 						if (cancelled) return end(fail("Cancelado."));
 						if (stopReason) return end({ ...fail(stopReason), ...(stopViolation ? { violation: true } : {}) });
-						if (!state.initSeen) return end(fail(`${config.cli} no mostró su inventario: no puedo decir que la sesión esté limpia, así que no uso su respuesta.`));
+						if (!state.initSeen) return end({...fail(`${config.cli} no mostró su inventario: no puedo decir que la sesión esté limpia, así que no uso su respuesta.`), interruption:interruptCause([...state.errors,errors.trim(),state.isError ? state.text : ""].join(" "),code,signal)});
 						const detail = [...state.errors, errors.trim()].filter(Boolean).join(" · ");
-						if (state.text === null && !state.isError) return end(fail(`${config.cli} terminó sin respuesta (código ${code}). ${detail}`.trim()));
-						if (code !== 0) return end(fail(`${config.cli} terminó con código ${code}. ${detail}`.trim()));
+						if (!state.text?.trim() && !state.isError) return end(fail(`${config.cli} terminó sin respuesta (código ${code}). ${detail}`.trim()));
+						if (code !== 0) return end({...fail(`${config.cli} terminó con código ${code}. ${detail}`.trim()), interruption:interruptCause([detail,state.isError ? state.text : ""].join(" "),code,signal)});
 						if (!state.isError) {
 							const sessions = state.native ? state.resultSessions : [state.sessionId];
 							if (sessions.length === 0 || sessions.some((sid) => sid === null)) return end(fail(`${config.cli} no confirmó la sesión: no la uso.`));
 							const other = sessions.find((sid) => sid !== id);
 							if (other) return end(fail(`${config.cli} contestó desde otra sesión (${other}): no la uso.`));
 						}
-						end({ ok: !state.isError, text: state.isError ? [state.text, detail].filter(Boolean).join(" · ") || "La respuesta fue un error." : state.text!, slot: config.cli, harness: config.cli, model: config.model, sessionId: id, durationMs: Date.now() - startedAt, tokens: state.tokens, notes: [], contextTokens: state.contextTokens, contextLimit: state.contextLimit, modelId: state.model, cacheTokens: state.cacheTokens, costUsd: state.costUsd });
+						end({ ok: !state.isError, ...(state.isError ? {interruption:interruptCause([state.text,detail].join(" "),code,signal)} : {}), text: state.isError ? [state.text, detail].filter(Boolean).join(" · ") || "La respuesta fue un error." : state.text!, slot: config.cli, harness: config.cli, model: config.model, sessionId: id, durationMs: Date.now() - startedAt, tokens: state.tokens, notes: [], contextTokens: state.contextTokens, contextLimit: state.contextLimit, modelId: state.model, cacheTokens: state.cacheTokens, costUsd: state.costUsd });
 					});
 					if (wantsNative && !writeUserLine(text, randomUUID())) inputLost(`No pude enviarle la tarea a ${config.cli}.`);
 				});
