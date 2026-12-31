@@ -3,7 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { addAccounts, apiEngine, unreadQuotes } from "../src/poda/core/api-engine.js";
 import { chatAccount, chatProvider, chatUsage, ProviderError, type ModelAnswer, type ModelProvider, type ModelRequest, type ToolCall } from "../src/poda/core/chat-provider.js";
@@ -157,6 +157,42 @@ test("what the user takes away is not read, and stops an agent that already had 
 		assert.match(result.text, why);
 		assert.equal(model.seen.length, 1, "nothing else is sent");
 	}
+});
+
+test("a withdrawal reaches a file or a folder by whichever of its names is written", async (t) => {
+	const where = folder(t);
+	const alias = join(dirname(where.root), "acceso");
+	symlinkSync(where.root, alias, process.platform === "win32" ? "junction" : "dir");
+	const realScope = fileScope(join(where.root, "src", "saludo.ts"));
+	const aliasScope = fileScope(join(alias, "src", "saludo.ts"));
+	for (const [root, scope] of [[alias, aliasScope], [where.root, aliasScope], [alias, realScope], [where.root, realScope]] as const) {
+		const workspace = new Workspace({ root, withdrawn: () => [scope] });
+		assert.throws(() => workspace.read("src/saludo.ts"), /el usuario retiró ese archivo/, `${root} / ${scope}`);
+		assert.equal(workspace.stillGranted("src/saludo.ts"), false, `${root} / ${scope}`);
+		assert.equal(workspace.stillGranted("src/main.ts"), true, `${root} / ${scope}`);
+	}
+	// A folder withdrawn by another name hides what is inside it.
+	for (const [root, scope] of [[alias, fileScope(join(alias, "src"))], [where.root, fileScope(join(alias, "src"))]] as const) {
+		const workspace = new Workspace({ root, withdrawn: () => [scope] });
+		assert.throws(() => workspace.read("src/saludo.ts"), /el usuario retiró/, `${root} / ${scope}`);
+		assert.equal(workspace.stillGranted("src/main.ts"), false, `${root} / ${scope}`);
+		assert.equal(workspace.stillGranted("node_modules/x/index.js"), true, `${root} / ${scope}`);
+	}
+	// A file no longer on disk is still compared as it was written.
+	rmSync(join(where.root, "src", "main.ts"));
+	const gone = new Workspace({ root: alias, withdrawn: () => [fileScope(join(alias, "src", "main.ts"))] });
+	assert.equal(gone.stillGranted("src/main.ts"), false);
+	// Bare `file:` withdraws every external file, not the files of the project.
+	for (const root of [where.root, alias]) {
+		const workspace = new Workspace({ root, withdrawn: () => ["file:"] });
+		assert.match(workspace.read("src/saludo.ts").text, /^src\/saludo\.ts:1-/, root);
+		assert.equal(workspace.stillGranted("src/saludo.ts"), true, root);
+	}
+	// The same with the engine and the project opened by its other name.
+	const denied = script(asks(call("read", { path: "src/saludo.ts" })), says("no se debe pedir"));
+	const result = await start({ ...where, root: alias }, denied.provider, { withdrawn: () => [aliasScope] }).done;
+	assert.match(lastTool(denied.seen[1]!), /el usuario retiró ese archivo/);
+	assert.equal(result.outcome, "incomplete");
 });
 
 test("what the model asks for wrongly is answered to it, and nothing outside its two tools exists", async (t) => {
