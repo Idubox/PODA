@@ -15,6 +15,7 @@ Para usar PODA en un proyecto: `guia-de-uso.md`. Para seguir su desarrollo: `cie
 | [comparator.md](comparator.md) | ¿Directo, delegar o abstenerse? Cómo se usa el comparador, qué dice y qué aísla cada CLI |
 | [continuity.md](continuity.md) | Seguir un trabajo cambiando de CLI: qué se recuerda, prueba real y límites |
 | [adaptive-learning.md](adaptive-learning.md) | Aprendizaje entre agentes, auditores y condiciones para activarlo |
+| [propuesta-delegaciones.md](propuesta-delegaciones.md) | Cómo repartir las 12 delegaciones del turno: reserva, sesión reutilizada, límite dinámico y cola, primero en sombra |
 | [p08-terminal.md](p08-terminal.md) | La terminal: qué hace y cómo |
 
 ## Tiempo y costo
