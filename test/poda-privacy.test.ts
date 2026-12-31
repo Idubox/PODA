@@ -226,6 +226,9 @@ test("what any server of the armario answers reaches agents and the orchestrator
 	const options: DelegateToolOptions = { port, workingDir: project, clean: true, armario: { history: () => [], record: () => {}, readLog: () => "" }, ledger: { record: (entry) => void records.push(entry) } };
 	try {
 		for (const call of calls) assert.ok(!JSON.stringify(await callDelegateTool({ armario: call }, options)).includes(value));
+		const whole = (await callDelegateTool({ armario: { server: "leaky", tool: "whole" } }, options)).content[0]!.text;
+		assert.match(whole, /primera parte[\s\S]*segunda parte/, "the orchestrator gets every part, not only the first");
+		await callDelegateTool({ armario: { server: value, tool: value } }, options);
 	} finally {
 		await stopAllRuns(options);
 		for (const [key, before] of Object.entries(old)) {
@@ -233,4 +236,5 @@ test("what any server of the armario answers reaches agents and the orchestrator
 			else process.env[key] = before;
 		}
 	}
+	assert.ok(records.length > 0 && !JSON.stringify(records).includes(value), "nor does the record of what was asked");
 });
