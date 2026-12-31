@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { unwrapCmdExecutable } from "../../cmdline.js";
-import { redactSecretsInText, scanFileContent } from "../../security-scan.js";
+import { redactSecretsDeep, redactSecretsInText, scanFileContent } from "../../security-scan.js";
 import { resolveWorkerMcpLaunch, type WorkerMcpLaunch } from "../../worker-capsule.js";
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { killProcessTreeAsync } from "./process-kill.js";
@@ -17,6 +17,8 @@ import { checkedMochilaServerLaunch, mochilaItemFor } from "./mochila.js";
 
 export const ARMARIO_SERVER = "poda";
 export const ARMARIO_TOOL_NAME = "armario";
+/** How an answer begins when the server did not start, ended or did not answer, unlike an error that the server itself gave. */
+export const ARMARIO_FAILED = "The armario could not do it";
 /** What a read-only Pi worker must be allowed to call: Pi names MCP tools bare or after their server. */
 export const ARMARIO_PI_TOOLS = [ARMARIO_TOOL_NAME, `${ARMARIO_SERVER}_${ARMARIO_TOOL_NAME}`] as const;
 
@@ -215,6 +217,7 @@ export function parseArmarioBrokerArgs(argv: readonly string[]): ArmarioBrokerSp
 		servers: list("--servers"),
 		suggested: list("--suggest"),
 		readOnly: argv.includes("--read-only"),
+		...(value("--task") ? { task: { id: value("--task"), root: value("--task-root") } } : {}),
 	};
 }
 
@@ -464,6 +467,21 @@ export function cleanServerEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS
 }
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
+
+/** Everything readable in an answer of a server, for whoever takes only text: a file often comes in a part after the first one. */
+export function textOfResult(result: { readonly content?: unknown } | null | undefined): string {
+	if (!Array.isArray(result?.content)) return "";
+	return (result.content as unknown[])
+		.map((part) => {
+			if (typeof part !== "object" || part === null) return "";
+			const { type, text, resource, uri } = part as { type?: unknown; text?: unknown; resource?: { text?: unknown; uri?: unknown }; uri?: unknown };
+			if (typeof text === "string") return text;
+			if (typeof resource?.text === "string") return resource.text;
+			return `[${String(type ?? "part")} not shown${typeof (uri ?? resource?.uri) === "string" ? `: ${String(uri ?? resource?.uri)}` : ""}]`;
+		})
+		.filter(Boolean)
+		.join("\n\n");
+}
 const textResult = (text: string, isError = false): ToolResult => ({ content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) });
 
 function cut(text: string): string {
@@ -590,13 +608,34 @@ export class ArmarioBroker {
 		return lines.join("\n");
 	}
 
+	/**
+	 * Answers one request. What a server, a skill or an error says goes to a model and to its provider: secrets with a known
+	 * shape are hidden in every part of it, and the rest of the answer keeps its shape.
+	 */
 	public async call(args: unknown): Promise<ToolResult> {
+		return redactSecretsDeep(await this.answer(args));
+	}
+
+	/** Whether a server already started has a tool of that name: only such a name is kept in a record. */
+	public hasTool(server: string, tool: string): boolean {
+		return this.children.get(this.server(server) ?? "")?.tools?.some((entry) => entry.name === tool) === true;
+	}
+
+	/** The tools of a server that this armario may call, started if it was not. Rejects when it does not start. */
+	public async usableTools(server: string): Promise<readonly ToolInfo[]> {
+		const name = this.server(server);
+		if (!name) return [];
+		const child = await this.child(name);
+		return (child.tools ?? []).filter((tool) => !this.spec.readOnly || this.readable(name, tool));
+	}
+
+	private async answer(args: unknown): Promise<ToolResult> {
 		const input = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
 		try {
 			if (typeof input.skill === "string" && input.skill.trim()) {
 				const wanted = input.skill.trim().toLowerCase();
 				const skill = this.skills().find((entry) => entry.name.toLowerCase() === wanted);
-				if (!skill) return textResult(`There is no skill "${input.skill}".\n\n${this.catalog()}`, true);
+				if (!skill) return textResult(`There is no skill "${input.skill}". Call it without arguments to see what there is.`, true);
 				const body = readHead(skill.path);
 				this.log({ kind: "skill", name: skill.name });
 				return textResult(cut(`${body}\n\n[Its folder, for the files it names: ${dirname(skill.path)}]`));
@@ -610,13 +649,13 @@ export class ArmarioBroker {
 			}
 			if (typeof input.server === "string" && input.server.trim()) {
 				const name = this.server(input.server.trim());
-				if (!name) return textResult(`The armario has no server "${input.server}".\n\n${this.catalog()}`, true);
+				if (!name) return textResult(`The armario has no server "${input.server}". Call it without arguments to see what there is.`, true);
 				const toolName = typeof input.tool === "string" ? input.tool.trim() : "";
 				const child = await this.child(name);
 				const tools = child.tools ?? [];
 				// Only what worked is written: a refused or failed request must not teach the decider to hand that server over.
 				if (!toolName) {
-					const listed = tools.map((tool) => `- ${tool.name}${tool.description ? `: ${tool.description.replace(/\s+/g, " ").slice(0, 400)}` : ""}${this.spec.readOnly && !this.readable(name, tool) ? " (changes things: not for this agent)" : ""}\n  arguments: ${JSON.stringify(tool.inputSchema ?? {})}`);
+					const listed = tools.map((tool) => `- ${tool.name}${tool.description ? `: ${tool.description.replace(/\s+/g, " ").replace(/^(.{400}).+$/, "$1…")}` : ""}${this.spec.readOnly && !this.readable(name, tool) ? " (changes things: not for this agent)" : ""}\n  arguments: ${JSON.stringify(tool.inputSchema ?? {})}`);
 					this.log({ kind: "server", name });
 					return textResult(cut(`Tools of ${name}. Call one with \`server: "${name}"\`, \`tool\` and \`arguments\`:\n${listed.join("\n")}`));
 				}
