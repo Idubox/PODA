@@ -49,6 +49,7 @@ import { predictFiles, type PredictedFile } from "./need-prediction.js";
 import { addMochilaItem, mochilaServerLaunch, readMochila, removeMochilaItem } from "./mochila.js";
 import { classifyOperationSafety, filePodaTaskStore, hashTaskFiles, openWriters, type OperationState, type PodaTaskStore, type TaskAuthorization, type TaskCheckpoint, type TaskOperation } from "./task-recovery.js";
 import { adviseCapability, capabilityRequest, evaluateQuotaAdvisory, githubCall, githubTarget, givesDocs, knownRepositories, missingFromSource, readsRepositories, REPOSITORY_KINDS, resolveCapabilityRoute, type CapabilityAdvice, type CapabilityFacts, type CapabilityKind, type CapabilityRequest, type GithubTarget, type QuotaAgentState } from "./routing-policy.js";
+import { ONLY_WAITS_NOTE, onlyWaits } from "./deliverable.js";
 import { GithubMemory, publicFetch, readGithub, type GithubTally, type PublicFetch } from "./github-public.js";
 import { filePodaReadSizes, type PodaReadMeasure, type PodaReadShape, type PodaReadSize } from "./read-sizes.js";
 import { expandHome, externalFile, fileScope, grantedRepositories, grantOf, markOf, repositoryScope, revokedRepositories, sameFile, sourceLabel, textsIn } from "./task-sources.js";
@@ -4386,6 +4387,9 @@ async function runAgent(params: {
 				// No readable log: nothing is inferred.
 			}
 		}
+		// One that ended to wait for another delivered nothing, however well its CLI closed. One that changed files did something.
+		const waits = !cut && reply.ok && ended === "finished" && !changed?.length && onlyWaits(reply.text);
+		if (waits) ended = "incomplete";
 		// An audit that could not see the changes did not do its task, however well it ended.
 		const verdict = !cut && reply.ok && roleOf(ranSlot) === "audit" ? auditVerdict(reply.text, ended === "finished", params.evidence?.coverage ?? null) : null;
 		if (verdict === "blocked" && ended === "finished") ended = "incomplete";
@@ -4402,7 +4406,8 @@ PODA: ${limitNote}.`;
 		for (const note of notes) head += `\nidu-pi: ${note}`;
 		const learnedHere = learnFromPast({ options, agent, reply, startedMs, need, writerBusy: params.writerBusy, finished: ended === "finished", verdict, shown: params.evidence?.files ?? [], ...(params.evidence ? { evidence: { files: (params.evidence.files ?? []).filter((file) => !params.evidence?.named?.includes(file)), coverage: params.evidence.coverage, ...(params.evidence.hashes ? { hashes: params.evidence.hashes } : {}), ...(params.evidence.digest ? { digest: params.evidence.digest } : {}) } } : {}) });
 		if (params.evidence) head += `\nPODA: ${params.evidence.note}.`;
-		if (verdict && VERDICT_NOTES[verdict]) head += `\nPODA: ${VERDICT_NOTES[verdict]}`;
+		if (waits) head += `\nPODA: ${ONLY_WAITS_NOTE}`;
+		else if (verdict && VERDICT_NOTES[verdict]) head += `\nPODA: ${VERDICT_NOTES[verdict]}`;
 		else if (reply.ok && ended === "incomplete") head += "\nPODA: this run was cut before it finished its work: what follows is not a complete answer.";
 		// Half an answer does not serve the next copy of the request.
 		if (ended === "incomplete") for (const [key, one] of options.answered ?? []) if (one.run === run) options.answered!.delete(key);
