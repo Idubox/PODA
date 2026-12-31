@@ -118,17 +118,18 @@ function contradicts(usage: unknown): boolean {
  * that came before the end of the text, is no figure. It is read by the same code as in the broker of the missions. `doubtful`: it said
  * something, and it cannot be used.
  */
-export function chatUsage(events: readonly string[], usage: unknown): { readonly account: TokenAccount | null; readonly doubtful: boolean } {
-	if (contradicts(usage)) return { account: null, doubtful: true };
+export function chatUsage(events: readonly string[]): { readonly account: TokenAccount | null; readonly doubtful: boolean } {
+	const end = events.indexOf(DONE);
+	const usages = (end < 0 ? events : events.slice(0, end)).map((event) => (JSON.parse(event) as { usage?: unknown }).usage ?? null);
+	const said = usages.filter((one) => one !== null);
+	if (said.some(contradicts) || (end >= 0 && end < events.length - 1)) return { account: null, doubtful: true };
 	const raw = events.map((event) => `data: ${event.replace(/[\r\n]+/g, " ")}`).join("\n");
 	// Most say it once; some, again and again with what there is so far.
 	const reports = (["single", "cumulative"] as const).map((counting) => readPodaUsageReport(raw, { counting, cachePolicy: "conservative", bodyBytes: 0, maxBytesPerToken: 1, streamEnded: true, truncated: false }));
-	if (reports.some((report) => report.usable)) return { account: chatAccount(usage), doubtful: false };
-	const [once] = reports as [(typeof reports)[number], ...typeof reports];
 	// Only one of the two figures, said at the end: what is there is true, and the other one is not known.
-	const last = events.filter((event) => event !== DONE).at(-1);
-	if ((once.input === null) !== (once.output === null) && last !== undefined && (JSON.parse(last) as { usage?: unknown }).usage) return { account: chatAccount(usage), doubtful: false };
-	return { account: null, doubtful: once.reports > 0 || usage !== null };
+	const half = usages.at(-1) !== null && reports.some((report) => report.input !== 0 && (report.input === null) !== (report.output === null));
+	if (half || reports.some((report) => report.usable)) return { account: chatAccount(said.at(-1)), doubtful: false };
+	return { account: null, doubtful: said.length > 0 };
 }
 
 function bodyOf(request: ModelRequest): string {
@@ -152,8 +153,7 @@ class Assembly {
 	text = "";
 	finish: string | null = null;
 	model: string | null = null;
-	/** The last thing that it said of what it cost, and all the events, to look at one with the others. */
-	usage: unknown = null;
+	/** All of them, since what it cost is looked at in one with the others. */
 	readonly events: string[] = [];
 	done = false;
 	readonly #calls = new Map<number, { id: string; name: string; args: string }>();
@@ -174,7 +174,6 @@ class Assembly {
 		this.events.push(text);
 		if (isRecord(value.error)) throw value.error;
 		if (typeof value.model === "string" && value.model) this.model = value.model;
-		this.usage = value.usage ?? this.usage;
 		const choice = Array.isArray(value.choices) ? value.choices[0] : undefined;
 		if (!isRecord(choice)) return;
 		const part = isRecord(choice.delta) ? choice.delta : isRecord(choice.message) ? choice.message : {};
@@ -284,7 +283,7 @@ export function chatProvider(params: { readonly endpoint: string; readonly trans
 		const calls = whole.calls();
 		const finish = finishOf(whole.finish, calls.length > 0);
 		if (finish === null) throw new ProviderError("El proveedor terminó por un motivo que PODA no conoce, así que no doy la respuesta por buena.", true, "HARNESS_ERROR_ENVELOPE", "provider_or_account", whole.text);
-		const { account, doubtful } = chatUsage(whole.events, whole.usage);
+		const { account, doubtful } = chatUsage(whole.events);
 		return {
 			text: whole.text,
 			calls,

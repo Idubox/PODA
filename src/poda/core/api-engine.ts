@@ -72,7 +72,7 @@ const sum = (a: number | null, b: number | null): number | null => (a === null |
 export function addAccounts(a: TokenAccount | null, b: TokenAccount | null): TokenAccount | null {
 	if (!a || !b) return a ?? b;
 	// With the cache inside the input in one and apart in the other, or with a part of it that only one of them says, they are added as what they come to.
-	const alike = a.cacheAccounting === b.cacheAccounting && (a.cacheAccounting === "inclusive" || ((a.cacheRead === null) === (b.cacheRead === null) && (a.cacheWrite === null) === (b.cacheWrite === null)));
+	const alike = a.cacheAccounting === b.cacheAccounting && (a.cacheAccounting === "inclusive" || (["newInput", "cacheRead", "cacheWrite"] as const).every((part) => (a![part] === null) === (b![part] === null)));
 	if (!alike) [a, b] = [a, b].map((one): TokenAccount => ({ ...one, inputTotal: accountInput(one), cacheAccounting: "inclusive" })) as [TokenAccount, TokenAccount];
 	const output = sum(accountOutput(a), accountOutput(b));
 	const reasoning = sum(a.reasoning, b.reasoning);
@@ -303,10 +303,10 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 				refuses: refusedBy(profile),
 			});
 			// What the model said before was written with what it had read: that cannot be taken out of it.
-			const lost = [...new Set([...(earlier?.evidence.values() ?? [])].flat().map((one) => one.path))].filter((path) => !workspace.stillGranted(path));
+			const lost = (earlier?.read ?? []).filter((path) => !workspace.stillGranted(path));
 			if (lost.length > 0) return ended("refused", `No puedo seguir esa ejecución: ya había leído ${lost.join(", ")}, y ahora no tiene permiso. Hay que empezar otra.`, { refusal: "session_mismatch" });
 			journal = new CoreJournal(id, dir, hide);
-			journal.header({ runId: id, resumes: request.sessionId, revision: profile.revision, task: taskHash, workingDir: request.workingDir, pending: earlier?.uncertain ?? 0, pendingTokens: earlier?.uncertainTokens ?? 0, copies: (earlier?.answers.length ?? 0) + (earlier?.discarded.length ?? 0) });
+			journal.header({ runId: id, resumes: request.sessionId, revision: profile.revision, task: taskHash, workingDir: request.workingDir, pending: earlier?.uncertain ?? 0, pendingTokens: earlier?.uncertainTokens ?? 0, read: earlier?.read ?? [] });
 			emit({ kind: "started", destination: plan.destination });
 			takenAway = () => {
 				try {
@@ -314,7 +314,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 				} catch (err) {
 					return `Me detuve: ${err instanceof NotAllowed ? err.message : "no se pudo comprobar qué retiró el usuario"}.`;
 				}
-				const gone = [...new Set([...inherited, ...evidence].map((one) => one.path))].filter((path) => !workspace.stillGranted(path));
+				const gone = [...new Set([...(earlier?.read ?? []), ...[...inherited, ...evidence].map((one) => one.path)])].filter((path) => !workspace.stillGranted(path));
 				return gone.length > 0 ? `Me detuve: el usuario retiró ${gone.join(", ")} mientras trabajaba. Lo que ya había leído llegó al proveedor antes de la retirada.` : null;
 			};
 			const provider = deps.provider?.(input) ?? chatProvider({ endpoint: profile.provider.endpoint, transport: httpTransport(input.key), key: input.key });
@@ -392,7 +392,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 					const wrote = one && accountOutput(one);
 					account = addAccounts(account, one);
 					accountPartial ||= read === null || wrote === null;
-					usedTokens += read === null || wrote === null ? tokens : read + wrote;
+					usedTokens += read === null || wrote === null ? Math.max(tokens, (read ?? 0) + (wrote ?? 0)) : read + wrote;
 					journal.event({ kind: "model_answer", request: `descartada-${index + 1}`, account: one, servedModel: unknown("es de la ejecución anterior"), tokens });
 				}
 				// What the model had asked for is read again, since it is not kept; the model is not asked again for what it already said.
@@ -407,6 +407,7 @@ export function apiEngine(deps: ApiEngineDeps = {}): CoreApiEngine {
 				}
 				// It ended with an answer that was not enough: it goes on from there.
 				if (messages.at(-1)?.role === "assistant") messages.push({ role: "user", content: "Sigue con el encargo desde donde lo dejaste." });
+				journal.taken();
 			}
 			for (;;) {
 				onTime();
