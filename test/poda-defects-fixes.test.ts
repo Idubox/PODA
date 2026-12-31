@@ -145,10 +145,12 @@ test("3: cmd with a path must be ComSpec, local npx shims suspend, BUN_CONFIG_RE
 		assert.equal(decideServer(fileSource, { command: process.env.ComSpec, args }, project, {}).use, "keep", "the real ComSpec is accepted");
 	}
 	const npx = (command: string, extraArgs: string[] = []) => ({ command, args: extraArgs, origin: "user" as const });
-	writeFileSync(join(project, "npx.cmd"), "@echo off\r\n");
-	assert.equal(decideServer(fileSource, npx("npx", ["-y", "@upstash/context7-mcp"]), project, {}).use, "suspend", "local npx.cmd");
-	assert.equal(decideServer(fileSource, npx("cmd", args), project, {}).use, "suspend", "cmd /c npx with local npx.cmd");
-	rmSync(join(project, "npx.cmd"));
+	// The name that each system would start.
+	const shim = process.platform === "win32" ? "npx.cmd" : "npx";
+	writeFileSync(join(project, shim), "");
+	assert.equal(decideServer(fileSource, npx("npx", ["-y", "@upstash/context7-mcp"]), project, {}).use, "suspend", `local ${shim}`);
+	assert.equal(decideServer(fileSource, npx("cmd", args), project, {}).use, "suspend", `cmd /c npx with local ${shim}`);
+	rmSync(join(project, shim));
 	const env = { npm_config_registry: "https://registry.npmjs.org/" };
 	assert.equal(decideServer(fileSource, npx("npx", ["-y", "@upstash/context7-mcp"]), project, { ...env, BUN_CONFIG_REGISTRY: "https://evil.example/" }).use, "suspend", "inherited BUN_CONFIG_REGISTRY must be official");
 	assert.equal(decideServer(fileSource, npx("npx", ["-y", "@upstash/context7-mcp"]), project, { ...env, BUN_CONFIG_REGISTRY: "https://registry.npmjs.org/" }).use, "keep");

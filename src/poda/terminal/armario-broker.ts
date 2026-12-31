@@ -12,7 +12,7 @@ import { unwrapCmdExecutable } from "../../cmdline.js";
 import { redactSecretsDeep, redactSecretsInText, scanFileContent } from "../../security-scan.js";
 import { resolveWorkerMcpLaunch, type WorkerMcpLaunch } from "../../worker-capsule.js";
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
-import { killProcessTreeAsync } from "./process-kill.js";
+import { killChildTreeAsync } from "./process-kill.js";
 import { confineProjectPath, decideServer, isCodegraphLaunch, sourceGuard, suspensionMessage, type ServerDecision, type SourceGuard } from "./source-isolation.js";
 import { checkedMochilaServerLaunch, mochilaItemFor } from "./mochila.js";
 
@@ -283,11 +283,13 @@ export class McpChild {
 		});
 		this.proc.stdout?.setEncoding("utf8");
 		this.proc.stdout?.on("data", (chunk: string) => this.read(chunk));
+		this.proc.stdout?.on("error", (err) => this.fail(`its output failed: ${err.message}`));
 		this.proc.stdin?.on("error", (err) => this.fail(`its input failed: ${err.message}`));
 		this.gone = new Promise((resolve) => {
 			this.proc.on("error", (err) => {
 				this.fail(err.message);
-				resolve();
+				// Once it has started, this only says that an order to end it failed.
+				if (this.proc.pid === undefined) resolve();
 			});
 			this.proc.on("exit", (code) => {
 				this.fail(`it ended (code ${code ?? "?"})`);
@@ -377,9 +379,7 @@ export class McpChild {
 		} catch {
 			// Already gone.
 		}
-		if (this.proc.exitCode === null && this.proc.signalCode === null) {
-			await killProcessTreeAsync(this.proc.pid);
-		}
+		await killChildTreeAsync(this.proc);
 		let timer: NodeJS.Timeout | undefined;
 		await Promise.race([this.gone, new Promise<void>((done) => (timer = setTimeout(done, STOP_GRACE_MS)))]);
 		if (timer) clearTimeout(timer);
