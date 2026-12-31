@@ -12,11 +12,11 @@
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { capabilityReportFor, checkCliCapabilities, failedChecks, installedCapabilityFor, localCheckSupported, saveCapabilityReport, type CapabilityCheck, type CapabilityReport, type InstalledCapability } from "./cli-capabilities.js";
+import { capabilityReportFor, checkCliCapabilities, failedChecks, installedCapabilityFor, localCheckSupported, sanitizeCliReason, saveCapabilityReport, summarizeErrorOutput, type CapabilityCheck, type CapabilityReport, type InstalledCapability } from "./cli-capabilities.js";
 import { captureCliFingerprint } from "./cli-fingerprint.js";
 import { unwrapCmdExecutable } from "./cmdline.js";
 import { getIduHome } from "./config-defaults.js";
-import type { RunResult } from "./doctor.js";
+import { compareVersions, parseVersion, type RunResult } from "./doctor.js";
 import { contractForPackage, helpMentions, type HarnessCliContract } from "./harness-contract.js";
 import { readReleaseNotes, type InventoryDeps, type InventoryItem } from "./inventory.js";
 
@@ -56,7 +56,7 @@ export interface PreviewDeps extends Pick<InventoryDeps, "run" | "fetchJson" | "
 	/** Tries a CLI whole without a model (`cli-capabilities.ts`); null when it has no local check. */
 	tryCli?(harness: string, command: string, which: "installed" | "candidate"): Promise<CapabilityReport | null>;
 	/** Reads the installed CLI's saved capability report; never starts a process. */
-	installedCapability?(harness: string, version: string | null): InstalledCapability;
+	installedCapability?(harness: string, version: string | null, command?: string | null): InstalledCapability;
 }
 
 export function defaultLessonsPath(): string {
@@ -112,7 +112,11 @@ export function defaultPreviewDeps(base: InventoryDeps, runIn: PreviewDeps["runI
 			saveCapabilityReport(report);
 			return report;
 		},
-		installedCapability: (harness, version) => installedCapabilityFor(harness, version),
+		installedCapability: (harness, version, command) => {
+			const program = command ? unwrapCmdExecutable(command, []) : null;
+			const fingerprint = program ? captureCliFingerprint(program.command, program.args, { skipVersionProbe: true }) : undefined;
+			return installedCapabilityFor(harness, version, undefined, fingerprint);
+		},
 	};
 }
 
@@ -121,7 +125,8 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 	const contract = it.source === "npm" ? contractForPackage(it.name) : undefined;
 	const used = contract ? [...contract.subcommands, ...contract.flags] : [];
 	const harness = contract?.cases[0];
-	if (harness) preview.installedCapability = deps.installedCapability?.(harness, it.installed) ?? { state: "not-checked", reason: "not checked" };
+	const installedBin = contract ? deps.which(contract.bin) : null;
+	if (harness) preview.installedCapability = deps.installedCapability?.(harness, it.installed, installedBin) ?? { state: "not-checked", reason: "not checked" };
 
 	const notes = await readReleaseNotes(it, deps);
 	preview.breaking = breakingLines(notes.text, used);
@@ -135,7 +140,6 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 		preview.reason = "no newer version to compare";
 		return record(preview, deps);
 	}
-	const installedBin = deps.which(contract.bin);
 	if (!installedBin) {
 		preview.reason = `\`${contract.bin}\` is not on PATH, so the installed version cannot be compared`;
 		return record(preview, deps);
@@ -144,13 +148,15 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 	const dir = deps.makeTempDir();
 	let installedStarts: boolean | null = preview.installedCapability?.state === "works" ? true : preview.installedCapability?.state === "not-operational" ? false : null;
 	let candidateWorks: boolean | null = null;
+	let candidateProblem = "";
+	let localCheck = false;
 	try {
 		// Its own package.json keeps npm from climbing to a parent folder that has one.
 		deps.writeText(join(dir, "package.json"), JSON.stringify({ name: "idu-update-preview", private: true }));
 		const install = deps.runIn("npm", ["install", "--no-save", "--ignore-scripts", "--no-audit", "--no-fund", `${it.name}@${it.latest}`], dir);
 		if (install.status !== 0) {
 			preview.verdict = "review";
-			preview.reason = `could not install ${it.name}@${it.latest} for the comparison: ${(install.stderr || install.stdout).trim().slice(-300)}`;
+			preview.reason = `could not install ${it.name}@${it.latest} for the comparison: ${summarizeErrorOutput(install.stderr || install.stdout, "the installer failed")}`;
 			return record(preview, deps);
 		}
 		const candidateBin = join(dir, "node_modules", ".bin", deps.platform === "win32" ? `${contract.bin}.cmd` : contract.bin);
@@ -164,18 +170,33 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 			preview.checked++;
 			if (!helpMentions(after, flag)) preview.missing.push(flag);
 		}
-		const candidate = (await deps.tryCli?.(harness!, candidateBin, "candidate")) ?? null;
-		// One that does not start may only lack its install scripts, which are not run here: its help already said what it could.
-		if (candidate?.checks.some((check) => check.id === "start" && check.state === "ok")) {
+		const candidate = deps.tryCli ? await deps.tryCli(harness!, candidateBin, "candidate") : null;
+		localCheck = candidate !== null;
+		const started = candidate?.checks.some((check) => check.id === "start" && check.state === "ok") === true;
+		if (candidate && !started) {
+			// A candidate that cannot start is never compatible: its install scripts were not run, so it was not really tried.
 			preview.tried = candidate.checks.length;
-			const failed = failedChecks(candidate);
-			const installed = failed.length ? ((await deps.tryCli?.(harness!, installedBin, "installed")) ?? null) : null;
-			// What the installed version does not do either is not news of this update.
-			const already = new Set(installed ? failedChecks(installed).map((check) => check.id) : []);
-			preview.regressions = failed.filter((check) => !already.has(check.id));
-			if (already.has("start")) installedStarts = false;
-			else if (installedStarts === null && installed) installedStarts = true;
-			candidateWorks = failed.length === 0;
+			preview.regressions = failedChecks(candidate);
+			candidateWorks = false;
+			candidateProblem = `the candidate did not start here${preview.regressions.length ? `: ${preview.regressions.map((check) => `${check.id} (${check.detail})`).join(", ")}` : ""}`;
+		} else if (candidate && started) {
+			preview.tried = candidate.checks.length;
+			const candidateVersion = parseVersion(candidate.version ?? "");
+			const wantedVersion = parseVersion(it.latest ?? "");
+			const order = candidateVersion && wantedVersion ? compareVersions(candidateVersion, wantedVersion) : null;
+			if (order !== 0) {
+				candidateWorks = false;
+				candidateProblem = `the version that started is ${candidateVersion ?? candidate.version ?? "unknown"}, not the requested candidate ${it.latest}`;
+			} else {
+				const failed = failedChecks(candidate);
+				const installed = failed.length ? ((await deps.tryCli?.(harness!, installedBin, "installed")) ?? null) : null;
+				// What the installed version does not do either is not news of this update; but one whose answer cannot be read is never compatible.
+				const already = new Set(installed ? failedChecks(installed).map((check) => check.id) : []);
+				preview.regressions = failed.filter((check) => check.id === "answer" || !already.has(check.id));
+				if (already.has("start")) installedStarts = false;
+				else if (installedStarts === null && installed) installedStarts = true;
+				candidateWorks = failed.length === 0;
+			}
 		}
 	} finally {
 		deps.removeDir(dir);
@@ -184,35 +205,48 @@ export async function previewUpdate(it: InventoryItem, deps: PreviewDeps): Promi
 	const relevant = preview.breaking.filter((b) => b.relevant);
 	const regressions = preview.regressions ?? [];
 	const installedBroken = preview.installedCapability?.state === "not-operational";
+	const noLocalNote = localCheck ? "" : "sin comprobación local (solo se comparó la ayuda)";
 	// No regressions against a broken installed version is not proof that the new one works.
-	const compatible = preview.missing.length === 0 && relevant.length === 0 && regressions.length === 0 && !(installedBroken && candidateWorks !== true);
+	// Its help alone proves nothing: only one that did a task here is compatible, and only that one is installed by automatic mode.
+	const compatible = localCheck && preview.missing.length === 0 && relevant.length === 0 && regressions.length === 0 && !candidateProblem && !(installedBroken && candidateWorks !== true);
 	preview.verdict = compatible ? "compatible" : "review";
 	const brokenPart = installedBroken
 		? `the installed version is not operational (${preview.installedCapability!.reason})${candidateWorks === true ? "" : candidateWorks === false ? "; this one still fails" : "; this one did not start here either"}`
 		: "";
 	preview.reason =
 		preview.verdict === "compatible"
-			? `all ${preview.checked} flags and subcommands idu-pi uses are still documented, and no breaking change names them${preview.tried ? `; it did a whole task here without a model (${preview.tried} checks)` : ""}${installedBroken ? `; the installed version is not operational (${preview.installedCapability!.reason})` : ""}`
+			? `all ${preview.checked} flags and subcommands idu-pi uses are still documented, and no breaking change names them${preview.tried ? `; it did a whole task here without a model (${preview.tried} checks)` : ""}; comprobado como agente; como orquestador: sin comprobar${installedBroken ? `; the installed version is not operational (${preview.installedCapability!.reason})` : ""}`
 			: [
 					brokenPart,
+					candidateProblem,
 					regressions.length ? `tried here, ${installedStarts === false ? "it starts and the installed one does not, but it still fails" : "it no longer does what the installed one does"}: ${regressions.map((check) => `${check.id} (${check.detail})`).join(", ")}` : "",
 					preview.missing.length ? `no longer documented: ${preview.missing.join(", ")}` : "",
 					relevant.length ? `${relevant.length} breaking-change line(s) name something idu-pi uses` : "",
+					noLocalNote,
 				]
 					.filter(Boolean)
 					.join("; ");
 	return record(preview, deps);
 }
 
+const cleanPreview = (preview: UpdatePreview): UpdatePreview => ({
+	...preview,
+	reason: sanitizeCliReason(preview.reason, 800),
+	breaking: Array.isArray(preview.breaking) ? preview.breaking.map((entry) => ({ ...entry, line: sanitizeCliReason(entry.line, 400) })) : [],
+	...(preview.regressions ? { regressions: preview.regressions.map((check) => ({ ...check, detail: sanitizeCliReason(check.detail) })) } : {}),
+	...(preview.installedCapability ? { installedCapability: { ...preview.installedCapability, reason: sanitizeCliReason(preview.installedCapability.reason) } } : {}),
+});
+
 /** Appends the preview to the lessons log; a write failure never hides the verdict. */
 function record(preview: UpdatePreview, deps: PreviewDeps): UpdatePreview {
+	const clean = cleanPreview(preview);
 	try {
 		mkdirSync(dirname(deps.lessonsPath), { recursive: true });
-		appendFileSync(deps.lessonsPath, `${JSON.stringify(preview)}\n`, "utf8");
+		appendFileSync(deps.lessonsPath, `${JSON.stringify(clean)}\n`, "utf8");
 	} catch {
 		// the verdict is still returned
 	}
-	return preview;
+	return clean;
 }
 
 export function readLessons(path: string = defaultLessonsPath()): UpdatePreview[] {
@@ -222,7 +256,7 @@ export function readLessons(path: string = defaultLessonsPath()): UpdatePreview[
 			.filter(Boolean)
 			.flatMap((line) => {
 				try {
-					return [JSON.parse(line) as UpdatePreview];
+					return [cleanPreview(JSON.parse(line) as UpdatePreview)];
 				} catch {
 					return [];
 				}
@@ -233,13 +267,23 @@ export function readLessons(path: string = defaultLessonsPath()): UpdatePreview[
 }
 
 export function formatPreview(p: UpdatePreview): string {
-	const lines = [`${p.id}: ${p.from ?? "?"} -> ${p.to ?? "?"}  ${p.verdict.toUpperCase()}`, `  ${p.reason}`];
+	const lines = [`${p.id}: ${p.from ?? "?"} -> ${p.to ?? "?"}  ${p.verdict.toUpperCase()}`, `  ${sanitizeCliReason(p.reason)}`];
 	if (p.installedCapability) {
 		const cap = p.installedCapability;
-		lines.push(`  installed: ${cap.state === "not-operational" ? `not operational (${cap.reason})` : cap.state === "works" ? "works" : "not checked"}`);
+		lines.push(
+			`  installed: ${
+				cap.state === "not-operational"
+					? `${cap.doubtful ? "doubtful" : "not operational"} (${sanitizeCliReason(cap.reason)})`
+					: cap.state === "works"
+						? "works as agent (as orchestrator: sin comprobar)"
+						: cap.reason === "sin comprobación local"
+							? "sin comprobación local"
+							: "not checked"
+			}`,
+		);
 	}
 	if (p.notInHelp.length) lines.push(`  not in the installed help (not compared): ${p.notInHelp.join(", ")}`);
-	for (const b of p.breaking.filter((x) => x.relevant)) lines.push(`  ! ${b.line}`);
+	for (const b of p.breaking.filter((x) => x.relevant)) lines.push(`  ! ${sanitizeCliReason(b.line, 400)}`);
 	const other = p.breaking.filter((x) => !x.relevant).length;
 	if (other) lines.push(`  ${other} other breaking-change line(s) do not name anything idu-pi uses (see --notes)`);
 	return lines.join("\n");

@@ -140,18 +140,79 @@ export function isCheckoutRoot(root: string, deps: Pick<DoctorDeps, "run" | "pla
 }
 
 export function parseVersion(text: string): string | null {
-	return text.match(/\d+\.\d+\.\d+(?:[-+][\w.-]+)?/)?.[0] ?? null;
+	return text.match(/v?(\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/i)?.[1] ?? null;
 }
 
-/** -1, 0 or 1 comparing dotted numeric versions; pre-release suffixes are ignored. */
-export function compareVersions(a: string, b: string): number {
-	const pa = a.split(/[-+]/)[0].split(".").map(Number);
-	const pb = b.split(/[-+]/)[0].split(".").map(Number);
-	for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-		const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+interface SemVer {
+	readonly core: readonly number[];
+	readonly pre: readonly string[];
+}
+
+const SEMVER_ID = /^[0-9A-Za-z-]+$/;
+const SEMVER_NUMBER = /^(?:0|[1-9]\d*)$/;
+
+/** SemVer 2.0 plus the four-number versions Windows tools use; null when unreadable. */
+function parseSemVer(text: string): SemVer | null {
+	let rest = text.trim();
+	if (/^v/i.test(rest)) rest = rest.slice(1);
+	const plus = rest.indexOf("+");
+	if (plus !== -1) {
+		const build = rest.slice(plus + 1);
+		if (!build || build.split(".").some((part) => !SEMVER_ID.test(part))) return null;
+		rest = rest.slice(0, plus);
+	}
+	const dash = rest.indexOf("-");
+	let preText = "";
+	if (dash !== -1) {
+		preText = rest.slice(dash + 1);
+		if (!preText) return null;
+		rest = rest.slice(0, dash);
+	}
+	const parts = rest.split(".");
+	if (parts.length !== 3 && parts.length !== 4) return null;
+	if (!parts.every((part) => SEMVER_NUMBER.test(part))) return null;
+	const pre = preText ? preText.split(".") : [];
+	if (pre.some((part) => !SEMVER_ID.test(part) || (/^\d+$/.test(part) && !SEMVER_NUMBER.test(part)))) return null;
+	return { core: parts.map(Number), pre };
+}
+
+/** -1, 0, 1 or null (not comparable) following SemVer 2.0; build metadata does not affect the order. */
+export function compareVersions(a: string, b: string): number | null {
+	const pa = parseSemVer(a);
+	const pb = parseSemVer(b);
+	if (!pa || !pb) return null;
+	for (let i = 0; i < Math.max(pa.core.length, pb.core.length); i++) {
+		const d = (pa.core[i] ?? 0) - (pb.core[i] ?? 0);
 		if (d !== 0) return d < 0 ? -1 : 1;
 	}
+	if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+	if (pa.pre.length === 0) return 1;
+	if (pb.pre.length === 0) return -1;
+	for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i++) {
+		const x = pa.pre[i];
+		const y = pb.pre[i];
+		if (x === undefined) return -1;
+		if (y === undefined) return 1;
+		const xn = /^\d+$/.test(x);
+		const yn = /^\d+$/.test(y);
+		if (xn && yn) {
+			const d = BigInt(x) - BigInt(y);
+			if (d !== 0n) return d < 0n ? -1 : 1;
+		} else if (xn !== yn) {
+			return xn ? -1 : 1;
+		} else if (x !== y) {
+			return x < y ? -1 : 1;
+		}
+	}
 	return 0;
+}
+
+/** Whether going from `installed` to `latest` is an update; null when they cannot be compared. A stable one never goes to a prerelease. */
+export function isNewerThan(installed: string | null, latest: string | null): boolean | null {
+	if (!installed || !latest) return null;
+	const order = compareVersions(installed, latest);
+	if (order === null) return null;
+	return order < 0 && !(parseSemVer(latest)!.pre.length > 0 && parseSemVer(installed)!.pre.length === 0);
 }
 
 /** `go version -m` output → module path of the main package and its module. */
@@ -292,7 +353,7 @@ async function inspectGoTool(name: ToolName, deps: DoctorDeps, offline: boolean,
 	const repo = githubRepoOf(info.module);
 	if (!offline && repo) {
 		status.latest = await deps.fetchLatestRelease(repo);
-		if (status.latest && status.version) status.updateAvailable = compareVersions(status.version, status.latest) < 0;
+		if (status.latest && status.version) status.updateAvailable = isNewerThan(status.version, status.latest);
 	}
 	return status;
 }
@@ -316,7 +377,7 @@ async function inspectGentlePi(deps: DoctorDeps, offline: boolean): Promise<Tool
 	}
 	if (!offline) {
 		status.latest = await deps.fetchLatestRelease("Gentleman-Programming/gentle-shell");
-		if (status.latest && status.version) status.updateAvailable = compareVersions(status.version, status.latest) < 0;
+		if (status.latest && status.version) status.updateAvailable = isNewerThan(status.version, status.latest);
 	}
 	return status;
 }

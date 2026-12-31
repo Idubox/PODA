@@ -16,10 +16,13 @@
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { collectDoctorReport, compareVersions, defaultDoctorDeps, findOnPath, githubRepoOf, runCommand, type RunResult, type ToolStatus } from "./doctor.js";
+import { collectDoctorReport, compareVersions, defaultDoctorDeps, findOnPath, githubRepoOf, isNewerThan, runCommand, type RunResult, type ToolStatus } from "./doctor.js";
 import { getIduConfigPath } from "./config-defaults.js";
+import { captureCliFingerprint } from "./cli-fingerprint.js";
+import { unwrapCmdExecutable } from "./cmdline.js";
 import { installedCapabilityFrom, loadCapabilityReports, type CapabilityReport, type InstalledCapability } from "./cli-capabilities.js";
 import { contractForPackage } from "./harness-contract.js";
+import type { CliBinaryFingerprint } from "./types.js";
 
 export type InventoryKind = "family" | "cli" | "mcp" | "app";
 export type InventorySource = "repo" | "go-module" | "npm" | "npm-pin" | "pypi" | "winget" | "script" | "remote" | "binary" | "missing";
@@ -43,6 +46,8 @@ export interface InventoryItem {
 	notes: string[];
 	/** Functional state of the installed CLI, read from its saved capability report only. */
 	capability?: InstalledCapability;
+	/** True when updating it needs an elevated session (for example winget at machine scope). */
+	requiresAdmin?: boolean;
 }
 
 export interface InventoryDeps {
@@ -59,6 +64,8 @@ export interface InventoryDeps {
 	wingetWatch: string[];
 	/** Saved capability reports of the installed CLIs (read from disk, never newly checked). */
 	capabilityReports?: Record<string, CapabilityReport>;
+	/** Current binary fingerprint of the command resolved on PATH, to validate a saved report. */
+	fingerprint?(command: string): CliBinaryFingerprint;
 }
 
 export interface InventoryOptions {
@@ -128,6 +135,10 @@ export function defaultInventoryDeps(): InventoryDeps {
 		doctor: (offline) => collectDoctorReport(doctorDeps, { offline }),
 		wingetWatch: readWingetWatch(),
 		capabilityReports: loadCapabilityReports(),
+		fingerprint: (command) => {
+			const program = unwrapCmdExecutable(command, []);
+			return captureCliFingerprint(program.command, program.args, { skipVersionProbe: true });
+		},
 	};
 }
 
@@ -348,10 +359,6 @@ export function releaseNotesUrl(repository: unknown): string | null {
 
 // ---------------------------------------------------------------- collection
 
-function newer(installed: string | null, latest: string | null): boolean | null {
-	if (!installed || !latest) return null;
-	return compareVersions(installed, latest) < 0;
-}
 
 function item(partial: Partial<InventoryItem> & Pick<InventoryItem, "id" | "name" | "kind" | "source">): InventoryItem {
 	return { installed: null, latest: null, updateAvailable: null, usedBy: [], update: null, status: "ok", notesUrl: null, notes: [], ...partial };
@@ -402,13 +409,17 @@ export async function collectInventory(deps: InventoryDeps = defaultInventoryDep
 		const version = typeof asRecord(info)?.version === "string" ? (asRecord(info)!.version as string) : null;
 		const manifest = npmRoot ? parseJson(deps.readText(join(npmRoot, ...name.split("/"), "package.json")) ?? "") : {};
 		const bin = manifest.bin;
-		if (typeof bin === "string") binOwner.set(stem(name.split("/").pop() ?? name), name);
+		let binName: string | null = null;
+		if (typeof bin === "string") binName = stem(name.split("/").pop() ?? name);
 		else for (const b of Object.keys(asRecord(bin) ?? {})) binOwner.set(stem(b), name);
+		if (typeof bin !== "string") binName = Object.keys(asRecord(bin) ?? {})[0] ?? null;
 		const scripts = asRecord(manifest.scripts) ?? {};
 		const needsScripts = ["preinstall", "install", "postinstall"].some((s) => typeof scripts[s] === "string");
 		const latestRaw = asRecord(outdated[name])?.latest;
 		const latest = typeof latestRaw === "string" ? latestRaw : version;
 		const contract = contractForPackage(name);
+		const binPath = contract && binName ? deps.which(contract.bin ?? binName) ?? deps.which(binName) : null;
+		const fingerprint = binPath ? deps.fingerprint?.(binPath) : undefined;
 		add(
 			item({
 				id: `npm:${name}`,
@@ -417,10 +428,14 @@ export async function collectInventory(deps: InventoryDeps = defaultInventoryDep
 				source: "npm",
 				installed: version,
 				latest,
-				updateAvailable: newer(version, latest),
+				updateAvailable: isNewerThan(version, latest),
 				update: ["npm", "install", "-g", `${name}@${latest ?? "latest"}`, ...(needsScripts ? [`--allow-scripts=${name}`] : [])],
 				notesUrl: releaseNotesUrl(manifest.repository) ?? `https://www.npmjs.com/package/${name}?activeTab=versions`,
-				...(contract ? { capability: installedCapabilityFrom(deps.capabilityReports ?? {}, contract.cases[0]!, version) } : {}),
+				...(contract
+					? {
+							capability: installedCapabilityFrom(deps.capabilityReports ?? {}, contract.cases[0]!, version, fingerprint ? { cliBinarySha256: fingerprint.cliBinarySha256 ?? null, cliVersion: fingerprint.cliVersion ?? version } : undefined),
+						}
+					: {}),
 			}),
 		);
 	}
@@ -451,21 +466,39 @@ export async function collectInventory(deps: InventoryDeps = defaultInventoryDep
 		const winget = deps.run("winget", ["upgrade", "--include-unknown", "--disable-interactivity", "--accept-source-agreements"]);
 		for (const row of parseWingetUpgrade(winget.stdout)) {
 			if (!watch.some((w) => row.id.toLowerCase().startsWith(w.toLowerCase()))) continue;
+			const scope = wingetScopeOf(row.id, deps);
+			const requiresAdmin = scope === "machine";
+			const installed = row.installed.replace(/^<\s*/, "");
 			add(
 				item({
 					id: `winget:${row.id}`,
 					name: row.name,
 					kind: "app",
 					source: "winget",
-					installed: row.installed.replace(/^<\s*/, ""),
+					installed,
 					latest: row.available,
-					updateAvailable: true,
+					// winget also lists the ones whose version it does not know: that is not a newer version.
+					updateAvailable: isNewerThan(installed, row.available),
 					update: ["winget", "upgrade", "--id", row.id, "--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"],
+					...(requiresAdmin ? { requiresAdmin: true, notes: ["requiere administrador: está instalada para todo el equipo (ámbito máquina)"] } : {}),
 				}),
 			);
 		}
 	}
 	return [...items.values()];
+}
+
+/** Read-only scope check with winget; machine-scope updates need an elevated session. */
+function wingetScopeOf(id: string, deps: InventoryDeps): "machine" | "user" | null {
+	const installedAt = (scope: "machine" | "user"): boolean => {
+		const res = deps.run("winget", ["list", "--id", id, "--exact", "--scope", scope, "--accept-source-agreements", "--disable-interactivity"]);
+		if (res.status !== 0) return false;
+		const wanted = id.toLowerCase();
+		return res.stdout.split(/\s+/).some((token) => token.toLowerCase() === wanted);
+	};
+	if (installedAt("machine")) return "machine";
+	if (installedAt("user")) return "user";
+	return null;
 }
 
 async function mcpTarget(
@@ -497,7 +530,7 @@ async function mcpTarget(
 			source: "npm-pin",
 			installed: launch.version,
 			latest: floating ? launch.version : latest,
-			updateAvailable: floating ? false : newer(launch.version, latest),
+			updateAvailable: floating ? false : isNewerThan(launch.version, latest),
 			notesUrl: releaseNotesUrl(latestDoc?.repository),
 			notes: floating ? ["resolves the latest version every time it starts"] : [],
 		});
@@ -555,11 +588,13 @@ export function releaseNotesBetween(list: unknown[], installed: string | null, l
 		if (!r || !tag) continue;
 		const version = tag[1];
 		if ((r.prerelease === true || version.includes("-")) && !wantPre) continue;
-		if (installed && compareVersions(version, installed) <= 0) continue;
-		if (latest && compareVersions(version, latest) > 0) continue;
+		const afterInstalled = installed ? compareVersions(version, installed) : 1;
+		if (afterInstalled === null || afterInstalled <= 0) continue;
+		const beforeLatest = latest ? compareVersions(version, latest) : -1;
+		if (beforeLatest === null || beforeLatest > 0) continue;
 		out.push({ version, body: typeof r.body === "string" ? r.body.trim() : "" });
 	}
-	return out.sort((a, b) => compareVersions(b.version, a.version));
+	return out.sort((a, b) => (compareVersions(b.version, a.version) ?? 0));
 }
 
 /** What changed between the installed and the latest version of one item: the "ver novedades" text. */
@@ -582,7 +617,8 @@ export async function readReleaseNotes(it: InventoryItem, deps: Pick<InventoryDe
 		list.push(...batch);
 		const reachedInstalled = batch.some((entry) => {
 			const tag = TAG.exec(String(asRecord(entry)?.tag_name ?? ""));
-			return Boolean(tag && it.installed && compareVersions(tag[1], it.installed) <= 0);
+			const order = tag && it.installed ? compareVersions(tag[1], it.installed) : null;
+			return order !== null && order <= 0;
 		});
 		if (reachedInstalled || batch.length < NOTES_PAGE_SIZE) break;
 	}
@@ -597,7 +633,17 @@ export async function readReleaseNotes(it: InventoryItem, deps: Pick<InventoryDe
 // ---------------------------------------------------------------- output
 
 const capabilityLabel = (capability: InstalledCapability | undefined): string =>
-	!capability ? "" : capability.state === "works" ? "works" : capability.state === "not-operational" ? "not operational" : "not checked";
+	!capability
+		? ""
+		: capability.state === "works"
+			? "works as agent (as orchestrator: sin comprobar)"
+			: capability.state === "not-operational"
+				? capability.doubtful
+					? "doubtful"
+					: "not operational"
+				: capability.reason === "sin comprobación local"
+					? "sin comprobación local"
+					: "not checked";
 
 export function formatInventory(items: InventoryItem[], options: { all?: boolean } = {}): string {
 	const shown = items.filter((i) => options.all || i.updateAvailable === true || i.status === "broken" || i.capability?.state === "not-operational");
@@ -616,7 +662,11 @@ export function formatInventory(items: InventoryItem[], options: { all?: boolean
 	const line = (r: string[]) => r.map((v, c) => v.padEnd(widths[c])).join("  ").trimEnd();
 	const notes = shown.flatMap((i) => [
 		...i.notes.map((n) => `  ${i.name}: ${n}`),
-		...(i.capability?.state === "not-operational" ? [`  ${i.name}: not operational: ${i.capability.reason}`] : []),
+		...(i.capability?.state === "not-operational"
+			? [
+					`  ${i.name}: ${i.capability.doubtful ? "dudoso" : "not operational"}: ${i.capability.reason}${i.capability.version ? ` · checked ${i.capability.version}` : ""}${i.capability.at ? ` · ${i.capability.at}` : ""}`,
+				]
+			: []),
 	]);
 	const hidden = items.length - shown.length;
 	return [line(header), ...rows.map(line), ...notes, ...(hidden > 0 ? [`(${hidden} current items hidden; --all lists them)`] : [])].join("\n");

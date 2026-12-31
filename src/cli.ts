@@ -264,7 +264,7 @@ async function main(): Promise<void> {
 				const asked = args.slice(checkIdx + 1).filter((arg) => !arg.startsWith("--"));
 				const unknown = asked.filter((name) => !localCheckSupported(name));
 				if (unknown.length) {
-					console.error(`No local check for ${unknown.join(", ")}. Usage: idu-pi updates --check [${LOCAL_CHECK_CLIS.join("|")} ...] [--json]`);
+					console.error(`No local check for ${unknown.join(", ")} (sin comprobación local). Usage: idu-pi updates --check [${LOCAL_CHECK_CLIS.join("|")} ...] [--json]`);
 					process.exit(1);
 				}
 				const reports = [];

@@ -50,10 +50,11 @@ function deps(dir: string, newHelp: string, releaseBody = "fixes"): PreviewDeps 
 	};
 }
 
-test("preview says compatible when every flag idu-pi uses is still documented, and records the lesson", async () => {
+test("preview says compatible when every flag idu-pi uses is still documented and it did a task here, and records the lesson", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "idu-preview-test-"));
 	try {
-		const d = deps(dir, OLD_HELP);
+		const started = { harness: "opencode", version: "2.5.0", sha: "s", contract: "c", at: "", tookMs: 1, checks: [{ id: "start", state: "ok", detail: "" }] } as CapabilityReport;
+		const d = { ...deps(dir, OLD_HELP), tryCli: async () => started };
 		const p = await previewUpdate(codexItem(), d);
 		assert.equal(p.verdict, "compatible", p.reason);
 		assert.equal(p.checked, 7);
@@ -93,11 +94,17 @@ test("preview asks for review when a flag disappears or a breaking change names 
 test("preview tries the new version whole: only what the installed one does better is news", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "idu-preview-test-"));
 	try {
-		const report = (failed: string[]): CapabilityReport =>
-			({ harness: "opencode", version: "1", sha: "s", contract: "c", at: "", tookMs: 1, checks: ["start", "tokens", "cost"].map((id) => ({ id, state: failed.includes(id) ? "failed" : "ok", detail: `about ${id}` })) }) as CapabilityReport;
+		const report = (failed: string[], version: string): CapabilityReport =>
+			({ harness: "opencode", version, sha: "s", contract: "c", at: "", tookMs: 1, checks: ["start", "tokens", "cost"].map((id) => ({ id, state: failed.includes(id) ? "failed" : "ok", detail: `about ${id}` })) }) as CapabilityReport;
 		const asked: string[] = [];
 		const preview = (candidate: string[], installed: string[]) =>
-			previewUpdate(codexItem(), { ...deps(dir, OLD_HELP), tryCli: async (_harness, _command, which) => { asked.push(which); return report(which === "candidate" ? candidate : installed); } });
+			previewUpdate(codexItem(), {
+				...deps(dir, OLD_HELP),
+				tryCli: async (_harness, _command, which) => {
+					asked.push(which);
+					return report(which === "candidate" ? candidate : installed, which === "candidate" ? "2.5.0" : "2.4.6");
+				},
+			});
 		const same = await preview(["cost"], ["cost"]);
 		assert.equal(same.verdict, "compatible");
 		assert.equal(same.tried, 3);
@@ -111,9 +118,10 @@ test("preview tries the new version whole: only what the installed one does bett
 		asked.length = 0;
 		await preview([], []);
 		assert.deepEqual(asked, ["candidate"], "the installed one is not tried when nothing failed");
-		// Its install scripts are not run for the comparison: one that cannot start is judged by its help alone.
+		// Fixed: a candidate that cannot start is never compatible just because its install scripts were not run.
 		const cannotStart = await preview(["start"], []);
-		assert.deepEqual([cannotStart.verdict, cannotStart.tried], ["compatible", undefined]);
+		assert.deepEqual([cannotStart.verdict, cannotStart.tried], ["review", 3]);
+		assert.match(cannotStart.reason, /the candidate did not start here/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -122,14 +130,14 @@ test("preview tries the new version whole: only what the installed one does bett
 test("preview separates no regressions from the installed CLI working, and never calls a broken install compatible", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "idu-preview-test-"));
 	try {
-		const report = (failed: string[]): CapabilityReport =>
-			({ harness: "opencode", version: "1", sha: "s", contract: "c", at: "", tookMs: 1, checks: ["start", "tokens"].map((id) => ({ id, state: failed.includes(id) ? "failed" : "ok", detail: `about ${id}` })) }) as CapabilityReport;
+		const report = (failed: string[], version: string): CapabilityReport =>
+			({ harness: "opencode", version, sha: "s", contract: "c", at: "", tookMs: 1, checks: ["start", "tokens"].map((id) => ({ id, state: failed.includes(id) ? "failed" : "ok", detail: `about ${id}` })) }) as CapabilityReport;
 		const broken = { state: "not-operational" as const, reason: "it did not finish a task with PODA's flags (code 0)" };
 		const withCap = (candidate: string[], installed: string[]) =>
 			previewUpdate(codexItem(), {
 				...deps(dir, OLD_HELP),
 				installedCapability: () => broken,
-				tryCli: async (_harness, _command, which) => report(which === "candidate" ? candidate : installed),
+				tryCli: async (_harness, _command, which) => report(which === "candidate" ? candidate : installed, which === "candidate" ? "2.5.0" : "2.4.6"),
 			});
 		const cannotStart = await withCap(["start"], []);
 		assert.equal(cannotStart.verdict, "review", "both broken is not compatible");

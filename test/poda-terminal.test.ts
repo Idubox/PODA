@@ -3221,8 +3221,8 @@ function fakeUpdates(items: PodaUpdateItem[], options: { readonly verdict?: "com
 		saved: [] as { auto: boolean }[],
 		logged: [] as Record<string, unknown>[],
 		installResult: { ok: true, output: "added 1 package" },
-		/** What the list says after an install: by default the item is no longer pending. */
-		afterInstall: (current: PodaUpdateItem[], plan: PodaUpdatePlan) => current.filter((item) => planPodaUpdate(item)?.kind !== plan.kind || JSON.stringify(planPodaUpdate(item)) !== JSON.stringify(plan)),
+		/** What the list says after an install: by default the item is still there, now at the version that was asked for. */
+		afterInstall: (current: PodaUpdateItem[], plan: PodaUpdatePlan): PodaUpdateItem[] => current.map((item) => (JSON.stringify(planPodaUpdate(item)) === JSON.stringify(plan) ? { ...item, installed: item.latest, updateAvailable: false } : item)),
 		holdInstall: null as Promise<void> | null,
 		holdProcesses: null as Promise<void> | null,
 	};
