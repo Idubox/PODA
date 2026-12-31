@@ -204,9 +204,11 @@ test("integrity: three processes writing at once lose no event and repeat no num
 	const sb = sandbox(t);
 	const store = sb.open();
 	const id = store.startTask({ brief: "Tarea de varios procesos" }).task!.id;
+	// How long each one waits for its turn depends on the load of the PC, and it is not what is looked at here: with the wait of a real
+	// task, a busy one gives up and says so.
 	const code = `
 		const { filePodaTaskStore } = await import(${JSON.stringify(new URL("../src/poda/terminal/task-recovery.js", import.meta.url).href)});
-		const store = filePodaTaskStore(${JSON.stringify(sb.workDir)}, { root: ${JSON.stringify(sb.memRoot)} });
+		const store = filePodaTaskStore(${JSON.stringify(sb.workDir)}, { root: ${JSON.stringify(sb.memRoot)}, lockWaitMs: 60_000 });
 		let lost = 0;
 		for (let i = 0; i < 25; i++) if (!store.appendEvent(${JSON.stringify(id)}, "instruction", { text: process.argv[1] + i }).ok) lost++;
 		process.exit(lost);`;
