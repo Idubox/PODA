@@ -76,7 +76,7 @@ Perfiles de orquestación completos `{ id, config: { cli, profile, model, effort
 Sin LLM, sin precargar MCPs, respetando `CAPACIDAD + PERMISOS + DISPONIBILIDAD + CUOTA + COSTO + CALIDAD`:
 1. `orchestrator_native`: herramienta nativa del orquestador (p. ej. `read_file` en Antigravity).
 2. `idu_do_local`: herramienta determinista local (`look`, `task-<id>`, `recall`, `/manos`).
-3. `armario_lazy`: skill o MCP autorizado cargable bajo demanda (`gap: "not_loaded"`).
+3. `armario_lazy`: skill o MCP autorizado cargable bajo demanda (`gap: "not_loaded"`). Un servidor con muchas herramientas se lista en corto: una línea por herramienta con sus argumentos. La definición completa de una llega al nombrarla sin argumentos, y en ese caso no se la llama (`tool-list.ts`, #885). Hasta 8.000 caracteres, la lista va entera como siempre.
 4. `authorized_agent`: agente autorizado compatible (privilegio mínimo read-only si no se requiere escritura, calidad verificada, menor costo estimado, mayor cuota libre, fuera de `exhaustedGroup`).
 5. `unavailable`: informe explícito con brecha exacta (`not_loaded`, `not_installed`, `incompatible`, `temporarily_unavailable`, `explicitly_denied`, `available_on_agent`, `outside_default_limit`, `not_checked`, `not_configured`, `insufficient_source`, `not_in_cli`). Sin más datos es `not_checked`, no `not_installed`.
 
