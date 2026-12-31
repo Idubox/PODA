@@ -20,6 +20,7 @@ import { MOUSE_OFF, MOUSE_ON, PodaInputSplitter, type PodaMouseEvent } from "./i
 import { claudeInsightPort, type PodaInsightPort } from "./insight.js";
 import { idupiUpdatesPort, PodaUpdater, type PodaUpdatesPort } from "./updates.js";
 import { filePodaProjectMemory, type PodaProjectMemory } from "./project-memory.js";
+import { filePodaTaskStore, type PodaTaskStore } from "./task-recovery.js";
 import { pricedLedger } from "./costs.js";
 import { filePodaDelegationLedger, type PodaDelegationLedger } from "./delegations.js";
 import { newPodaLayout, renderPodaTerminal, type PodaLayout } from "./render.js";
@@ -45,6 +46,8 @@ export interface PodaTerminalDeps {
 	readonly insight?: PodaInsightPort;
 	/** What PODA remembers of the project: last orchestrator and sessions. Optional. */
 	readonly memory?: PodaProjectMemory;
+	/** Durable CLI-independent task checkpoints and recovery packets. Optional. */
+	readonly tasks?: PodaTaskStore;
 	/** PODA's record of delegations, where the user's corrections are written. Optional: without it they are not learned. */
 	readonly delegations?: PodaDelegationLedger;
 	/** Where the updates of what PODA uses are found and applied. Without it, /actualizaciones says so. */
@@ -119,7 +122,7 @@ export class PodaTerminalApp {
 				openKeys: () => this.set({ screen: { name: "keys" }, notice: null }),
 				quit: () => this.quit(),
 			},
-			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, ...(deps.insight ? { insight: deps.insight } : {}), ...(deps.memory ? { memory: deps.memory } : {}), ...(deps.delegations ? { delegations: deps.delegations } : {}), ...(this.updater ? { updates: this.updater } : {}), workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => {
+			{ agents: deps.agents, orchestrator: deps.orchestrator, info: deps.info, ...(deps.insight ? { insight: deps.insight } : {}), ...(deps.memory ? { memory: deps.memory } : {}), ...(deps.tasks ? { tasks: deps.tasks } : {}), ...(deps.delegations ? { delegations: deps.delegations } : {}), ...(this.updater ? { updates: this.updater } : {}), workingDir: deps.workingDir, branch: deps.branch, isSecret: (text) => this.containsSecret(text), guardOk: () => {
 				this.ensureKeyDigests();
 				return !this.guardBroken;
 			} },
@@ -720,6 +723,7 @@ export async function runPodaTerminalCli(args: readonly string[]): Promise<numbe
 			info: idupiInfoPort(),
 			insight: claudeInsightPort(),
 			memory: filePodaProjectMemory(process.cwd()),
+			tasks: filePodaTaskStore(process.cwd()),
 			delegations: pricedLedger(filePodaDelegationLedger()),
 			updates: idupiUpdatesPort(),
 			branch: podaGitBranch(process.cwd()),

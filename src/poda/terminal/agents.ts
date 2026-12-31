@@ -85,6 +85,9 @@ export interface PodaAgentReply {
 	readonly stoppedBy?: "user";
 	/** How the run ended by itself, as idu-pi's record says. */
 	readonly outcome?: PodaRunOutcome;
+	/** Why the CLI or provider failed or cut the run, as the runner classified it. */
+	readonly errorClass?: StructuredErrorClass;
+	readonly failureOrigin?: FailureOrigin;
 	/** What it had written when it was stopped. */
 	readonly partial?: string;
 }
@@ -128,6 +131,8 @@ export interface PodaAgentCall {
 	/** Stops this agent and no other. `done` then says, in `stop`, whether it was confirmed. */
 	cancel(): void;
 	readonly done: Promise<PodaAgentReply>;
+	/** idu-pi's id of the run as soon as it has one, or null when it will have none. Never rejects. */
+	readonly started?: Promise<string | null>;
 	/** What it is doing now. Null when that cannot be read. */
 	glance?(): PodaAgentGlance | null;
 	/** Tries again to stop an agent whose stop was not confirmed. One that had ended by itself comes with its answer. */
@@ -654,6 +659,8 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					}
 					return "finished";
 				}
+				// A provider/account cut after producing work is a half-done run, not the agent's failed work.
+				if ((result.status === "failed" || result.status === "timeout") && result.failureOrigin === "provider_or_account" && result.partial) return "incomplete";
 				if (result.status === "timeout") {
 					if (result.partial) return "incomplete";
 					// An inactivity cut that produced nothing is availability, not a bad result.
@@ -737,7 +744,8 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 			/** The answer of a run that is over. For idu-pi, one that the user stopped is one more that failed: only the screen knows. */
 			const endedReply = async (result: DelegateResult, notes: readonly string[]): Promise<PodaAgentReply> => {
 				const reply = fromResult(result, notes);
-				if (result.status === "completed" || !reply.runId || !(await stoppedByUser(reply.runId))) return reply;
+				if (!reply.runId || (result.status === "completed" && reply.outcome === "finished")) return reply;
+				if (!(await stoppedByUser(reply.runId))) return reply;
 				const left = leftBehind();
 				return { ...reply, ...left, tokens: left.tokens ?? reply.tokens, ok: false, text: `Lo detuviste tú.${left.partial ? `\n\nLo que había escrito:\n${left.partial}` : ""}`, stop: "stopped", stoppedBy: "user", outcome: "stopped" };
 			};
@@ -853,6 +861,7 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					askCancel();
 				},
 				done,
+				started: startSettled.then(() => runId),
 				glance: () => {
 					const read = logOf();
 					if (!read) return null;
@@ -865,7 +874,7 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					const { profile, request } = read.record;
 					const account = accountIn(read);
 					const instead = request?.profile && request.profile !== slot ? { slot: request.profile, who: [profile.harness, [profile.provider, profile.model].filter(Boolean).join("/")].filter(Boolean).join(" · ") } : null;
-					return { lastActivityAt: Number.isFinite(written) ? written : null, activity: runActivity(read.log, GLANCE_ACTIVITY), tokens: tokensIn(read), ...(instead ? { instead } : {}) };
+					return { lastActivityAt: Number.isFinite(written) ? written : null, activity: runActivity(read.log, GLANCE_ACTIVITY), tokens: tokensOfAccount(account), account, ...(instead ? { instead } : {}) };
 				},
 				retryStop: async () => {
 					const outcome = await stop(true);

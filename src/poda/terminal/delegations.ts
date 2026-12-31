@@ -175,6 +175,8 @@ export interface PodaDelegationRecord {
 	readonly durationMs?: number;
 	/** For a run: how long the orchestrator was stopped waiting for it. Zero when it worked meanwhile; absent in records from before it. */
 	readonly waited?: AwaitedTime;
+	/** Wait and canary telemetry for this run when waited on; absent in older records. */
+	readonly waitStats?: PodaRunWaitStats;
 	readonly tokens?: { readonly input: number | null; readonly output: number | null } | null;
 	/** Disjoint token categories and cost; records from before this lack it and are only read through `tokens`. */
 	readonly accounting?: TokenAccount;
