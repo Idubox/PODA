@@ -545,9 +545,11 @@ test("after a revocation nothing is asked again nor given from what was kept, by
 		assert.deepEqual([server.error, /denegado explícitamente/.test(server.text)], [true, true]);
 	}
 	assert.deepEqual([box.requests.length, box.sent().length], [asked, 0]);
-	// What was not revoked goes on as before.
+	// While the withdrawal lasts, the GitHub server is suspended for the whole task; a new task starts without it.
 	const other = await box.say({ armario: { server: "github", tool: "pull_request_read", arguments: { method: "get", owner: "otra", repo: "cosa", pullNumber: 2628 } } });
-	assert.match(other.text, /PR 2628: merged/);
+	assert.equal(other.error, true);
+	assert.match(other.text, /está suspendido en esta tarea/);
+	assert.equal(box.sent().length, 0);
 });
 
 test("a reading that failed is tried again while it is allowed, and not once it is revoked", async (t) => {

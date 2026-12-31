@@ -3429,6 +3429,8 @@ test("PODA terminal: /actualizaciones shows an installed CLI that does not work,
 	await h.say("/actualizaciones");
 	const item = h.chat().picker!.items.find((row) => row.id === "npm:@qwen-code/qwen-code")!;
 	assert.match(item.detail, /no operativa: it did not finish a task with PODA's flags/);
+	assert.match(item.detail, /versión comprobada 0\.14\.5/);
+	assert.match(item.detail, /comprobada hace/);
 	assert.equal(item.tone, "warn");
 	const parsed = podaUpdateItems([{ id: "npm:@qwen-code/qwen-code", name: "@qwen-code/qwen-code", installed: "0.14.5", latest: "0.30.6", capability: broken.capability }]);
 	assert.deepEqual(parsed[0]!.capability, broken.capability);

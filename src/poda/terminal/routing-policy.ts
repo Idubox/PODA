@@ -965,8 +965,8 @@ const givenBy = (server: string): readonly CapabilityKind[] | undefined => {
 };
 export const givesDocs = (server: string): boolean => givenBy(server)?.includes("docs") === true;
 export const readsRepositories = (server: string): boolean => givenBy(server)?.includes("source_code") === true;
-/** Known to read only the files of this project. Of any other, PODA does not know how far it reaches, and a memory may keep what was read of a source. */
-export const staysLocal = (server: string): boolean => server.toLowerCase() === "codegraph";
+/** Known to read only the files of this project, proven by its launch. Of any other, PODA does not know how far it reaches. */
+export { staysLocal } from "./source-isolation.js";
 /** Whether what a server starts is one of GitHub, whatever name the user gave it. */
 export const startsGithub = (launch: { readonly command: string; readonly args: readonly string[]; readonly env?: Readonly<Record<string, string>> }): boolean =>
 	/(?:server-github|github-mcp|mcp-github|api\.github(?:copilot)?\.com)/i.test([launch.command, ...launch.args].join(" ")) || Object.keys(launch.env ?? {}).some((key) => /^(?:GITHUB|GH)_/i.test(key));
