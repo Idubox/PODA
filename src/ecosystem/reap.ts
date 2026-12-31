@@ -8,7 +8,7 @@ import { recordDecision, type DecisionRecord } from "../decision-ledger.js";
 import { readJsonFile, writeJsonAtomic } from "../json-file.js";
 import { killProcessTree } from "../process-utils.js";
 import { parseStart } from "../process-start.js";
-import { killRecordedProcess } from "../poda/terminal/process-kill.js";
+import { askRecordedProcessToClose, killRecordedProcess } from "../poda/terminal/process-kill.js";
 import { createNativeOsAdapter } from "./adapters/index.js";
 import { normalizeExePath, sameProcess } from "./identity.js";
 import { getEcosystemDir, getLiveSnapshot, getLiveSnapshotPath } from "./probe.js";
@@ -579,15 +579,9 @@ export function createDefaultReapTerminator(
 		},
 		async requestGracefulStop(target: ReapTarget) {
 			try {
-				if (platform === "win32") {
-					execFileSync("taskkill", ["/PID", String(target.pid)], {
-						stdio: "ignore",
-						timeout: 10_000,
-						windowsHide: true,
-					});
-				} else {
-					process.kill(target.pid, "SIGTERM");
-				}
+				// Compared and asked while it is held open, like the forced end below: a `taskkill` by number checks nothing.
+				if (platform === "win32") return await askRecordedProcessToClose(target.pid, parseStart(target.identity.startTime));
+				process.kill(target.pid, "SIGTERM");
 				return true;
 			} catch {
 				return false;
@@ -712,6 +706,12 @@ async function runKillLadder(
 		}
 	}
 
+	// Looked at again just before each signal: since the last look it may have ended, and its number be of another process.
+	const left = () =>
+		methods.length > 0
+			? { terminated: true, reason: "Terminated after a stop request, before a stronger one", methods }
+			: { terminated: false, reason: "Process ended by itself before it was signalled: nothing was sent to its pid", methods };
+	if (await isGone()) return left();
 	if (await context.terminator.requestGracefulStop(target)) {
 		methods.push("graceful");
 		await delay(context.graceMs);
@@ -720,6 +720,7 @@ async function runKillLadder(
 		}
 	}
 
+	if (await isGone()) return left();
 	if (await context.terminator.requestTreeKill(target)) {
 		methods.push("force");
 		await delay(context.graceMs);

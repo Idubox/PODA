@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { errorCode } from "./errors.js";
+import { linuxProcessStart } from "./process-start.js";
 import { KILL_ESCALATION_MS } from "./timeouts.js";
 
 export function isProcessAlive(pid: number): boolean {
@@ -92,6 +93,7 @@ export function killProcessTree(child: ChildProcess | number, reason = "terminat
 	}
 
 	// POSIX: process group kill with escalation
+	const began = posixStart(pid);
 	try {
 		process.kill(-pid, "SIGTERM");
 	} catch {
@@ -102,16 +104,48 @@ export function killProcessTree(child: ChildProcess | number, reason = "terminat
 		}
 	}
 
-	const escalationTimer = setTimeout(() => {
-		try {
-			process.kill(-pid, "SIGKILL");
-		} catch {
-			try {
-				process.kill(pid, "SIGKILL");
-			} catch {
-				// best effort
-			}
-		}
-	}, KILL_ESCALATION_MS);
+	const escalationTimer = setTimeout(() => escalateKill(pid, began), KILL_ESCALATION_MS);
 	escalationTimer.unref();
+}
+
+/** When a process of POSIX began, as text to compare. Null when it is not there or the system did not say. */
+function posixStart(pid: number): string | null {
+	if (process.platform === "linux") return linuxProcessStart(pid);
+	try {
+		return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1500, env: { ...process.env, LC_ALL: "C" } }).trim() || null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The forced end, some seconds after the polite one. By then the process may have ended and its number be of another run. The system never
+ * gives out a number while a group that carries it has someone left: so with the first process gone only the group is reached, and with a
+ * different process under that number, or one that could not be asked about, nothing is. `startOf` and `kill` only for the tests.
+ */
+export function escalateKill(
+	pid: number,
+	began: string | null,
+	startOf: (pid: number) => string | null = posixStart,
+	kill: (pid: number, signal: "SIGKILL" | 0) => unknown = (target, signal) => process.kill(target, signal),
+): void {
+	const now = startOf(pid);
+	if (began === null || (now !== null && now !== began)) return;
+	if (now === null) {
+		// Not read is not the same as gone: only the system saying that there is no such process proves it.
+		try {
+			kill(pid, 0);
+			return;
+		} catch (err) {
+			if (errorCode(err) !== "ESRCH") return;
+		}
+	}
+	for (const target of now === null ? [-pid] : [-pid, pid]) {
+		try {
+			kill(target, "SIGKILL");
+			return;
+		} catch {
+			// best effort
+		}
+	}
 }

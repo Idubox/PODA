@@ -65,7 +65,11 @@ Vale como prueba de que un proceso es suyo lo que imprimió una herramienta (un 
 
 ## Lo que queda débil
 
-- En POSIX el cierre usa el grupo de procesos (`SIGKILL` a `-pid`), sin comparar nacimiento por descendiente.
+- En POSIX el cierre usa el grupo de procesos (`SIGKILL` a `-pid`), sin comparar nacimiento por descendiente. El proceso principal sí se compara, también en el cierre forzado que llega segundos después de pedirle que termine (#882): si su número es ya de otro, o no se puede leer de quién es, no se envía nada. Quedan dos huecos, los dos muy improbables. En macOS la hora solo tiene segundos: dos procesos con el mismo número nacidos en el mismo segundo no se distinguen. Y si en esos segundos el grupo entero termina, su número pasa a otro grupo y el primero de ese otro también termina, se alcanzaría a lo que quede de él.
+- El aviso no entiende todas las formas de escribir una orden: por ejemplo, `Stop-Process -Id @(1; 2)` o un número guardado en una variable.
+- `struck` cuenta como parada alcanzada. Si después ya no existe ninguno de los procesos que constan en el registro, la ejecución figura como parada aunque no se haya podido comprobar todo su árbol. Lo que quede suelto no se busca.
+- El aviso acepta como prueba lo que imprime una herramienta («started … 4242»). Un programa podría imprimir el número de otro proceso y evitar el aviso. Es un aviso, no una barrera: no decide ningún cierre.
+- La carpeta de cápsulas no se limpia si ella o `runtime` son un enlace: no se puede saber que lo de dentro sea de PODA.
 - Entre la última lista y el cierre pasa un instante. Un nieto que nazca justo entonces, bajo un padre que Windows termina a la vez, puede quedar vivo.
 - Si la raíz termina sola justo antes de cerrarla, se da por cerrada. Lo que hubiera dejado separado no se busca: ya nadie puede probar que es suyo.
 - Un servicio compartido que no se lanzó separado muere con quien lo lanzó, también cuando este termina con normalidad.
