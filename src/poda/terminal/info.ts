@@ -684,6 +684,9 @@ export function idupiInfoPort(options: {
 					const cwd = records.find((record) => typeof record.cwd === "string")?.cwd as string | undefined;
 					// Two folders can share a name once their symbols are dashes: the transcript has to say that it belongs to this one.
 					if (cwd === undefined || !sameFolder(cwd, workingDir)) return null;
+					// Exclude pure sidechain/subagent transcripts reliably by structural metadata (never fragile title heuristics).
+					const userRecords = records.filter((record) => record.type === "user");
+					if (userRecords.length > 0 && userRecords.every((record) => record.isSidechain === true)) return null;
 					const summary = records.find((record) => record.type === "summary" && typeof record.summary === "string");
 					const first = records.find((record) => record.type === "user" && claudeMessageText(record) !== null);
 					const title = (summary?.summary as string | undefined) ?? (first ? claudeMessageText(first) : null) ?? "(sin título)";

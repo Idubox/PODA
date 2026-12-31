@@ -670,7 +670,7 @@ test("/resultados: adds the Orquestador line only with data, in Spanish grammar 
 	assert.match(text, /Eficiencia pocos datos/);
 	assert.match(
 		text,
-		/Orquestador 12 turnos · 38k tokens de trabajo y 2,1M de caché por turno \(30k tokens y 1,8M de caché\) · arranca con 14k \(12k\) · esperar costó 31 % de su entrada \(25 %\) · esperó 1 min por turno \(30 s\) · \$0,42 API por turno \(\$0,38\)/,
+		/Orquestador 12 turnos · 38k tokens de trabajo por turno \(30k\) · 2,1M de caché leída por turno \(1,8M\) · 10k de caché escrita por turno \(2k\) · arranca con 14k \(12k\) · esperar costó 31 % de su entrada \(25 %\) · esperó 1 min por turno \(30 s\) · \$0,42 API por turno \(\$0,38\)/,
 	);
 	assert.match(text, /Reparto pocos datos/);
 	for (const line of out.split("\n")) assert.ok(line.length <= 100, `line is ${line.length}: ${line}`);
@@ -678,13 +678,13 @@ test("/resultados: adds the Orquestador line only with data, in Spanish grammar 
 	// Under three cases it says pocos datos and never a percentage.
 	const few = resultsSummary(current.slice(0, 2), [], NOW);
 	const fewText = flat(few);
-	assert.match(fewText, /Orquestador 2 turnos · pocos datos · arranca con pocos datos · esperar: pocos datos · costo API: pocos datos/);
+	assert.match(fewText, /Orquestador 2 turnos · tokens de trabajo: pocos datos · arranca con pocos datos · esperar: pocos datos · costo API: pocos datos/);
 	assert.doesNotMatch(fewText, /%/);
 	assert.doesNotMatch(fewText, /esperó/);
 	assert.match(flat(resultsSummary(current.slice(0, 1), [], NOW)), /Orquestador 1 turno ·/);
 	// No previous week in brackets becomes pocos datos where it fits.
 	const onlyCurrent = flat(resultsSummary(current.slice(0, 3), [], NOW));
-	assert.match(onlyCurrent, /38k tokens de trabajo y 2,1M de caché por turno \(pocos datos\)/);
+	assert.match(onlyCurrent, /38k tokens de trabajo por turno \(pocos datos\) · 2,1M de caché leída por turno \(pocos datos\)/);
 	assert.match(onlyCurrent, /esperó 1 min por turno \(pocos datos\)/);
 });
 

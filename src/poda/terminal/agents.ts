@@ -14,7 +14,7 @@ import { loadIduConfig } from "../../config.js";
 import { inferProfileRole, listFleets, resolveEffectiveFleet, ROLE_SLOT_DEFAULTS } from "../../fleets.js";
 import { CrossCliProcessManager, isSafeLogPath, RunStartCancelledError } from "../../process-manager.js";
 import { redactSecretsInText } from "../../security-scan.js";
-import { extractCleanSummary } from "../../summary.js";
+import { extractCleanSummary, extractSummaryOutcome, stripLogHeader } from "../../summary.js";
 import { extractUsage } from "../../usage.js";
 import { routeFleetByTier } from "../../tier-routing.js";
 import { accountQuota, pauseProblem, quotaSource, slotProblem } from "../../slot-availability.js";
@@ -31,7 +31,7 @@ import { readMochila, withMochila } from "./mochila.js";
 import { canonicalHarnessName } from "../../session-policy.js";
 import { TOKEN_ACCOUNTING_WITH_SUBAGENTS, accountInput, accountOutput, tokenAccount, type TokenAccount } from "./token-accounting.js";
 import { readTurnUsage } from "./turn-usage.js";
-import type { DelegateResult, IduProfile, QuotaSnapshot, RunRecord, UsageReport } from "../../types.js";
+import type { DelegateResult, FailureOrigin, IduProfile, QuotaSnapshot, RunRecord, StructuredErrorClass, UsageReport } from "../../types.js";
 
 /** How long a listing waits for the quota of the fleet, and how long one reading serves the next listings. */
 const AVAILABILITY_WAIT_MS = 3_000;
@@ -101,6 +101,8 @@ export interface PodaAgentGlance {
 	readonly tokens: PodaAgentReply["tokens"];
 	/** The agent that really works, when idu-pi put another in the place of the one asked for. */
 	readonly instead?: { readonly slot: string; readonly who: string };
+	/** Explicit permission/approval prompt blocking the agent, when the port knows of one. */
+	readonly permissionPending?: string | null;
 }
 
 /** The armario tool a clean agent carries, to ask for more while it works. */
@@ -114,6 +116,8 @@ export interface PodaArmarioTool {
 	/** Where the agent's requests are written. */
 	readonly logPath: string;
 	readonly readOnly: boolean;
+	/** The task it works for: the armario asks it, at each call, what the user withdrew. */
+	readonly task?: { readonly id: string; readonly root: string };
 }
 
 const ARMARIO_BROKER_SCRIPT = fileURLToPath(new URL("./armario-broker.js", import.meta.url));

@@ -162,7 +162,7 @@ const WORK_KINDS: ReadonlySet<string> = new Set(["run", "turn", "aux"]);
 type Step = { readonly amount: number | null; readonly unit: QuotaUse["unit"]; readonly step: number; readonly why?: QuotaUse["why"] };
 
 /** How much one window, or the balance, went down between two readings; null amount when they cannot be compared. */
-function stepBetween(name: string, before: PodaQuotaReading | null, after: PodaQuotaReading | null): Step {
+export function stepBetween(name: string, before: PodaQuotaReading | null, after: PodaQuotaReading | null): Step {
 	if (name === BALANCE) {
 		const unit = (after?.balance ?? before?.balance)?.unit ?? "usd";
 		const b = before?.balance;

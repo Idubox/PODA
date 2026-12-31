@@ -166,6 +166,14 @@ export function withRate(record: PodaDelegationRecord, book: PriceBook): PodaDel
 
 /** A ledger that keeps with each new record the price that applied to it. Without a price the record is written all the same. */
 export function pricedLedger(ledger: PodaDelegationLedger, book?: PriceBook): PodaDelegationLedger {
+	const priced = (entry: PodaDelegationRecord): PodaDelegationRecord => {
+		try {
+			return withRate(entry, book ?? sharedPriceBook());
+		} catch {
+			// A record without its price is better than none.
+			return entry;
+		}
+	};
 	return {
 		...ledger,
 		record: (entry) => {

@@ -173,7 +173,10 @@ test("agent control: an agent started without waiting is listed, looked at, wait
 });
 
 test("agent control: a wait lasts until there is news, and what one wait of a step brought is not held back by the others", async () => {
-	assert.deepEqual([waitMsOf("claude"), waitMsOf("codex"), waitMsOf(undefined)], [300_000, 30_000, 30_000]);
+	assert.deepEqual(
+		[waitMsOf("claude"), waitMsOf("opencode"), waitMsOf("pi"), waitMsOf("commandcode"), waitMsOf("codex"), waitMsOf("antigravity"), waitMsOf("kimi"), waitMsOf("mcode"), waitMsOf("qwen"), waitMsOf("gentle-shell"), waitMsOf(undefined)],
+		[300_000, 300_000, 300_000, 300_000, 120_000, 120_000, 30_000, 30_000, 30_000, 30_000, 30_000],
+	);
 	const f = fleet();
 	const options = { ...f.options, waits: { waitMs: 60_000 } };
 	const call = (args: object) => callDelegateTool(args, options);
@@ -580,14 +583,15 @@ test("agent control: a run counts as stopped only when its record and all its pr
 	let kills: number[] = [];
 	const world = (after: "running" | "failed" | "completed") => ({ read: () => record(kills.length ? after : "running"), kill: async (pid: number) => (kills.push(pid), true) });
 	const yes = async () => true;
-	assert.equal(await endRun({ ...world("failed"), ended: yes, ...quick }), "stopped");
+	const roomy = { confirmMs: 5_000, pauseMs: 5 };
+	assert.equal(await endRun({ ...world("failed"), ended: yes, ...roomy }), "stopped");
 	assert.deepEqual(kills, [11, 12]);
 	kills = [];
 	assert.equal(await endRun({ ...world("failed"), ended: async (pid) => pid === 11, ...quick }), "unconfirmed", "one of its processes may still be there");
 	kills = [];
 	assert.equal(await endRun({ ...world("running"), ended: yes, ...quick }), "unconfirmed", "the record still says it works");
 	kills = [];
-	assert.equal(await endRun({ ...world("completed"), ended: yes, ...quick }), "finished");
+	assert.equal(await endRun({ ...world("completed"), ended: yes, ...roomy }), "finished");
 	kills = [];
 	assert.equal(await endRun({ read: () => record("failed"), kill: async () => assert.fail("it had ended"), ended: yes, ...quick }), "finished");
 	assert.equal(await endRun({ read: () => record("failed"), ended: async () => false, memory: { pids: new Map(), working: true, reached: true }, ...quick }), "unconfirmed", "a second try does not take the record at its word");
@@ -675,7 +679,8 @@ test("agent control: the processes of a stop are all those it was seen with, and
 	const lost = () => reads({ status: "running", runnerPid: 12 }, { status: "running", pid: 11 }, { status: "failed" });
 	assert.equal(await endRun({ read: lost(), kill, ended: async (pid) => pid !== 12, ...quick }), "unconfirmed", "the record forgot it, the stop did not");
 	const asked = new Set<number>();
-	assert.equal(await endRun({ read: lost(), kill, ended: async (pid) => (asked.add(pid), true), ...quick }), "stopped");
+	// It ends as soon as the third reading says so. In 30 ms, a busy machine may not get to it.
+	assert.equal(await endRun({ read: lost(), kill, ended: async (pid) => (asked.add(pid), true), confirmMs: 5_000, pauseMs: 5 }), "stopped");
 	assert.deepEqual([...asked].sort(), [11, 12]);
 	assert.equal(await endRun({ read: reads({ status: "running" }, { status: "failed" }), kill, ended: async () => true, ...quick }), "unconfirmed", "no process was ever known");
 	// A stop that reached nothing did not stop the run that failed later, also when that is seen by the next try.

@@ -3,10 +3,10 @@
  *
  * A small separate call to Claude Code (haiku), clean: no tools, no MCP server, no settings, no memory, and no session saved, so it
  * appears nowhere in the history of the user. It reads only the last messages, with secrets redacted. It is a model, not PODA's
- * probabilistic decider, and it costs a little: it can be turned off with /sugerencias.
+ * probabilistic decider, and it spends the quota of Claude: it is off until the user turns it on with /sugerencias.
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unwrapCmdExecutable } from "../../cmdline.js";
