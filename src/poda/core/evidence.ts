@@ -201,6 +201,9 @@ const hidePaths = (text: string): string =>
 		.replace(/\\\\[^\s"'`|<>]+/g, "[ruta]")
 		.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'`|<>]*)|((?<![\w])\/[^\s"'`|<>]*)/g, (_match, url: string | undefined) => url ?? "[ruta]");
 
+/** Windows, UNC or POSIX absolute path in a header: hide the whole header. */
+const ABSOLUTE_PATH = /(?<![A-Za-z0-9+.-])[A-Za-z]:[\\/]|\\\\[^\\\s]|(?<![/\w])\/(?!\/)/;
+
 const NAME_RE = /^[\w.:@+-]+(?:\/[\w.:@+-]+){0,4}$/;
 const HIDDEN_NAME = "[oculto: no parece un nombre]";
 /** An outside name is shown only if it looks like one, is short, has no path start and no secret to hide. */
@@ -237,6 +240,11 @@ export function executionTable(columns: readonly { readonly name: string; readon
 		["Costo", (run) => say(run.spend.cost, ({ kind, usd }) => `${usd.toFixed(4)} USD, ${kind === "estimated" ? "estimado" : "según quien responde"}`)],
 		["Comprobado", (run) => STATE[run.checks.state]],
 	];
-	const cell = (text: string): string => hidePaths(redactSecretsInText(text)).replace(/\s+/g, " ").replaceAll("|", "\\|");
-	return [`| | ${columns.map((one) => cell(one.name)).join(" | ")} |`, `| --- |${" --- |".repeat(columns.length)}`, ...rows.map(([name, how]) => `| ${name} | ${columns.map((one) => cell(how(one.run))).join(" | ")} |`)].join("\n");
+	const flat = (text: string): string => hidePaths(text).replace(/\s+/g, " ").replaceAll("|", "\\|");
+	const cell = (text: string): string => flat(redactSecretsInText(text));
+	const headerCell = (text: string): string => {
+		const clean = redactSecretsInText(text);
+		return ABSOLUTE_PATH.test(clean) ? "[oculto]" : flat(clean);
+	};
+	return [`| | ${columns.map((one) => headerCell(one.name)).join(" | ")} |`, `| --- |${" --- |".repeat(columns.length)}`, ...rows.map(([name, how]) => `| ${name} | ${columns.map((one) => cell(how(one.run))).join(" | ")} |`)].join("\n");
 }
