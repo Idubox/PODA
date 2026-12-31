@@ -21,7 +21,7 @@ import { accountQuota, pauseProblem, quotaSource, slotProblem } from "../../slot
 import { resolveDelegationSlot } from "../../fleets.js";
 import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps } from "../../worker-capsule.js";
 import { MEMORIA_PI_TOOLS, MEMORIA_SERVER, memoriaAvailable, memoriaLaunch, withMemoria } from "../memory/memoria-launch.js";
-import { logToolUsage, runActivity } from "./activity.js";
+import { activityTracker, logToolUsage, runActivity, type PodaActivityCounts } from "./activity.js";
 import { readBounded } from "./info.js";
 import { endRun, STOP_CONFIRM_MS, stopMemory, within, type PodaStopOutcome } from "./run-stop.js";
 import { spentAny, type PodaRunOutcome } from "./delegations.js";
@@ -38,7 +38,7 @@ const AVAILABILITY_WAIT_MS = 3_000;
 const AVAILABILITY_REUSE_MS = 30_000;
 /** A CLI that ends with an error before this, having done nothing, never got to work. */
 const START_FAILURE_MS = 1_000;
-let availabilityCache: { readonly workingDir: string; readonly at: number; readonly problems: Map<string, { reason: string; blocks: boolean }>; readonly checks: Promise<void> } | null = null;
+let availabilityCache: { readonly workingDir: string; readonly dataFloor: string; readonly at: number; readonly problems: Map<string, { reason: string; blocks: boolean }>; readonly checks: Promise<void> } | null = null;
 
 export interface PodaAgentInfo {
 	readonly slot: string;
@@ -50,6 +50,30 @@ export interface PodaAgentInfo {
 	readonly canWrite: boolean;
 	/** The measurable quota account behind its profile, when it has one. */
 	readonly account?: string | null;
+	/** Fleet the profile would really run in under the floor asked for. */
+	readonly fleet?: string;
+	/** Data tier of that run, when fleets declare tiers. */
+	readonly tier?: "critico" | "normal" | "libre";
+	/** Why that fleet or tier applies. */
+	readonly reason?: string;
+	/** True when the fleet differs from the active one of the folder. */
+	readonly fleetChanged?: boolean;
+	readonly changedFleet?: boolean;
+}
+
+/** The effective profile: everything that decides who runs and against which account. */
+export interface PodaResolvedProfile {
+	readonly slot: string;
+	readonly harness: string;
+	readonly model: string;
+	readonly effort: string | null;
+	readonly canWrite: boolean;
+	readonly account?: string | null;
+	readonly fleet: string;
+	readonly tier?: "critico" | "normal" | "libre";
+	readonly reason?: string;
+	readonly fleetChanged?: boolean;
+	readonly changedFleet?: boolean;
 }
 
 export interface PodaAgentReply {
@@ -69,6 +93,8 @@ export interface PodaAgentReply {
 	readonly profile?: { readonly harness: string; readonly provider?: string; readonly model?: string };
 	/** What idu-pi decided on the way: data tier, a change of agent or of effort. */
 	readonly notes: readonly string[];
+	/** Model the CLI itself reported as serving the run, when it says so. */
+	readonly reportedModel?: string;
 	/** The log of the run, where its tool calls are. */
 	readonly logPath?: string;
 	/** The MCP servers the capsule really got: fewer than handed over when another CLI took the run. */
@@ -104,6 +130,13 @@ export interface PodaAgentGlance {
 	readonly tokens: PodaAgentReply["tokens"];
 	/** Disjoint token categories so far, when the port can compute them from the log. */
 	readonly account?: TokenAccount | null;
+	/** Fingerprint of each tool call input, aligned with `activity` (empty for thoughts). */
+	readonly signatures?: readonly string[];
+	readonly activitySignatures?: readonly string[];
+	readonly actionSignatures?: readonly string[];
+	/** Counts of actions read from its log so far. */
+	readonly counts?: PodaActivityCounts;
+	readonly activityCounts?: PodaActivityCounts;
 	/** The agent that really works, when idu-pi put another in the place of the one asked for. */
 	readonly instead?: { readonly slot: string; readonly who: string };
 	/** Explicit permission/approval prompt blocking the agent, when the port knows of one. */
@@ -150,14 +183,14 @@ const GLANCE_LOG_BYTES = 4_000_000;
 const GLANCE_ACTIVITY = 60;
 
 export interface PodaAgentPort {
-	list(workingDir: string): readonly PodaAgentInfo[];
+	list(workingDir: string, dataFloor?: "libre" | "normal" | "critico"): readonly PodaAgentInfo[];
 	/** The MCP servers a clean capsule of this harness could receive. */
 	offer?(harness: string): readonly string[];
 	/**
 	 * Why some slots should not take a run now: no quota left, little left, or an account or CLI blocked. Read from what idu-pi
 	 * already knows (its quota readings and blocks), never by asking a CLI that would spend for it.
 	 */
-	availability?(workingDir: string): Promise<ReadonlyMap<string, { readonly reason: string; readonly blocks: boolean }>>;
+	availability?(workingDir: string, dataFloor?: "libre" | "normal" | "critico"): Promise<ReadonlyMap<string, { readonly reason: string; readonly blocks: boolean }>>;
 	/** Of those, the ones the armario tool can start while the agent works: the ones started by a command, not a URL. */
 	brokerable?(harness: string): readonly string[];
 	/** The names of the skills the armario tool can hand over in this folder. */
@@ -178,7 +211,7 @@ export interface PodaAgentPort {
 	setFleetTier?(params: { readonly name: string; readonly tier: "critico" | "normal" | "libre" | "none"; readonly workingDir: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
 	/** Runs one real ping turn via `idu-pi fleet ping` to test model/CLI compatibility. */
 	pingModel?(params: { readonly model: string; readonly harness?: string; readonly workingDir: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
-	resolveProfile?(params: { readonly slot: string; readonly task: string; readonly files: readonly string[]; readonly fleet?: string; readonly workingDir: string }): { readonly canWrite: boolean; readonly fleet: string } | { readonly error: string };
+	resolveProfile?(params: { readonly slot: string; readonly task: string; readonly files: readonly string[]; readonly fleet?: string; readonly dataFloor?: "libre" | "normal" | "critico"; readonly workingDir: string }): (Partial<PodaResolvedProfile> & { readonly canWrite?: boolean; readonly fleet?: string }) | { readonly error: string };
 	send(params: {
 		readonly slot: string;
 		readonly text: string;
@@ -193,6 +226,8 @@ export interface PodaAgentPort {
 		readonly parent?: string;
 		/** A fleet to go up to, never down: the data floor of what the user said. */
 		readonly fleet?: string;
+		/** Minimum data tier already known from the conversation; never lowers the task's floor. */
+		readonly dataFloor?: "libre" | "normal" | "critico";
 		/** MCP servers handed to a clean capsule. */
 		readonly resources?: readonly string[];
 		/** The armario tool for a clean capsule. */
@@ -340,6 +375,29 @@ export function captureConsole(): { readonly notes: string[]; release(): void } 
 /** idu-pi's own command line, from this build: it takes its turn to save the fleet like any other idu-pi command. */
 const IDUPI_CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "cli.js");
 
+/** The active fleet of the folder, before any data floor raises it. */
+function baseFleetName(workingDir: string): string {
+	try {
+		return resolveEffectiveFleet({ workingDir }).fleetName;
+	} catch {
+		return "";
+	}
+}
+
+/** The fleet routing picks for a floor, with no slot to check; null when the rule refuses or no fleet serves it. */
+function routedFleet(workingDir: string, dataFloor?: "libre" | "normal" | "critico"): ReturnType<typeof routeFleetByTier> | null {
+	try {
+		return routeFleetByTier({ task: "", ...(dataFloor ? { dataFloor } : {}), workingDir });
+	} catch {
+		return null;
+	}
+}
+
+function routedConfig(workingDir: string, dataFloor?: "libre" | "normal" | "critico"): ReturnType<typeof resolveEffectiveFleet> | null {
+	const routing = routedFleet(workingDir, dataFloor);
+	return routing ? routing.effective : null;
+}
+
 /** What the port needs of idu-pi to run an agent, and how long it waits. Tests give their own. */
 export interface PodaPortDeps {
 	readonly manager?: Pick<CrossCliProcessManager, "delegate" | "getStatus" | "getResult" | "waitForCompletion">;
@@ -455,25 +513,41 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					done(error ? { ok: false, message: out || error.message } : { ok: true, message: out || "ok" });
 				});
 			}),
-		resolveProfile: ({ slot, task, files, fleet, workingDir }) => {
+		resolveProfile: ({ slot, task, files, fleet, dataFloor, workingDir }) => {
 			try {
-				const routing = routeFleetByTier({ task, profileName: slot, ...(fleet ? { fleet } : {}), workingDir, contextFiles: [...files] });
+				const routing = routeFleetByTier({ task, profileName: slot, ...(fleet ? { fleet } : {}), ...(dataFloor ? { dataFloor } : {}), workingDir, contextFiles: [...files] });
 				const resolved = resolveDelegationSlot(routing.effective.config.profiles, slot);
 				if (!resolved) return { error: `${slot} does not exist in the fleet "${routing.effective.fleetName}", where this task would run.` };
-				return { canWrite: resolved.profile.permissions === "workspace", fleet: routing.effective.fleetName };
+				const active = baseFleetName(workingDir);
+				const changed = routing.effective.fleetName !== active;
+				const profile = resolved.profile;
+				return {
+					slot: resolved.resolvedName,
+					harness: profile.harness,
+					model: [profile.provider, profile.model].filter(Boolean).join("/") || "modelo por defecto",
+					effort: effortOf(profile.effort),
+					canWrite: profile.permissions === "workspace",
+					account: quotaSource(profile),
+					fleet: routing.effective.fleetName,
+					...(routing.tier ? { tier: routing.tier } : {}),
+					...(routing.reason ? { reason: routing.reason } : {}),
+					fleetChanged: changed,
+					changedFleet: changed,
+				};
 			} catch (err) {
 				return { error: err instanceof Error ? err.message : String(err) };
 			}
 		},
-		availability: async (workingDir) => {
+		availability: async (workingDir, dataFloor) => {
 			// One reading at a time, shared by the listings that come while it runs or shortly after.
 			const now = Date.now();
-			if (!availabilityCache || availabilityCache.workingDir !== workingDir || now - availabilityCache.at > AVAILABILITY_REUSE_MS) {
+			const floorKey = dataFloor ?? "";
+			if (!availabilityCache || availabilityCache.workingDir !== workingDir || availabilityCache.dataFloor !== floorKey || now - availabilityCache.at > AVAILABILITY_REUSE_MS) {
 				const problems = new Map<string, { reason: string; blocks: boolean }>();
 				const checks = (async () => {
 					let profiles: [string, IduProfile][];
 					try {
-						profiles = Object.entries(resolveEffectiveFleet({ workingDir }).config.profiles);
+						profiles = Object.entries(routedConfig(workingDir, dataFloor)?.config.profiles ?? resolveEffectiveFleet({ workingDir }).config.profiles);
 					} catch {
 						return;
 					}
@@ -505,15 +579,19 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 						}
 					}
 				})();
-				availabilityCache = { workingDir, at: now, problems, checks };
+				availabilityCache = { workingDir, dataFloor: floorKey, at: now, problems, checks };
 			}
 			const { problems, checks } = availabilityCache;
 			// A listing never waits long for this: what is known by then is what is said.
 			await Promise.race([checks, new Promise((resume) => setTimeout(resume, AVAILABILITY_WAIT_MS))]);
 			return new Map(problems);
 		},
-		list: (workingDir) => {
-			const { config } = resolveEffectiveFleet({ workingDir });
+		list: (workingDir, dataFloor) => {
+			const baseName = baseFleetName(workingDir);
+			const routing = routedFleet(workingDir, dataFloor);
+			const { config } = routing?.effective ?? resolveEffectiveFleet({ workingDir });
+			const fleet = routing?.effective.fleetName ?? baseName;
+			const changed = fleet !== baseName;
 			return Object.entries(config.profiles).map(([slot, profile]) => ({
 				slot,
 				harness: profile.harness,
@@ -522,13 +600,18 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				role: inferProfileRole(slot, profile),
 				canWrite: profile.permissions === "workspace",
 				account: quotaSource(profile),
+				fleet,
+				...(routing?.tier ? { tier: routing.tier } : {}),
+				...(routing?.reason ? { reason: routing.reason } : {}),
+				fleetChanged: changed,
+				changedFleet: changed,
 			}));
 		},
 		// A CLI that takes PODA's own servers reads PODA's memoria instead of the user's Engram, and the servers of PODA's mochila.
 		offer: (harness) => withMochila(withMemoria(listWorkerMcpOffer(harness), takesExtraMcps(harness) && memoriaAvailable()), takesExtraMcps(harness)),
 		brokerable: (harness) => withMochila(withMemoria(listWorkerMcpOffer(harness).filter((name) => resolveWorkerMcpLaunch(harness, name) !== null), takesExtraMcps(harness) && memoriaAvailable()), takesExtraMcps(harness)),
 		skills: (workingDir) => listArmarioSkills(workingDir).map((skill) => skill.name),
-		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet, resources, armario }) => {
+		send: ({ slot, text, sessionId, clean, workingDir, onProgress, contextFiles, parent, fleet, dataFloor, resources, armario }) => {
 			const manager = deps.manager ?? CrossCliProcessManager.getInstance();
 			const startedAt = Date.now();
 			let runId: string | null = null;
@@ -582,6 +665,33 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				if (!record) return null;
 				const { log, whole } = logData(record.logPath);
 				return { record, log, whole };
+			};
+			/** Counters and last activity read incrementally from the log: only what was appended since the last glance is parsed. */
+			let glanceTracker: ReturnType<typeof activityTracker> | null = null;
+			let glanceTrackerPath = "";
+			let glanceAccount: { readonly path: string; readonly size: number; readonly account: TokenAccount | null } | null = null;
+			const glanceActivity = (path: string) => {
+				if (!path || !isSafeLogPath(path)) return { activity: [], signatures: [], counts: { reads: 0, edits: 0, commands: 0, others: 0 } };
+				if (!glanceTracker || glanceTrackerPath !== path) {
+					glanceTracker = activityTracker(path);
+					glanceTrackerPath = path;
+				}
+				return glanceTracker.read(GLANCE_ACTIVITY);
+			};
+			/** The model the CLI itself reported, from idu-pi's record or the log, absent when it said nothing. */
+			const reportedModelOf = (id: string | null, harness: string, log: string, whole: boolean): string | undefined => {
+				try {
+					const fromRecord = id ? manager.getStatus(id)?.reportedModel : undefined;
+					if (typeof fromRecord === "string" && fromRecord.trim()) return fromRecord.trim();
+				} catch {
+					// The log may still say it.
+				}
+				if (!whole || !log) return undefined;
+				try {
+					return extractSummaryOutcome(log, harness).reportedModel;
+				} catch {
+					return undefined;
+				}
 			};
 			const accountIn = (read: { readonly record: RunRecord; readonly log: string; readonly whole: boolean }): TokenAccount | null =>
 				accountOfRun({
@@ -707,6 +817,7 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					runId: result.runId ?? runId,
 					...(result.profile ? { ranSlot: result.profile } : {}),
 					own: [result.fallback, result.effortNote, result.notice].filter((note): note is string => typeof note === "string" && note !== ""),
+					...(reportedModelOf(result.runId ?? runId, result.harness, read.log, read.whole) ? { reportedModel: reportedModelOf(result.runId ?? runId, result.harness, read.log, read.whole) } : {}),
 					...(result.logPath ? { logPath: result.logPath } : {}),
 					// Without the capsule's manifest, nothing is confirmed as handed over.
 					delivered: [
@@ -806,7 +917,7 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 					};
 					const broker = Object.keys(extraMcps).length ? { extraMcps } : {};
 					const delegating = manager.delegate(
-						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(clean && userResources.length ? { allowedMcps: [...userResources], optionalMcps: true } : {}), ...broker, ...(fleet ? { fleet } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
+						{ task: text, profile: slot, profileExplicit: true, workingDir, sessionId: sessionId ?? undefined, parentOrchestrator: parent ?? "poda-terminal", stock: clean, ...(clean && userResources.length ? { allowedMcps: [...userResources], optionalMcps: true } : {}), ...broker, ...(fleet ? { fleet } : {}), ...(dataFloor ? { dataFloor } : {}), ...(contextFiles?.length ? { contextFiles: [...contextFiles] } : {}) },
 						true,
 						{
 							// Nobody follows it once this process is gone: it must not go on spending alone.
@@ -863,18 +974,42 @@ export function idupiAgentPort(deps: PodaPortDeps = {}): PodaAgentPort {
 				done,
 				started: startSettled.then(() => runId),
 				glance: () => {
-					const read = logOf();
-					if (!read) return null;
-					let written = Date.parse(read.record.lastActivityAt ?? "");
+					const record = runId ? manager.getStatus(runId) : null;
+					if (!record) return null;
+					let written = Date.parse(record.lastActivityAt ?? "");
 					try {
-						written = Math.max(Number.isFinite(written) ? written : 0, statSync(read.record.logPath).mtimeMs);
+						written = Math.max(Number.isFinite(written) ? written : 0, statSync(record.logPath).mtimeMs);
 					} catch {
 						// Only what the record says.
 					}
-					const { profile, request } = read.record;
-					const account = accountIn(read);
+					const { profile, request } = record;
+					const isClaude = canonicalHarnessName(profile.harness.trim().toLowerCase()) === "claude";
+					// Non-Claude accounts can be read from the record's usage without rereading the whole log every glance.
+					let account: TokenAccount | null;
+					if (isClaude || !record.usage) {
+						let size = -1;
+						try {
+							size = statSync(record.logPath).size;
+						} catch {
+							// An unknown size is read once.
+						}
+						if (glanceAccount && glanceAccount.path === record.logPath && glanceAccount.size === size) account = glanceAccount.account;
+						else {
+							account = accountIn(logOf() ?? { record, log: "", whole: false });
+							glanceAccount = { path: record.logPath, size, account };
+						}
+					} else account = tokenAccount(profile.harness, record.usage);
+					const snapshot = glanceActivity(record.logPath);
 					const instead = request?.profile && request.profile !== slot ? { slot: request.profile, who: [profile.harness, [profile.provider, profile.model].filter(Boolean).join("/")].filter(Boolean).join(" · ") } : null;
-					return { lastActivityAt: Number.isFinite(written) ? written : null, activity: runActivity(read.log, GLANCE_ACTIVITY), tokens: tokensOfAccount(account), account, ...(instead ? { instead } : {}) };
+					return {
+						lastActivityAt: Number.isFinite(written) ? written : null,
+						activity: snapshot.activity,
+						signatures: snapshot.signatures,
+						counts: snapshot.counts,
+						tokens: tokensOfAccount(account),
+						account,
+						...(instead ? { instead } : {}),
+					};
 				},
 				retryStop: async () => {
 					const outcome = await stop(true);
