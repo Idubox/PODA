@@ -15,6 +15,7 @@ import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { killChildTreeAsync } from "./process-kill.js";
 import { confineProjectPath, decideServer, isCodegraphLaunch, sourceGuard, suspensionMessage, type ServerDecision, type SourceGuard } from "./source-isolation.js";
 import { checkedMochilaServerLaunch, mochilaItemFor } from "./mochila.js";
+import { definitionOf, listTools, requiredOf } from "./tool-list.js";
 
 export const ARMARIO_SERVER = "poda";
 export const ARMARIO_TOOL_NAME = "armario";
@@ -758,20 +759,22 @@ export class ArmarioBroker {
 				const tools = child.tools ?? [];
 				// Only what worked is written: a refused or failed request must not teach the decider to hand that server over.
 				if (!toolName) {
-					const listed = tools.map((tool) => `- ${tool.name}${tool.description ? `: ${tool.description.replace(/\s+/g, " ").replace(/^(.{400}).+$/, "$1…")}` : ""}${this.spec.readOnly && !this.readable(name, tool) ? " (changes things: not for this agent)" : ""}\n  arguments: ${JSON.stringify(tool.inputSchema ?? {})}`);
 					const afterList = this.decision(name, child.launch);
 					if (afterList.use === "suspend") {
 						await this.stopChild(name, child);
 						return textResult(suspensionMessage(name, afterList), true);
 					}
 					this.log({ kind: "server", name });
-					return textResult(cut(`Tools of ${name}. Call one with \`server: "${name}"\`, \`tool\` and \`arguments\`:\n${listed.join("\n")}`));
+					return textResult(cut(listTools(name, tools, (tool) => this.spec.readOnly && !this.readable(name, tool))));
 				}
 				const tool = tools.find((entry) => entry.name === toolName);
 				if (!tool) return textResult(`${name} has no tool "${toolName}". Its tools: ${tools.map((entry) => entry.name).join(", ")}.`, true);
 				if (this.spec.readOnly && !this.readable(name, tool))
 					return textResult(`${name}.${toolName} does not say it only reads, and this agent only reads.`, true);
 				const toolArgs = typeof scopedArguments === "object" && scopedArguments !== null && !Array.isArray(scopedArguments) ? scopedArguments : {};
+				// Without any of what it needs it could only fail: its definition is what a long list left out.
+				const needed = Object.keys(toolArgs).length === 0 ? requiredOf(tool.inputSchema) : [];
+				if (needed.length > 0) return textResult(cut(`${name}.${toolName} was not called: it needs ${needed.join(", ")}. Its definition:\n${definitionOf(tool)}`), true);
 				// The child that is about to be used: what was withdrawn for the launch it was started with is checked before asking.
 				const since = this.decision(name, child.launch);
 				if (since.use === "suspend") {
