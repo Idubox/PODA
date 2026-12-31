@@ -85,6 +85,11 @@ No puede impedir lo que una CLI haga con sus propias herramientas de red. Si una
 
 Para lo último, el orquestador pide a PODA `archivo@history`, o `archivo@history?nombre` para una función. Recibe los cambios que hizo cada agente, la tarea para la que se hicieron, quién los revisó, la última prueba que pasó por ellos y los commits de git. No arranca ningún agente. PODA anota los cambios por archivo y no por línea: de quién es cada línea solo lo dice git, y solo si tiene commit.
 
+## Experimental: un agente que lee por API
+
+PODA Core lee el proyecto hablando directamente con la API de un modelo, sin ninguna CLI. Está apagado, necesita una clave de API y **se paga aparte de tus
+suscripciones**. Cómo se enciende y qué límites tiene: `poda-core.md`.
+
 ## Si algo falla
 
 - **Un informe muy largo:** el orquestador lo recibe por partes y cada una le dice cuáles no ha pedido todavía. Si concluye antes de tiempo, dile que lea las que faltan en ese mismo turno. El registro completo queda siempre en el archivo del agente.

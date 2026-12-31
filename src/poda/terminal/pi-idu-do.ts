@@ -20,6 +20,7 @@ import { filePodaDelegationLedger } from "./delegations.js";
 import { filePodaReadSizes } from "./read-sizes.js";
 import { takeUserInbox } from "./user-inbox.js";
 import { filePodaTaskStore } from "./task-recovery.js";
+import { podaCorePort } from "../core/index.js";
 
 export const PODA_INVENTORY_ENTRY = "poda-inventory";
 export const PODA_VIOLATION_ENTRY = "poda-violation";
@@ -1043,8 +1044,9 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 	delete env.PODA_DO_TASK_ID;
 	const expectedPrompt = env.PODA_PROMPT_SHA256 ?? "";
 	const resumed = env.PODA_RESUMED === "1";
+	const taskStore = filePodaTaskStore(env.PODA_DO_CWD || process.cwd());
 	const options: DelegateToolOptions = {
-		port,
+		port: podaCorePort(port, taskId ? () => taskStore.getTask(taskId) : undefined),
 		workingDir: env.PODA_DO_CWD || process.cwd(),
 		clean: env.PODA_DO_CLEAN !== "0",
 		parent: `poda-terminal:${env.PODA_TERMINAL_ID ?? "unknown"}:${env.PODA_TURN_ID ?? "unknown"}`,
@@ -1070,7 +1072,7 @@ export default function podaIduDoExtension(pi: PiApi, _context?: unknown, port: 
 		sources,
 		manos,
 		...(taskId ? { taskId } : {}),
-		taskStore: filePodaTaskStore(env.PODA_DO_CWD || process.cwd()),
+		taskStore,
 		...(inbox ? { inbox } : {}),
 	};
 	const doDescription = podaDoTool({ workingDir: options.workingDir }).description;

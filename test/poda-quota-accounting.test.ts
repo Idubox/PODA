@@ -93,6 +93,14 @@ test("groups: two models of one group share its quota: one notice, and neither i
 	assert.match(out, /work-1: cuota agotada \(week\)\. Sin alternativa compatible en otro grupo de cuota\./);
 });
 
+test("groups: an agent of PODA Core, paid by API, is never the alternative to a CLI that ran out", async (t) => {
+	const reader = { ...agent("explore-1", "claude", "claude-opus-5-5"), canWrite: false };
+	const byApi = { ...agent("core.lectura", "poda-core", "simulado/modelo-a", null), canWrite: false };
+	const out = await advice(t, { agents: [reader, byApi], read: () => plan("claude", 0, 0) });
+	assert.match(out, /explore-1: cuota agotada \(\w+\)\. Sin alternativa compatible/);
+	assert.match(await advice(t, { agents: [reader, { ...byApi, slot: "explore-2", harness: "otra" }], read: (account) => (account === "claude" ? plan("claude", 0, 0) : null) }), /Alternativa compatible: explore-2/, "any other one is");
+});
+
 test("groups: an unknown model, no reading and a reading that no longer holds are unknown, never exhausted", async (t) => {
 	const unknown = agent("work-4", "antigravity", "modelo-nuevo");
 	const out = await advice(t, { agents: [unknown, GEMINI], read: () => agy({ week: left(0) }, { week: left(0) }) });
