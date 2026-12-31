@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import type { ArmarioRecord } from "./armario.js";
 import { readPodaReadSizes, summarizeReadSizes, type PodaReadSize } from "./read-sizes.js";
 import { outcomeOf, type PodaAuditSeverity, type PodaAuditVerdict, type PodaDelegationLabel, type PodaDelegationRecord, type PodaRunOutcome, type PodaShadowChoice } from "./delegations.js";
+import { fileKey } from "./file-key.js";
 import { accountWork } from "./token-accounting.js";
 
 export { readPodaDelegations } from "./delegations.js";
@@ -559,12 +560,12 @@ export function unownedProblems(records: readonly PodaDelegationRecord[]): { rea
 export function reviewedRuns(history: readonly PodaDelegationRecord[], parent: string | null | undefined, startedMs: number, shown: readonly string[]): string[] {
 	const screen = screenOf(parent);
 	if (!screen || shown.length === 0) return [];
-	const files = new Set(shown.map(pathKey));
+	const files = new Set(shown.map(normFile));
 	return history.flatMap((record) => {
 		const at = Date.parse(record.at);
 		if (record.kind !== "run" || !record.runId || record.wrote !== true || !record.changed?.length || screenOf(record.parent) !== screen) return [];
 		if (!(at <= startedMs && startedMs - at <= AUDIT_LINK_MS) || !["finished", "incomplete"].includes(outcomeOf(record))) return [];
-		return record.changed.every((path) => files.has(pathKey(path))) ? [record.runId] : [];
+		return record.changed.every((path) => files.has(normFile(path))) ? [record.runId] : [];
 	});
 }
 
@@ -574,6 +575,8 @@ export const judgedByAudit = (record: PodaDelegationRecord): string[] => [...(re
 export interface EvidenceStageOptions {
 	/** Content hashes now, by project-relative path, to tell whether evidence is still current. */
 	readonly currentHashes?: Readonly<Record<string, string>>;
+	/** The project those hashes belong to: they say nothing of records of another project. */
+	readonly project?: string;
 	/** Task events, for test events with scope and revision saved by `idu_do`. */
 	readonly events?: readonly { readonly type: string; readonly at: string; readonly data: Readonly<Record<string, unknown>> }[];
 }
@@ -603,7 +606,7 @@ export const TEST_SCRIPT_RE = /(?:^|[:_.-])tests?(?:$|[:_.-])/i;
 export const isTestName = (name: unknown): name is string => typeof name === "string" && TEST_SCRIPT_RE.test(name);
 const testMissing = (all: readonly string[], covered: ReadonlySet<string>): string[] => all.filter((file) => !covered.has(file));
 /** Files named in a test scope or evidence list, normalized for comparison. */
-export const normFile = (path: string): string => pathKey(path.trim().replace(/\\/g, "/"));
+export const normFile = (path: string): string => fileKey(path);
 
 export function hashOf(map: Readonly<Record<string, string>> | undefined, file: string): string | undefined {
 	if (!map) return undefined;
@@ -644,7 +647,7 @@ export interface TestCheck {
 }
 
 /** The one reader of test evidence: both direct ledger records and task test events, passed and failed. */
-export function testChecksOf(records: readonly PodaDelegationRecord[], events: EvidenceStageOptions["events"] = []): TestCheck[] {
+export function testChecksOf(records: readonly PodaDelegationRecord[], events: EvidenceStageOptions["events"] = [], project?: string): TestCheck[] {
 	const checks: TestCheck[] = [];
 	for (const record of records) {
 		if (record.kind !== "direct" || record.direct !== "test" || typeof record.ok !== "boolean" || !isTestName(record.testName)) continue;
@@ -655,7 +658,7 @@ export function testChecksOf(records: readonly PodaDelegationRecord[], events: E
 		const result = (event.data?.result ?? {}) as Record<string, unknown>;
 		if (typeof result.ok !== "boolean" || !isTestName(result.name)) continue;
 		const at = typeof result.at === "string" ? result.at : event.at;
-		checks.push({ at, ok: result.ok, name: result.name, scope: parseScopeFiles(Array.isArray(result.files) && result.files.length > 0 ? result.files : result.scope, result.name), revision: (result.revision ?? result.hashes) as Readonly<Record<string, string>> | undefined });
+		checks.push({ at, ok: result.ok, name: result.name, scope: parseScopeFiles(Array.isArray(result.files) && result.files.length > 0 ? result.files : result.scope, result.name), revision: (result.revision ?? result.hashes) as Readonly<Record<string, string>> | undefined, ...(project ? { project } : {}) });
 	}
 	return checks.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 }
@@ -723,6 +726,9 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 	const corrected = new Set([...correctedRuns(history)].map((record) => record.runId));
 	/** Records before `project` existed do not say it: only two that do can be told apart. */
 	const sameProject = (a: { readonly project?: string }, b: { readonly project?: string } | undefined): boolean => !a.project || !b?.project || a.project === b.project;
+	/** `currentHashes` are of one project: they only speak of records of that project or of those that do not say which one. */
+	const appliesNow = (...records: readonly ({ readonly project?: string } | undefined)[]): boolean =>
+		!options.project || records.every((record) => !record?.project || record.project === options.project);
 	const lateChange = (file: string, atMs: number, own?: PodaDelegationRecord): PodaDelegationRecord | null => {
 		const want = normFile(file);
 		for (const record of history) {
@@ -737,11 +743,12 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 		}
 		return null;
 	};
-	const current = (file: string, atMs: number, hashes: Readonly<Record<string, string>> | undefined, own?: PodaDelegationRecord): { readonly ok: boolean; readonly expired: boolean } => {
+	const current = (file: string, atMs: number, hashes: Readonly<Record<string, string>> | undefined, own?: PodaDelegationRecord, source?: { readonly project?: string }): { readonly ok: boolean; readonly expired: boolean } => {
 		const stored = hashOf(hashes, file);
-		const now = options.currentHashes ? hashOf(options.currentHashes, file) : undefined;
+		const nowMap = options.currentHashes && appliesNow(own, source) ? options.currentHashes : undefined;
+		const now = nowMap ? hashOf(nowMap, file) : undefined;
 		if (stored !== undefined) {
-			if (options.currentHashes && now !== stored) return { ok: false, expired: true };
+			if (nowMap && now !== stored) return { ok: false, expired: true };
 			if (lateChange(file, atMs, own)) return { ok: false, expired: true };
 			return { ok: true, expired: false };
 		}
@@ -749,7 +756,8 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 		if (lateChange(file, atMs, own)) return { ok: false, expired: true };
 		return { ok: true, expired: false };
 	};
-	const allTests = testChecksOf(history, options.events);
+	// The events are of a task of this project: what they say of a file is not said of the one of another.
+	const allTests = testChecksOf(history, options.events, options.project);
 	const out = new Map<string, RunStageInfo>();
 	for (const run of runs) {
 		const runId = run.runId;
@@ -784,7 +792,7 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 				const fail = activeFailures[index]!;
 				// `test:unit` says nothing of what failed in `test:e2e`.
 				if (fail.name !== test.name || !testScopeIncludes(scope, fail.scope)) continue;
-				const read = { left: run.fileHashes, current: options.currentHashes };
+				const read = { left: run.fileHashes, current: appliesNow(run, test) ? options.currentHashes : undefined };
 				// An unintelligible failure scope is as broad as the whole project.
 				const failScope = fail.scope.includes(UNKNOWN_SCOPE) ? [] : fail.scope;
 				// What failed on the whole project failed with these files as they were: the one that passes has to have seen them too.
@@ -801,7 +809,8 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 			for (const file of test.scope.length === 0 || test.scope.includes(UNKNOWN_SCOPE) ? changed : changed.filter((one) => test.scope.includes(one))) {
 				const testHash = hashOf(test.revision, file);
 				if (testHash === undefined || testHash === "unknown") continue;
-				const now = options.currentHashes ? hashOf(options.currentHashes, file) : undefined;
+				const nowMap = options.currentHashes && appliesNow(run, test) ? options.currentHashes : undefined;
+				const now = nowMap ? hashOf(nowMap, file) : undefined;
 				if (now !== undefined && now !== "unknown") {
 					if (testHash !== now) return false;
 					continue;
@@ -830,10 +839,10 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 				const testHash = hashOf(test.revision, file);
 				// Without the run's own fingerprint the test can prove the file is tested, never that it verified this run's content.
 				// Nor with one that is the same and does not tell two contents apart.
-				if (left === undefined || (left === testHash && !testHashProves(testHash, left))) return { file, ...current(file, Date.parse(test.at), test.revision, run), unproved: true };
+				if (left === undefined || (left === testHash && !testHashProves(testHash, left))) return { file, ...current(file, Date.parse(test.at), test.revision, run, test), unproved: true };
 				if (!testHashProves(testHash, left)) return { file, ok: false, expired: true, unproved: false };
 				// It ran on another content than the one this run left: it proves that one.
-				return left !== testHash ? { file, ok: false, expired: true, unproved: false } : { file, ...current(file, Date.parse(test.at), test.revision, run), unproved: false };
+				return left !== testHash ? { file, ok: false, expired: true, unproved: false } : { file, ...current(file, Date.parse(test.at), test.revision, run, test), unproved: false };
 			});
 			const bad = checked.filter((item) => !item.ok);
 			if (checked.length > 0 && bad.length === checked.length) continue;
@@ -886,7 +895,7 @@ export function runStages(history: readonly PodaDelegationRecord[], options: Evi
 				// It read another content than the one this run left: it proves that one, not this run.
 				return left !== undefined && hashOf(read, file) !== undefined && left !== hashOf(read, file)
 					? { file, ok: false, expired: true }
-					: { file, ...current(file, since, read, run) };
+					: { file, ...current(file, since, read, run, audit) };
 			});
 			auditGroups += 1;
 			for (const item of checked) {
@@ -1735,6 +1744,8 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 	const repeats = held.filter((record) => record.labels.includes("repeat")).length;
 	const recalls = held.filter((record) => record.labels.includes("recall")).length;
 	const audits = lately.filter((record) => isConclusiveAudit(record) && (record.audited || record.attributed || record.unattributed || record.orchestrator));
+	const auditsWithEvidence = audits.filter((record) => record.evidence !== undefined).length;
+	const auditsWithoutEvidence = audits.length - auditsWithEvidence;
 	const unowned = unownedProblems(audits);
 	const fromOrchestrator = unowned.orchestrator;
 	// Several audits of the same work count the most any one of them found, as for each agent.
@@ -1752,6 +1763,7 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 		`· ${count("rerouted")} pasaron a otro agente porque el elegido no tenía cuota o estaba bloqueado.`,
 		`· ${count("overconsumed")} gastaron ${OVERCONSUMED_RATIO} veces o más de lo usual en su rol (pellizco): se anota, no cuenta contra el agente.`,
 		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found + unattributedFound + fromOrchestrator} problemas${unattributedFound ? `, ${unattributedFound} sin atribuir` : ""}${fromOrchestrator ? `, ${fromOrchestrator} del orquestador` : ""}; ${verified} trabajos quedaron verificados.`,
+		...(audits.length ? [`· ${auditsWithEvidence} auditorías con evidencia registrada y ${auditsWithoutEvidence} anteriores sin ella: las segundas no pueden verificarse a posteriori.`] : []),
 		...(unproven.length ? [`· ${unproven.length} auditorías no prueban nada: ${unproven.length - notStartedAudits} bloqueadas, inconclusas o parciales y ${notStartedAudits} que no se lanzaron porque PODA no podía darles los cambios.`] : []),
 		`· ${corrections.size} veces dijiste que el resultado de un turno estaba mal; ${blamed} se pudieron atribuir a un agente.`,
 	];
