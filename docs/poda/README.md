@@ -11,6 +11,7 @@ Para usar PODA en un proyecto: `guia-de-uso.md`. Para seguir su desarrollo: `cie
 | [pending-work.md](pending-work.md) | Lo que queda por hacer |
 | [estabilizacion-2.6.0.md](estabilizacion-2.6.0.md) | Qué se corrigió para la 2.6.0, con qué prueba y qué límites quedan |
 | [pruebas-reales-2.6.0.md](pruebas-reales-2.6.0.md) | Qué se comprobó con la candidata en marcha y qué falta |
+| [guia-pruebas-manuales-2.6.0.md](guia-pruebas-manuales-2.6.0.md) | Guía única de pruebas manuales de la candidata 2.6.0, paso a paso y con PowerShell |
 | [estabilizacion-2.6.0-issues.md](estabilizacion-2.6.0-issues.md) | Lo mismo, resumido por issue |
 | [comparator.md](comparator.md) | ¿Directo, delegar o abstenerse? Cómo se usa el comparador, qué dice y qué aísla cada CLI |
 | [continuity.md](continuity.md) | Seguir un trabajo cambiando de CLI: qué se recuerda, prueba real y límites |

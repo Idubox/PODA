@@ -2,6 +2,8 @@
 
 Candidata: `54b0f96`, rama `test/874-puertos-del-broker`. Sesión del 2026-12-31, en Windows, con cuentas reales. Refs #874.
 
+Las pruebas manuales que faltan están paso a paso en [guia-pruebas-manuales-2.6.0.md](guia-pruebas-manuales-2.6.0.md).
+
 ## Qué código se estaba ejecutando
 
 Comprobado antes de atribuir nada a la candidata.
@@ -30,6 +32,8 @@ No comprobado: que los dos ejecutables del sandbox salgan de esa revisión. Solo
 - **En Windows, una auditoría dispone de unos 20.000 caracteres para los cambios.** En la prueba, al superar ese espacio con varios archivos, PODA no arrancó la auditoría y propuso cómo repartirlos.
 
 ## Qué falta
+
+Están en [guia-pruebas-manuales-2.6.0.md](guia-pruebas-manuales-2.6.0.md), con preparación y mensajes exactos:
 
 - Un trabajo real, con un auditor real, hasta «verificado».
 - Un relevo real entre dos CLI, con una referencia como «la segunda».
