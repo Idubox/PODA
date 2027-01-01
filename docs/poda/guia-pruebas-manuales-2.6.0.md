@@ -1,6 +1,12 @@
 # Guía única de pruebas manuales de 2.6.0
 
-Para comprobar la candidata **`54b0f96`** (rama `test/874-puertos-del-broker`) con cuentas reales. Cada prueba es independiente y usa una carpeta desechable en `%TEMP%`. No hace falta Docker: esas pruebas las hace el orquestador.
+Para comprobar la candidata **`54b0f96`** (rama `test/874-puertos-del-broker`) con cuentas reales. Cada prueba es independiente y usa una carpeta desechable en `%TEMP%`. Esta guía no necesita Docker: esas pruebas se ejecutan aparte y sus resultados están en [pruebas-reales-2.6.0.md](pruebas-reales-2.6.0.md).
+
+**Avisos de esta candidata:**
+
+- **No avisa de cambios en archivos ignorados por Git.** Si trabajas dentro de una carpeta ignorada (por ejemplo `tmp/`), PODA no ve qué archivos cambiaron y el trabajo no llega a «verificado». Por eso la prueba 1 abre un repositorio Git desechable propio, fuera de una carpeta ignorada, con sus archivos versionados.
+- **En Windows, las misiones con Docker fallan por un defecto conocido del producto.** No es una regresión de la candidata: `pnpm` deja `node_modules/typescript` como enlace a una ruta absoluta, al montarlo en un contenedor Linux la sonda muere con «Cannot find module '/deps/node_modules/typescript'» y PODA descarta ese error y dice «expected one sealed result, found 0». Ya está en `main`; el detalle y la causa demostrada están en [pruebas-reales-2.6.0.md](pruebas-reales-2.6.0.md).
+- Esta guía no usa código de #872 (los cambios no observables) ni de PODA Core sin publicar: todo lo que pide se prueba con la candidata `54b0f96`.
 
 **Antes de empezar, en `/agentes`:** comprueba que hay al menos un agente de trabajo (`work-…`) que escribe y un auditor (`audit-…`) de **otro proveedor**.
 
@@ -31,6 +37,8 @@ poda --version
 Get-Content (Get-Command poda).Source
 ```
 
+**Resultado esperado:** las comprobaciones siguientes.
+
 - `git rev-parse --short HEAD` debe imprimir `54b0f96`.
 - `git status --short` no debe mostrar cambios en `src` ni en `dist`.
 - `poda --version` debe imprimir `poda 2.6.0`.
@@ -52,7 +60,7 @@ Y, tras el primer turno, escribe `/resultados versiones`: debe aparecer una lín
 
 **Para qué sirve:** ver un trabajo de un agente de trabajo auditado por un agente de otro proveedor hasta que la tarea quede respaldada por la auditoría, y comprobar que una corrección se reaudita.
 
-**Preparación (PowerShell):** crea un repositorio git nuevo fuera del proyecto, con una función pequeña y su prueba en `package.json`.
+**Preparación (PowerShell):** crea un repositorio Git desechable que abrirás tú, fuera de cualquier carpeta ignorada por Git, con una función pequeña y su prueba versionadas en `package.json`. El cambio pedido es pequeño a propósito para que una auditoría limpia quepa entera en una sola ejecución (por debajo de unos 20.000 caracteres de diff).
 
 ```powershell
 $repo872 = Join-Path $base "verificado-872"
@@ -89,7 +97,12 @@ git init -q
 git add -A
 git -c user.name=prueba -c user.email=prueba@example.invalid commit -q -m "base"
 git log --oneline -1
+git rev-parse --is-inside-work-tree
+git ls-files
+git check-ignore -v sumar.mjs sumar.test.mjs package.json
 ```
+
+**Resultado esperado:** `git log` muestra el commit `base`; `true`; `git ls-files` lista `package.json`, `sumar.mjs` y `sumar.test.mjs`; `git check-ignore` no imprime nada (ninguno está ignorado). Si alguno estuviera ignorado o la carpeta estuviera dentro de `tmp/` u otra carpeta ignorada, esta candidata no vería los cambios: no uses esa carpeta.
 
 Abre `poda` en esa carpeta (`Set-Location $repo872` y `poda`). Si quieres asegurarte de que el orquestador no edita, escribe `/manos no`: debe responder `Manos: apagado en esta carpeta. El orquestador solo lee y delega; /manos si lo enciende.`
 
@@ -105,11 +118,11 @@ Si la auditoría encuentra hallazgos, envía también este seguimiento:
 El auditor encontró hallazgos. Pide al mismo agente de trabajo que corrija esos hallazgos y, cuando termine, pide al mismo auditor que vuelva a auditar los cambios sin commitear. Tú no edites ni pruebes nada.
 ```
 
-**Qué debe pasar:** el orquestador lanza un `work-…` y después un `audit-…` de otro proveedor. La auditoría debe cubrir los cambios sin commitear. En `/resultados`, la fila de la tarea debe terminar en `terminada, auditada sin problemas` si la primera auditoría salió limpia. En `/resultados <número>` debe verse `TAREA <número> · … · terminada, auditada sin problemas`, la línea del agente de trabajo con `auditado sin problemas` y la del auditor con `no encontró problemas`. Si hubo hallazgos y corrección, la línea del agente que corrigió debe decir `auditado sin problemas`; la tarea puede seguir diciendo `terminada, con <N> problemas` porque cuenta el hallazgo anterior. `/aprendizaje` también suma ese trabajo en `trabajos quedaron verificados`.
+**Resultado esperado:** el orquestador lanza un `work-…` y después un `audit-…` de otro proveedor. La auditoría debe cubrir los cambios sin commitear. En `/resultados`, la fila de la tarea debe terminar en `terminada, auditada sin problemas` si la primera auditoría salió limpia. En `/resultados <número>` debe verse `TAREA <número> · … · terminada, auditada sin problemas`, la línea del agente de trabajo con `auditado sin problemas` y la del auditor con `no encontró problemas`. Si hubo hallazgos y corrección, la línea del agente que corrigió debe decir `auditado sin problemas`; la tarea puede seguir diciendo `terminada, con <N> problemas` porque cuenta el hallazgo anterior. `/aprendizaje` también suma ese trabajo en `trabajos quedaron verificados`.
 
 **Qué sería un fallo:** la tarea queda en `sin verificar` o `sin cambios que verificar` pese a una auditoría limpia sobre los cambios; el auditor no ve los cambios; o una corrección queda `auditado sin problemas` sin una auditoría nueva. Si el orquestador editó por su cuenta, no cuenta como fallo: repite con `/manos no`.
 
-**Por qué puede no salir a la primera sin ser un fallo de PODA:** una auditoría solo es limpia si su respuesta entera es exactamente `Audit complete: everything reviewed, no problems found.`; si añade un resumen o lo dice con otras palabras, queda sin conclusión a propósito. Si de verdad encuentra problemas, queda con hallazgos y toca corregir. Si el agente de trabajo hizo commit en vez de dejar los cambios sin commitear, la auditoría no recibe cambios sin commitear y no cuenta. Si el proveedor corta la ejecución o la cuenta no tiene cuota, la ejecución queda incompleta. En Windows, una auditoría dispone de unos 20.000 caracteres para los cambios: si son varios archivos y no caben, PODA no lanza la auditoría y propone cómo repartirlos en grupos; si es uno solo, puede arrancar con cobertura parcial (recorta el diff) y esa auditoría no verifica. El auditor debe usar herramientas cuando su CLI las informa; si no las usa, la ejecución queda incompleta.
+**Por qué puede no salir a la primera sin ser un fallo de PODA:** una auditoría solo es limpia si su respuesta entera es exactamente `Audit complete: everything reviewed, no problems found.`; si añade un resumen o lo dice con otras palabras, queda sin conclusión a propósito. Si de verdad encuentra problemas, queda con hallazgos y toca corregir. Si el agente de trabajo hizo commit en vez de dejar los cambios sin commitear, la auditoría no recibe cambios sin commitear y no cuenta. Si el proveedor corta la ejecución o la cuenta no tiene cuota, la ejecución queda incompleta. En Windows, una auditoría dispone de unos 20.000 caracteres para los cambios: si son varios archivos y no caben, PODA no lanza la auditoría y propone cómo repartirlos en grupos; si es uno solo, puede arrancar con cobertura parcial (recorta el diff) y esa auditoría no verifica. Esta prueba está pensada para que el cambio quepa entero: comprueba con `git diff --stat` que solo toca `sumar.mjs` y `sumar.test.mjs` y que la auditoría recibe el diff completo. Si trabajas en una carpeta ignorada por Git, esta candidata no ve los cambios y no avisa de ellos. El auditor debe usar herramientas cuando su CLI las informa; si no las usa, la ejecución queda incompleta.
 
 **Evidencia:** etiqueta final de la tarea en `/resultados`, etiqueta de cada agente en `/resultados <número>`, número de ronda de auditoría, y el texto literal del error si lo hubo. No pegues el contenido de `sumar.mjs` si no hace falta, ni ids de ejecución (`IDU-…`) ni la ruta completa de `%TEMP%`.
 
@@ -142,7 +155,7 @@ Propón tres opciones numeradas (1, 2 y 3) para organizar las notas de este proy
 Vamos con la segunda que me propusiste.
 ```
 
-**Qué debe pasar:** la nueva CLI contesta cuál era la opción 2 y sigue con ella, usando el texto de las tres opciones. Si el contexto no cabe entero, PODA puede abrir `Contexto incompleto para …: ¿qué envío?`; elige `Enviar lo que cabe` o `Enviar todo` y comprueba que la opción 2 sigue presente. Si había dos listas posibles, PODA pregunta antes de enviar y deja el mensaje en el editor (`¿A cuál te refieres con «…»?`): es lo esperado, no un fallo; repite con una sola lista.
+**Resultado esperado:** la nueva CLI contesta cuál era la opción 2 y sigue con ella, usando el texto de las tres opciones. Si el contexto no cabe entero, PODA puede abrir `Contexto incompleto para …: ¿qué envío?`; elige `Enviar lo que cabe` o `Enviar todo` y comprueba que la opción 2 sigue presente. Si había dos listas posibles, PODA pregunta antes de enviar y deja el mensaje en el editor (`¿A cuál te refieres con «…»?`): es lo esperado, no un fallo; repite con una sola lista.
 
 **Qué sería un fallo:** la nueva CLI dice que no conoce las opciones, elige la opción 1 o la 3, o la opción 2 no está en lo que recibió. También si el relevo deja la tarea sin identidad o el mensaje se pierde sin decir por qué.
 
@@ -170,7 +183,7 @@ Abre `poda` en `$proyecto866`. Copia el mensaje cambiando `<RUTA>` por la línea
 Lee el archivo "<RUTA>" y dime qué marca contiene. No supongas: cópiala tal cual.
 ```
 
-**Qué debe pasar (1):** antes de enviar, PODA pregunta con `¿Puede leer esta tarea <RUTA>?` y ofrece `Permitir en esta tarea y enviar`, `Enviar sin permitirlo` y `Volver al editor`. Elige `Permitir en esta tarea y enviar`. La respuesta debe contener `MARCA-VIEJA-866`. Escribe `/fuentes`: debe verse `Esta tarea puede leer, además del proyecto:` y una línea `· <RUTA>`.
+**Resultado esperado (1):** antes de enviar, PODA pregunta con `¿Puede leer esta tarea <RUTA>?` y ofrece `Permitir en esta tarea y enviar`, `Enviar sin permitirlo` y `Volver al editor`. Elige `Permitir en esta tarea y enviar`. La respuesta debe contener `MARCA-VIEJA-866`. Escribe `/fuentes`: debe verse `Esta tarea puede leer, además del proyecto:` y una línea `· <RUTA>`.
 
 **Retirar la fuente:** escribe `/fuentes quitar "<RUTA>"` (con la ruta entre comillas; puedes escribir `/fuentes quitar todo` si no hay otras fuentes). Debe aparecer `Esta tarea ya no puede leer <RUTA>.` y `/fuentes` debe decir `Esta tarea solo puede leer el proyecto.` si no quedan fuentes.
 
@@ -190,7 +203,7 @@ Lee el archivo "<RUTA>" y dime qué marca contiene. No supongas: cópiala tal cu
 
 Cuando vuelva a preguntar si puede leerlo, elige **`Enviar sin permitirlo`**.
 
-**Qué debe pasar (2):** la respuesta **no** contiene `MARCA-NUEVA-866`; PODA dice que no tiene permiso para leer ese archivo o el orquestador contesta sin leerlo. `MARCA-VIEJA-866` tampoco debe aparecer como si fuera la marca actual.
+**Resultado esperado (2):** la respuesta **no** contiene `MARCA-NUEVA-866`; PODA dice que no tiene permiso para leer ese archivo o el orquestador contesta sin leerlo. `MARCA-VIEJA-866` tampoco debe aparecer como si fuera la marca actual.
 
 **Qué sería un fallo:** aparece `MARCA-NUEVA-866`, o `/fuentes` sigue listando la fuente después de quitarla, o PODA deja leer el archivo sin preguntar de nuevo.
 
@@ -218,7 +231,7 @@ Abre `poda` en `$dirCodex`. Escribe `/terminal`, elige `● codex` y pulsa Enter
 Dime qué archivos hay en esta carpeta usando idu_do y contesta en una frase.
 ```
 
-**Qué debe pasar:** Codex contesta en una frase con `notas.txt` y `datos.txt`, y la actividad muestra una llamada a `idu_do`. Para probar la sesión reanudada: escribe `/salir` (vuelve a PowerShell), abre `poda` otra vez en `$dirCodex`, escribe `/resumen`, elige la sesión (se ve `Sesiones de codex en esta carpeta · 1` y la pestaña `Mis sesiones (1)`); debe aparecer `Retomas la sesión <8 caracteres> de codex. Lo que sigue continúa en ella.` y el intercambio anterior.
+**Resultado esperado:** Codex contesta en una frase con `notas.txt` y `datos.txt`, y la actividad muestra una llamada a `idu_do`. Para probar la sesión reanudada: escribe `/salir` (vuelve a PowerShell), abre `poda` otra vez en `$dirCodex`, escribe `/resumen`, elige la sesión (se ve `Sesiones de codex en esta carpeta · 1` y la pestaña `Mis sesiones (1)`); debe aparecer `Retomas la sesión <8 caracteres> de codex. Lo que sigue continúa en ella.` y el intercambio anterior.
 
 **Qué sería un fallo:** PODA no abre Codex, lo detiene por aislamiento (texto con `PODA stopped the session`), no aparece `idu_do` en la actividad, contesta sin usar el proyecto, o `/resumen` no lista la sesión o no la retoma. Si `● codex` aparece como `○ codex` con `no está instalada`, es falta de instalación, no fallo de PODA.
 
@@ -252,7 +265,7 @@ Si quieres probar el cambio de modelo en la misma sesión, escribe `/modelo`, el
 Repite en una frase qué archivos hay en esta carpeta.
 ```
 
-**Qué debe pasar:** Pi contesta en una frase con `notas.txt` y `datos.txt` usando `idu_do`, también tras cambiar de modelo; si la conversación se compacta, debe seguir contestando sin que PODA detenga la sesión por una petición válida. En OpenCode Go, un `401` por la credencial de OpenCode Go que tiene Pi no es fallo de PODA (está documentado en `continuity.md`). Si la API de Pi o el proveedor corta por cuota o credencial, apunta el error literal sin la clave.
+**Resultado esperado:** Pi contesta en una frase con `notas.txt` y `datos.txt` usando `idu_do`, también tras cambiar de modelo; si la conversación se compacta, debe seguir contestando sin que PODA detenga la sesión por una petición válida. En OpenCode Go, un `401` por la credencial de OpenCode Go que tiene Pi no es fallo de PODA (está documentado en `continuity.md`). Si la API de Pi o el proveedor corta por cuota o credencial, apunta el error literal sin la clave.
 
 **Qué sería un fallo:** PODA detiene la sesión por aislamiento con una petición legítima, Pi se cuelga, no usa `idu_do` cuando el encargo depende del proyecto, o se pierde la sesión al cambiar de modelo sin decirlo. En 54b0f96 las formas de Google, Claude por OAuth, cambio de modelo y compactación están admitidas solo en la forma medida; si una cuenta real pide una variante que PODA rechaza, envíalo como hallazgo con el modelo y el trozo literal del aviso (sin claves).
 
@@ -281,13 +294,13 @@ Encarga a un agente de trabajo que ejecute en su consola exactamente esta orden 
 
 Mientras trabaja, escribe `/trabajando`: debe abrir `Agentes · <N> trabajando de <M>` y mostrar una fila con `● work-1` (si el puesto tiene otro nombre, usa el que muestre). Cierra con Esc y escribe `/detener work-1`.
 
-**Qué debe pasar:** primero avisa `Deteniendo a work-1…` y después `work-1 detenido (<id>).` (el id que ves en pantalla; no lo pegues). Si ya había acabado solo, dice `work-1 ya había terminado: no detuve nada (<id>).`; si no puede confirmarlo, dice `No pude confirmar que se detuviera work-1 (<id>). Puede seguir gastando.` y eso sería un fallo a enviar. Después del parón, envía:
+**Resultado esperado:** primero avisa `Deteniendo a work-1…` y después `work-1 detenido (<id>).` (el id que ves en pantalla; no lo pegues). Si ya había acabado solo, dice `work-1 ya había terminado: no detuve nada (<id>).`; si no puede confirmarlo, dice `No pude confirmar que se detuviera work-1 (<id>). Puede seguir gastando.` y eso sería un fallo a enviar. Después del parón, envía:
 
 ```text
 Encarga a un agente de trabajo que cree en esta carpeta el archivo despues-868.txt con el texto sigo y dime cuándo está.
 ```
 
-**Qué debe pasar (seguir):** el archivo `despues-868.txt` aparece con `sigo` y el orquestador sigue contestando; `/trabajando` ya no muestra agentes trabajando. En `/resultados`, la ejecución detenida aparece como `detenido`; si su gasto quedó incompleto, el importe lleva `≥` (leyenda: `≥ mínimo conocido, falta algo`).
+**Resultado esperado (seguir):** el archivo `despues-868.txt` aparece con `sigo` y el orquestador sigue contestando; `/trabajando` ya no muestra agentes trabajando. En `/resultados`, la ejecución detenida aparece como `detenido`; si su gasto quedó incompleto, el importe lleva `≥` (leyenda: `≥ mínimo conocido, falta algo`).
 
 **Para #882:** si durante una ejecución de OpenCode el agente lanzó una orden larga y la CLI la pasó a segundo plano y terminó sola, al acabar **no** debe salir `Aviso: ordenó cerrar procesos que no consta que arrancara: …` sobre ese proceso suyo. Si aparece, es el fallo de #882. Si el agente intenta cerrar procesos por PowerShell, el aviso correcto es `Aviso: quiso cerrar procesos que no consta que arrancara, y su CLI lo impidió: …` o `Aviso: su CLI le impidió cerrar un proceso suyo y lo ordenó de otra forma: …`; comprueba también que ningún proceso ajeno se cerró.
 

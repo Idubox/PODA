@@ -8,6 +8,10 @@ Toda delegación que arranca gasta una de las 12 plazas del turno, tarde lo que 
 
 En el registro local, alrededor de una de cada cinco vueltas con agentes llega a 12, y esas vueltas se llevan cerca de la mitad de las delegaciones. El trabajo ronda la mitad de las ejecuciones, la auditoría algo menos de una cuarta parte, y explorar, consultar y otras funciones el resto. De las auditorías que señalan problemas, unas dos terceras partes tienen después un trabajo en la misma pantalla; en un tercio de los casos ese trabajo es justo el siguiente paso. Y de esas correcciones, cerca de dos terceras partes vuelven a tener otra auditoría después.
 
+## Medido en un turno real (31 de diciembre)
+
+En un turno se usaron **12 de 12 encargos**. Una auditoría de **116.832 caracteres** no cabe en una sola delegación, cuyo límite es **20.044**; partirla en grupos gastaría **4 o más** encargos. Además, **dos correcciones quedaron sin auditar** por falta de encargos. Sigue siendo una propuesta: **no se ha cambiado ningún límite**.
+
 ## Etapa 1 · Reserva de plaza para la auditoría
 
 El total del turno sigue siendo 12. Al arrancar un trabajo que escribe, PODA aparta una plaza para la auditoría de ese trabajo. Otro agente que escriba no puede ocupar las apartadas; el orquestador sí puede liberarlas de forma explícita y la liberación queda anotada en el registro. Las auditorías pueden usar su plaza reservada o cualquier plaza libre. Si nunca se libera, la plaza se queda esperando a la auditoría y se ve en la pantalla y en `/resultados`.
