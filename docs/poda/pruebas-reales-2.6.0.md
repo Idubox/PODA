@@ -29,7 +29,7 @@ Comprobado antes de atribuir nada a la candidata.
 
 ### Límites encontrados
 
-- **Un trabajo hecho en una copia dentro de `tmp/` no llega a «verificado».** Git ignora esa carpeta y PODA no ve qué archivos cambiaron. Esta candidata **no avisa de cambios en archivos ignorados por Git**. No da nada por bueno sin serlo, pero tampoco reconoce el trabajo.
+- **Un trabajo hecho en una copia dentro de `tmp/` no llega a «verificado».** Git ignora esa carpeta y PODA no ve qué archivos cambiaron. Esta candidata **no avisa de cambios en archivos ignorados por Git**, así que tampoco reconoce el trabajo.
 - **En Windows, una auditoría dispone de unos 20.000 caracteres para los cambios.** En la prueba, al superar ese espacio con varios archivos, PODA no arrancó la auditoría y propuso cómo repartirlos.
 
 ### Pruebas con Docker
@@ -79,11 +79,23 @@ Es un defecto del producto, no solo de las pruebas, y ya está en `main` (`c0c09
 
 Docker antes y después: mismas imágenes y volúmenes. Una prueba cortada a la mitad deja contenedores y redes `poda-p07-5-*` sin recoger.
 
+### Prueba real de la guía · paso 1
+
+Lo ejecutó y comunicó el usuario con la candidata `54b0f96`:
+
+- Prueba 1 de la guía, sobre un repositorio Git desechable independiente, fuera de PODA, con 3 archivos versionados, una prueba inicial correcta, estado Git limpio y manos apagadas.
+- Orquestador: Claude Sonnet 5.6. Implementación: `work-3`, OpenCode, DeepSeek V4.1 Flash 1214 vía Vercel. Auditor: `audit-1`, Codex GPT-6.3 Astra.
+- Resultado: cambio en dos archivos, dos pruebas correctas según el trabajador y auditoría independiente sin hallazgos.
+- `/resultados`: «terminada, auditada sin problemas». `/aprendizaje`: 1 trabajo verificado; `work-3` con 1 auditada y 1 verificada.
+- Turno de 89 segundos, mínimo 0,175 $ equivalente API.
+
+Con esto **«verificado con una delegación real» queda DEMOSTRADO en el camino normal**. Siguen abiertos los cambios no observables y la verificación falsa: #872 no se cierra.
+
 ### Qué falta
 
 Están en [guia-pruebas-manuales-2.6.0.md](guia-pruebas-manuales-2.6.0.md), con preparación y mensajes exactos:
 
-- Un trabajo real, con un auditor real, hasta «verificado». **«Verificado» con una delegación real sigue sin demostrar.**
+- Los cambios no observables y la verificación falsa (#872), incluido que tras acabar el orquestador no pudo consultar el estado consolidado con `idu_do`, aunque `/resultados` y `/aprendizaje` sí lo muestran.
 - Un relevo real entre dos CLI, con una referencia como «la segunda».
 - Retirar una fuente con `/fuentes` y comprobar que ya no se lee.
 - Codex y Pi como orquestadores, y Pi con las cuentas que pide #834.
