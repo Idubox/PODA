@@ -10,10 +10,13 @@ Para usar PODA en un proyecto: `guia-de-uso.md`. Para seguir su desarrollo: `cie
 | [cierre-795.md](cierre-795.md) | Issue #795 punto por punto, pruebas, costos, plan de pruebas reales y veredicto |
 | [pending-work.md](pending-work.md) | Lo que queda por hacer |
 | [estabilizacion-2.6.0.md](estabilizacion-2.6.0.md) | Qué se corrigió para la 2.6.0, con qué prueba y qué límites quedan |
+| [pruebas-reales-2.6.0.md](pruebas-reales-2.6.0.md) | Qué se comprobó con la candidata en marcha y qué falta |
+| [guia-pruebas-manuales-2.6.0.md](guia-pruebas-manuales-2.6.0.md) | Guía única de pruebas manuales de la candidata 2.6.0, paso a paso y con PowerShell |
 | [estabilizacion-2.6.0-issues.md](estabilizacion-2.6.0-issues.md) | Lo mismo, resumido por issue |
 | [comparator.md](comparator.md) | ¿Directo, delegar o abstenerse? Cómo se usa el comparador, qué dice y qué aísla cada CLI |
 | [continuity.md](continuity.md) | Seguir un trabajo cambiando de CLI: qué se recuerda, prueba real y límites |
 | [adaptive-learning.md](adaptive-learning.md) | Aprendizaje entre agentes, auditores y condiciones para activarlo |
+| [propuesta-delegaciones.md](propuesta-delegaciones.md) | Cómo repartir las 12 delegaciones del turno: reserva, sesión reutilizada, límite dinámico y cola, primero en sombra |
 | [p08-terminal.md](p08-terminal.md) | La terminal: qué hace y cómo |
 
 ## Tiempo y costo

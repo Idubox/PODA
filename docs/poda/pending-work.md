@@ -19,6 +19,7 @@ Al día del 2026-12-25. Cada uno se aborda por separado y ninguno está empezado
 | Separar `conversation.ts` y `delegate-server.ts` | **Deuda posterior a la 2.6.0**, anotada el 2026-12-31. Entre los dos pasan de 9.000 líneas, y casi todos los PR de la serie los tocan | No se hace ahora. Antes: fijar por escrito qué parte es de cada uno (pantalla, turno, encargos, lecturas, armario, pruebas), y mover una por PR, sin cambiar lo que hace |
 | Revisión voluntaria de secretos en datos antiguos | Diseñada | Decidir si se implementa; no se ha tocado ningún dato |
 | Respuestas de un servidor MCP que habla directamente con el agente | Límite conocido | PODA no pasa por ahí: solo se evita dándole esas herramientas mediante el armario |
+| Reparto de las 12 delegaciones del turno (#863) | Propuesta escrita, sin cambiar ningún límite | Decidir si se mide primero en sombra la etapa 1 (reserva de plaza para la auditoría): [propuesta-delegaciones.md](propuesta-delegaciones.md) |
 
 ### Defectos conocidos que esperan a la siguiente versión (2026-12-29)
 
