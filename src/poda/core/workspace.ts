@@ -44,6 +44,24 @@ export interface Reading {
 	readonly evidence: readonly CoreEvidence[];
 	/** In a line, for the record. */
 	readonly note: string;
+	/** What a search did not look at, already escaped and bounded, or absent when it saw everything. */
+	readonly incomplete?: string;
+}
+
+/** Text from the project or the model shown inside a PODA line: no bracket, control or Unicode/bidi separator can imitate a warning. */
+export function boundedText(text: string, max = 240): string {
+	let out = "";
+	for (const ch of text) {
+		const code = ch.codePointAt(0)!;
+		let piece: string;
+		if (ch === "[") piece = "(";
+		else if (ch === "]") piece = ")";
+		else if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x200b || code === 0x200c || code === 0x200d || code === 0x200e || code === 0x200f || (code >= 0x2028 && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code === 0xfeff) piece = `\\u${code.toString(16).padStart(4, "0")}`;
+		else piece = ch;
+		if (out.length + piece.length > max) return max <= 1 ? "…".slice(0, max) : `${out.slice(0, max - 1)}…`;
+		out += piece;
+	}
+	return out;
 }
 
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
@@ -328,8 +346,9 @@ export class Workspace {
 		}
 		signal.throwIfAborted();
 		const unseen = [...notSeen].slice(0, 12);
-		const missing = [cut, unseen.length > 0 ? `no miré en ${unseen.join(", ")}${notSeen.size > unseen.length ? ` y ${notSeen.size - unseen.length} carpetas más` : ""}` : "", skippedFiles > 0 ? `${skippedFiles} archivos sin mirar (privados, enlaces, binarios o muy grandes)` : ""].filter(Boolean);
-		const tail = missing.length > 0 ? `\n[búsqueda incompleta: ${missing.join("; ")}]` : "";
-		return { text: `${found.length > 0 ? found.join("\n") : `Sin coincidencias en ${files} archivos.`}${tail}`, evidence, note: `${found.length} coincidencias en ${files} archivos${cut ? `, ${cut}` : ""}` };
+		const missing = [cut, unseen.length > 0 ? `no miré en ${unseen.map((path) => boundedText(path, 120)).join(", ")}${notSeen.size > unseen.length ? ` y ${notSeen.size - unseen.length} carpetas más` : ""}` : "", skippedFiles > 0 ? `${skippedFiles} archivos sin mirar (privados, enlaces, binarios o muy grandes)` : ""].filter(Boolean);
+		const incomplete = missing.length > 0 ? boundedText(missing.join("; "), 400) : undefined;
+		const tail = incomplete ? `\n[búsqueda incompleta: ${incomplete}]` : "";
+		return { text: `${found.length > 0 ? found.join("\n") : `Sin coincidencias en ${files} archivos.`}${tail}`, evidence, note: `${found.length} coincidencias en ${files} archivos${cut ? `, ${cut}` : ""}`, ...(incomplete ? { incomplete } : {}) };
 	}
 }

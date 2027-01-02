@@ -10,7 +10,9 @@
  * reads the output as that of some CLI.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { killChildTreeAsync, PodaLineBuffer } from "../terminal/process-kill.js";
@@ -76,6 +78,7 @@ function resultFrom(value: unknown, order: WorkerOrder, logPath: string): CoreRe
 	const also = Object.fromEntries(Object.entries({ answer: isText, partial: isText, unread: areTexts, refusal: isText, limit: isText, errorClass: isText, failureOrigin: isText }).filter(([name, fits]) => fits(value[name])).map(([name]) => [name, value[name]])) as Partial<CoreResult>;
 	return {
 		...also,
+		...(typeof value.canFollow === "boolean" ? { canFollow: value.canFollow } : {}),
 		runId: order.runId,
 		outcome: value.outcome as CoreOutcome,
 		text: value.text,
@@ -103,6 +106,15 @@ interface Job {
 function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun {
 	const startedAt = Date.now();
 	const path = join(order.journalDir, `${order.runId}.jsonl`);
+	const cancelFile = join(tmpdir(), `poda-core-cancel-${order.runId}-${randomUUID()}.flag`);
+	const toldOrder: WorkerOrder = { ...order, cancelFile };
+	const removeCancel = (): void => {
+		try {
+			unlinkSync(cancelFile);
+		} catch {
+			// Already gone.
+		}
+	};
 	let seen: CoreSnapshot = { lastActivityAt: startedAt, activity: [], signatures: [], account: null, reads: 0 };
 	/** Something was asked of a provider, and is still without an answer: as far as it was heard here. Its record says it better. */
 	let heard = { asked: false, waiting: false };
@@ -160,6 +172,7 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 		settled = true;
 		for (const timer of [stopTimer, limit, drain]) clearTimeout(timer);
 		for (const stream of [child?.stdin, child?.stdout, child?.stderr]) stream?.destroy();
+		removeCancel();
 		resolveDone(result);
 	};
 	/** Ends it from outside. What it had said before counts; that it could not be ended is said. */
@@ -236,7 +249,7 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 			allHeard();
 			conclude(code, signal);
 		});
-		tell({ order });
+		tell({ order: toldOrder });
 	} catch (err) {
 		notOpened(err);
 	}
@@ -245,6 +258,12 @@ function inChild(deps: CoreHostDeps, { order, keys, maxMs, news }: Job): CoreRun
 		cancel: () => {
 			if (why || given || settled) return;
 			why = "cancelled";
+			// Synchronous marker the child can observe before it publishes anything, even if it is busy preparing.
+			try {
+				writeFileSync(cancelFile, "cancel");
+			} catch {
+				// The message over its input still asks it to stop.
+			}
 			tell({ cancel: true });
 			stopTimer = setTimeout(() => void strike(), deps.stopMs ?? STOP_MS);
 		},

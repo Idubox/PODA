@@ -56,7 +56,7 @@ export function fakeEngine(outcome: CoreOutcome, over: Partial<CoreResult> = {},
 			let stop: () => void = () => {};
 			const stopped = new Promise<void>((done) => (stop = done));
 			const done = (waits ? stopped : Promise.resolve()).then(
-				(): CoreResult => ({ runId: id, outcome, text: "Se define en src/a.ts:3", requested: input.request.alias, resolved: input.plan.destination, observed: { model: known("modelo-a") }, started: true, account: account(10, 2), accountPartial: false, evidence: [], durationMs: 5, notes: [], ...over }),
+				(): CoreResult => ({ runId: id, outcome, text: "Se define en src/a.ts:3", requested: input.request.alias, resolved: input.plan.destination, observed: { model: known("modelo-a") }, started: true, account: account(10, 2), accountPartial: false, evidence: [], durationMs: 5, notes: [], canFollow: true, ...over }),
 			);
 			return { id, cancel: stop, done, snapshot: () => ({ lastActivityAt: 1, activity: ["→ read: src/a.ts"], signatures: ["x"], account: null, reads: 1 }) };
 		},

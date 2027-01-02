@@ -5,6 +5,7 @@
  * The keys come by that line and are in no argument or variable. What the user takes away is read from the task, at each use, as the armario
  * of any other agent does. When whoever started it goes away, its input ends: it stops what it had asked for, writes it down and leaves.
  */
+import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { PodaLineBuffer } from "../terminal/process-kill.js";
 import { withdrawnSourcesOf } from "../terminal/source-isolation.js";
@@ -30,6 +31,8 @@ interface AnyOrder {
 	readonly task: CoreTaskRef | null;
 	readonly request: CoreRequest;
 	readonly plan: CorePlan;
+	/** A marker the parent writes synchronously when it cancels, observable even while this process is busy preparing. */
+	readonly cancelFile?: string;
 }
 export interface RunOrder extends AnyOrder {
 	readonly kind: "run";
@@ -68,8 +71,14 @@ export function begin(order: WorkerOrder, news: (event: CoreEvent | null) => voi
 	const { runId, request, plan, journalDir } = order;
 	const withdrawn = withdrawnFrom(order.task);
 	const engine = apiEngine({ journalDir });
-	if (order.kind === "plan") return runPlan({ engine, journalDir }, { runId, request, plan, spec: order.spec, steps: new Map(order.steps), limits: order.limits, withdrawn, places: new Places(), onStep: () => news(null) });
-	return engine({ runId, request, plan, profile: order.profile, key: order.key, withdrawn, onEvent: news, ...(order.given ? { given: order.given } : {}), ...(order.closing ? { closing: true } : {}) });
+	const cancelled = order.cancelFile ? () => existsSync(order.cancelFile!) : undefined;
+	if (order.kind === "plan") {
+		const ownEngine: typeof engine = cancelled
+			? (input) => engine({ ...input, cancelled })
+			: engine;
+		return runPlan({ engine: ownEngine, journalDir }, { runId, request, plan, spec: order.spec, steps: new Map(order.steps), limits: order.limits, withdrawn, places: new Places(), onStep: () => news(null) });
+	}
+	return engine({ runId, request, plan, profile: order.profile, key: order.key, withdrawn, onEvent: news, ...(order.given ? { given: order.given } : {}), ...(order.closing ? { closing: true } : {}), ...(cancelled ? { cancelled } : {}) });
 }
 
 /** Once its input is over it has this long to write how it ended. */

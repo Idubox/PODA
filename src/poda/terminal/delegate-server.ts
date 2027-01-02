@@ -315,6 +315,18 @@ export interface NeedPredictionState {
 	recordedPredict: boolean;
 }
 
+/** Stable identity of the conversation that asks: the task PODA keeps, or the orchestrator CLI and its session. A screen alone is not one. */
+function conversationIdOf(options: DelegateToolOptions, requireCli = false): string | null {
+	const task = options.taskId?.trim();
+	if (task) return `task:${task}`;
+	const cli = options.memory?.current?.cli?.trim() ?? "";
+	const id = options.memory?.current?.id?.trim() ?? "";
+	// With PODA Core off the stable behavior stays: a session id alone still names its conversation, as orchestrator.
+	// Only Core needs both its CLI and its session: there, one of them alone is nobody in particular.
+	if (requireCli) return cli && id ? `session:${cli}:${id}` : null;
+	return id ? `session:${cli || "orchestrator"}:${id}` : null;
+}
+
 /** The data floor now: a message of the user can raise it while the turn goes on, never lower it. */
 const floorOf = (options: DelegateToolOptions): "normal" | "critico" => {
 	// By its own input a message reaches the orchestrator without passing through here: it is looked for before anything is sent.
@@ -3279,7 +3291,15 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	}
 	if (typeof action === "string" && RUN_ACTIONS.has(action)) return controlRuns(action, input, options, control);
 	if (action !== null && action !== "start") return text("`action` must be start, list, check, wait, stop, edit, undo, test, add or remove.", true);
-	if (!isEmpty(input.run)) return text("`run` goes with `action`: check, wait or stop.", true);
+	const agentRef = typeof input.agent === "string" ? input.agent.trim() : "";
+	const need = typeof input.need === "string" ? input.need.trim() : "";
+	// Only a PODA Core agent goes on with a run of its own, asked for by its id beside the same `need` and `agent`.
+	const followCore = !isEmpty(input.run) && agentRef !== "" && !isEmpty(input.need) && options.port.follows?.(agentRef) === true;
+	if (!isEmpty(input.run) && !followCore) return text("`run` goes with `action`: check, wait or stop.", true);
+	if (followCore && (typeof input.run !== "string" || input.run.trim() === "")) return text("`run` to go on with a PODA Core run has to be its run id.", true);
+	const conversationId = conversationIdOf(options, true);
+	if (followCore && conversationId === null) return text("No puedo seguir esa ejecución: no hay un identificador fiable de la conversación o de la tarea.", true);
+	const resumeId = followCore ? (input.run as string).trim() : null;
 	const inBackground = action === "start";
 	if (inBackground && !options.runs) return text("`start` is not available here: send the request without `action`.", true);
 	if (inBackground && (isEmpty(input.need) || isEmpty(input.agent))) return text("`start` needs `need` and `agent`.", true);
@@ -3289,8 +3309,6 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	} catch (err) {
 		return text(`Could not read the fleet: ${err instanceof Error ? err.message : String(err)}`, true);
 	}
-	const agentRef = typeof input.agent === "string" ? input.agent.trim() : "";
-	const need = typeof input.need === "string" ? input.need.trim() : "";
 	if (input.look !== undefined) {
 		if (agentRef) return text("`look` is answered by PODA, not by an agent: send it without `agent`.", true);
 		if (typeof input.look !== "string" || !input.look.trim()) return text("`look` must be a path inside the project ('.' is the project).", true);
@@ -3337,7 +3355,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	if (byRole && control.signal?.aborted) return text("Cancelled before it started.", true);
 	if ("none" in chosen) return text(chosen.none, true);
 	const recalled = options.recalled;
-	if (recalled && "agent" in chosen && !chosen.agent.canWrite) {
+	if (recalled && "agent" in chosen && !chosen.agent.canWrite && resumeId === null) {
 		const now = Date.now();
 		// The same request in the same burst is a copy sent together; later, it was sent again on purpose.
 		const givenAt = recalled.needs?.get(need);
@@ -3525,7 +3543,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	// The same request is the one that would give the same answer: same agent, context, files, changes to review, budget and things handed over.
 	const names = (list: readonly string[]): string[] => list.map((name) => name.toLowerCase()).sort();
 	const key = JSON.stringify([needKey(need), effectiveAgent.slot, handoffContext, [...(inside as string[])].sort(), names(canonicalAsked), names(canonicalSkills), maxSeconds ?? null, evidence ? createHash("sha256").update(evidence.text).digest("hex") : null]);
-	const earlier = canWrite ? undefined : options.answered?.get(key);
+	const earlier = canWrite || resumeId !== null ? undefined : options.answered?.get(key);
 	const reusable = earlier && (earlier.run.finished ? earlier.run.finished.isError !== true && !earlier.servedAgain : !earlier.run.stopping);
 	if (earlier && reusable) {
 		const { run } = earlier;
@@ -3593,6 +3611,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		writes: canWrite,
 		agents: agentsForEffective,
 		...(maxSeconds !== undefined ? { maxSeconds } : {}),
+		...(resumeId !== null ? { resumeId } : {}),
 		// Only a request for a role leaves PODA a choice: one that names an agent or a CLI is the orchestrator's.
 		byRole,
 		// An audit sent while work is still being written cannot say which work it reviewed, unless its request names the run.
@@ -3612,7 +3631,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		},
 		...(control.signal ? { signal: control.signal } : {}),
 	});
-	if (!canWrite) options.answered?.set(key, { run, servedAgain: false });
+	if (!canWrite && resumeId === null) options.answered?.set(key, { run, servedAgain: false });
 	if (!inBackground) return answerOf(run, { ...control, ...inboxOf(options), ...(stepOf(options).news ? { ms: 0 } : {}) });
 	run.kept = true;
 	// One that could not even be sent is told now, not when it is asked for.
@@ -3960,6 +3979,8 @@ async function runAgent(params: {
 	/** Servers PODA suggested that this CLI cannot carry: dropped, and said. */
 	readonly droppedSuggested?: readonly string[];
 	readonly maxSeconds?: number;
+	/** The earlier run of this agent that it goes on with; absent: it starts from zero. */
+	readonly resumeId?: string;
 	/** One short line with the files PODA predicts, appended to the task sent to the agent. */
 	readonly guessSuffix?: string;
 	/** For an audit of changes: what PODA read of them, sent after the request. */
@@ -4300,10 +4321,13 @@ async function runAgent(params: {
 	}
 	let call: PodaAgentCall;
 	try {
+		// With Core off the port gets the very same arguments as before Core existed: conversationId only travels for a Core run.
+		const stableConversation = agent.slot.toLowerCase().startsWith("core.") ? conversationIdOf(options, true) : null;
 		call = options.port.send({
 		slot: agent.slot,
 		text: sendText,
-		sessionId: null,
+		sessionId: params.resumeId ?? null,
+		...(stableConversation ? { conversationId: stableConversation } : {}),
 		clean: options.clean,
 		workingDir: options.workingDir,
 		contextFiles: inside as string[],
@@ -4561,6 +4585,10 @@ PODA: ${limitNote}.`;
 		if (waits) head += `\nPODA: ${ONLY_WAITS_NOTE}`;
 		else if (verdict && VERDICT_NOTES[verdict]) head += `\nPODA: ${VERDICT_NOTES[verdict]}`;
 		else if (reply.ok && ended === "incomplete") head += "\nPODA: this run was cut before it finished its work: what follows is not a complete answer.";
+		if (options.port.follows?.(agent.slot) === true && reply.runId && conversationIdOf(options, true) !== null && reply.canFollow === true && reply.stop !== "unconfirmed" && outcome !== "unconfirmed" && (ended === "incomplete" || ended === "stopped" || ended === "unknown")) {
+			const fields = params.inside.length > 0 ? "`need`, `agent` and `files`" : "`need` and `agent`";
+			head += `\nPODA: to go on with this run, send the same ${fields} with \`run\`: ${reply.runId}.`;
+		}
 		// Half an answer does not serve the next copy of the request.
 		if (ended === "incomplete") for (const [key, one] of options.answered ?? []) if (one.run === run) options.answered!.delete(key);
 		labels.push(...learnedHere.labels);

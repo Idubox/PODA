@@ -11,6 +11,7 @@ import { detectDataFloor, higherTier } from "../../data-tiers.js";
 import type { DataTier } from "../../types.js";
 import { CORE_HARNESS, PLAN_ALIAS, readCoreConfig, type CoreAgentProfile, type CoreConfig } from "./config.js";
 import { unknown, type CoreEvidence, type CoreOutcome, type CorePlan, type CoreRequest, type CoreResult, type CoreRun, type CoreStart } from "./contract.js";
+import { newRunId } from "./journal.js";
 import { Places } from "./places.js";
 import { noRoom, runPlan, type CorePlanStart, type PlannedStep } from "./plan-runner.js";
 import { PlanError, readPlan, type PlanSpec, type PlanStep } from "./plan-spec.js";
@@ -31,6 +32,8 @@ export interface CoreApiStart extends CoreStart {
 	readonly runId?: string;
 	/** Takes out what must not be seen beside its own key, as the keys of the others that work with it. */
 	readonly hide?: (text: string) => string;
+	/** A cancellation that can be observed synchronously, even while this process is preparing: e.g. a marker written by the parent. */
+	readonly cancelled?: () => boolean;
 }
 export type CoreApiEngine = (input: CoreApiStart) => CoreRun;
 
@@ -79,6 +82,7 @@ export function coreReply(result: CoreResult, model: string): PodaAgentReply {
 		...(result.errorClass ? { errorClass: result.errorClass } : {}),
 		...(result.failureOrigin ? { failureOrigin: result.failureOrigin } : {}),
 		...(result.partial ? { partial: result.partial } : {}),
+		...(result.canFollow !== undefined ? { canFollow: result.canFollow } : {}),
 	};
 }
 
@@ -127,7 +131,7 @@ export function withPodaCore(port: PodaAgentPort, options: PodaCoreOptions): Pod
 					...(planLimits ? [{ slot: PLAN_ALIAS, harness: CORE_HARNESS, model: PLAN_MODEL, effort: null, role: "core", canWrite: false, account: null }] : []),
 				]
 			: [{ slot: BROKEN, harness: CORE_HARNESS, model: "sin modelo", effort: null, role: "core", canWrite: false, account: null }];
-	const requestOf = (params: { readonly slot: string; readonly text: string; readonly files: readonly string[]; readonly dataFloor?: "libre" | "normal" | "critico"; readonly workingDir: string; readonly sessionId: string | null; readonly parent?: string }): CoreRequest => {
+	const requestOf = (params: { readonly slot: string; readonly text: string; readonly files: readonly string[]; readonly dataFloor?: "libre" | "normal" | "critico"; readonly workingDir: string; readonly sessionId: string | null; readonly parent?: string; readonly conversationId?: string }): CoreRequest => {
 		const set = options.floorOf?.(params.workingDir);
 		const floor = set ? higherTier(params.dataFloor, set) : params.dataFloor;
 		return {
@@ -138,6 +142,7 @@ export function withPodaCore(port: PodaAgentPort, options: PodaCoreOptions): Pod
 			...(floor ? { dataFloor: floor } : {}),
 			sessionId: params.sessionId,
 			askedBy: params.parent ?? "poda-terminal",
+			...(params.conversationId ? { conversationId: params.conversationId } : {}),
 		};
 	};
 	/** What was shown at the beginning of the turn is what may run: a change waits for the next one. */
@@ -214,6 +219,7 @@ export function withPodaCore(port: PodaAgentPort, options: PodaCoreOptions): Pod
 		// Of a CLI too: with one of the two ways looked at and the other not, nothing could be said of both.
 		...(config.state === "on" ? { watch: watchTree } : {}),
 		...(pingModel ? { pingModel: (params: Parameters<typeof pingModel>[0]) => (params.harness === CORE_HARNESS ? notHere() : pingModel(params)) } : {}),
+		...(config.state === "on" ? { follows: (slot: string) => { const alias = slot.toLowerCase(); return alias.startsWith("core.") && !isPlan(slot) && agents.has(alias); } } : {}),
 		resolveProfile: (params) => {
 			if (!isCore(params.slot)) return resolveProfile ? resolveProfile(params) : {};
 			if (config.state === "invalid") return { error: `PODA Core no puede trabajar: ${config.why}.` };
@@ -238,33 +244,42 @@ export function withPodaCore(port: PodaAgentPort, options: PodaCoreOptions): Pod
 			let steps = 0;
 			// Whoever waits looks at what grows: each step is news.
 			const news = (): void => params.onProgress({ elapsedMs: Date.now() - since, bytes: ++steps });
-			if (isPlan(params.slot)) return sendPlan(requestOf({ ...params, files: params.contextFiles ?? [] }), news);
-			const taken = planner.take(requestOf({ ...params, files: params.contextFiles ?? [] }));
-			if ("refusal" in taken) {
-				const shown = agents.get(params.slot.toLowerCase());
-				return refusedCall(params.slot, shown ? modelLabel(shown) : "sin modelo", taken.message);
-			}
-			const model = modelLabel(taken.profile);
-			const { alias } = taken.profile;
-			if (!places.take(alias, taken.profile.limits.maxAtOnce)) return refusedCall(params.slot, model, `No inicié ${alias}: ya tiene ${places.busy(alias)} trabajos en marcha, que es su límite.`);
-			const free = (): void => places.free(alias);
+			const request = requestOf({ ...params, files: params.contextFiles ?? [] });
+			if (isPlan(params.slot)) return sendPlan(request, news);
+			const shown = agents.get(params.slot.toLowerCase());
+			const model = shown ? modelLabel(shown) : "sin modelo";
 			let run: CoreRun;
+			let runModel = model;
+			let alias = "";
+			let aliasTaken = false;
+			let handed = false;
 			try {
+				const taken = planner.take(request);
+				if ("refusal" in taken) return refusedCall(params.slot, model, taken.message);
+				runModel = modelLabel(taken.profile);
+				alias = taken.profile.alias;
+				if (!places.take(alias, taken.profile.limits.maxAtOnce)) return refusedCall(params.slot, runModel, `No inicié ${alias}: ya tiene ${places.busy(alias)} trabajos en marcha, que es su límite.`);
+				aliasTaken = true;
 				run = options.engine({
-					request: requestOf({ ...params, files: params.contextFiles ?? [] }),
+					runId: newRunId(alias),
+					request,
 					plan: taken.plan,
 					profile: taken.profile,
 					key: taken.key,
 					withdrawn: options.withdrawn ?? (() => []),
 					onEvent: news,
 				});
-			} catch (err) {
-				free();
-				throw err;
+				handed = true;
+			} finally {
+				if (!handed && aliasTaken) places.free(alias);
 			}
+			/** Its place is free once it is gone. */
+			const free = (): void => {
+				places.free(alias);
+			};
 			// One that nobody could end goes on, and keeps its place until it is gone.
 			void (run.gone ?? run.done).then(free, free);
-			return callOf(run, model);
+			return callOf(run, runModel);
 		},
 	};
 }

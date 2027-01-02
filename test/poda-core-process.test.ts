@@ -173,13 +173,14 @@ test("process: what had left is known by its record, when it could not say it", 
 	const [plan, step, other] = ["core.plan", "core.lectura", "core.otro"].map((alias) => newRunId(alias)) as [string, string, string];
 	record(plan, { kind: "plan" }, { kind: "step_started", step: "uno", runId: step }, { kind: "step_started", step: "dos", runId: other });
 	assert.deepEqual(askedOf(plan, where.logs), { asked: false, waiting: false }, "its steps had not begun");
-	record(step, { kind: "model_request", request: "a" }, { kind: "model_answer", request: "a" });
+	const runHeader = (id: string) => ({ kind: "header", version: 2, runId: id, resumes: null, revision: "r", task: "t", workingDir: "w", pending: 0, pendingTokens: 0, read: [], requests: 0 });
+	record(step, runHeader(step), { kind: "model_request", request: "a", turn: 1, concluding: false, tokens: 10 }, { kind: "model_answer", request: "a", account: null, servedModel: { known: false, why: "" }, tokens: 10, answer: { text: "", calls: [] } });
 	assert.deepEqual(askedOf(plan, where.logs), { asked: true, waiting: false });
-	record(other, { kind: "model_request", request: "b" }, { kind: "model_failed", request: "b", uncertain: true });
+	record(other, runHeader(other), { kind: "model_request", request: "b", turn: 1, concluding: false, tokens: 10 }, { kind: "model_failed", request: "b", uncertain: true });
 	assert.deepEqual(askedOf(plan, where.logs), { asked: true, waiting: true });
 	assert.equal(askedOf(newRunId("core.lectura"), where.logs), null);
-	record(step, { kind: "step_started", step: "uno", runId: plan });
-	record(other, { kind: "step_started", step: "uno", runId: plan });
+	record(step, runHeader(step));
+	record(other, runHeader(other));
 	assert.deepEqual(askedOf(plan, where.logs), { asked: false, waiting: false }, "a step has no steps");
 	writeFileSync(join(where.logs, `${other}.jsonl`), `{"kind":"model_requ\n{"kind":"limit"}\n`);
 	assert.deepEqual(askedOf(plan, where.logs), { asked: true, waiting: true }, "a line of it is broken");

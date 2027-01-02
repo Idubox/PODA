@@ -58,6 +58,7 @@ interface RunOptions {
 	readonly limits?: Partial<CoreLimits>;
 	readonly withdrawn?: () => readonly string[] | null;
 	readonly sessionId?: string;
+	readonly conversationId?: string;
 	readonly task?: string;
 	readonly dataTier?: "normal" | "critico";
 	readonly onEvent?: (event: CoreEvent) => void;
@@ -65,7 +66,7 @@ interface RunOptions {
 function start(where: { readonly root: string; readonly logs: string }, provider: () => ModelProvider, options: RunOptions = {}): CoreRun {
 	const agent = profile({ limits: { ...CORE_LIMITS, ...options.limits }, provider: { dataTier: options.dataTier ?? "normal" } });
 	return apiEngine({ provider, journalDir: where.logs })({
-		request: { alias: agent.alias, task: options.task ?? TASK, workingDir: where.root, files: [], sessionId: options.sessionId ?? null, askedBy: "t" },
+		request: { alias: agent.alias, task: options.task ?? TASK, workingDir: where.root, files: [], sessionId: options.sessionId ?? null, askedBy: "t", conversationId: options.conversationId ?? "conv-1" },
 		plan: { id: "p", destination: destinationOf(agent), tier: "normal", tierReason: "" },
 		profile: agent,
 		key: FAKE_KEY,
@@ -579,13 +580,17 @@ test("what was read before still counts as read after a run that could not read 
 		const result = await start(where, none.provider, { sessionId: runId, withdrawn: () => scope }).done;
 		assert.deepEqual([result.refusal, none.seen.length], ["session_mismatch", 0], result.text);
 	};
-	// It was stopped as it began to read it again.
+	// It was stopped as it began to read it again; that continuation spent the only heir the first run can have.
 	const halfway: CoreRun = start(where, script(cut).provider, { sessionId: first.runId, onEvent: (event) => void (event.kind === "tool_requested" && halfway.cancel()) });
-	await refusedAfter((await halfway.done).runId);
-	// It was not there to be read, and the run went on without it.
+	const stopped = await halfway.done;
+	await refusedAfter(stopped.runId);
+	const again = await start(where, script(says("no se debe pedir")).provider, { sessionId: first.runId }).done;
+	assert.match(again.text, /ya se siguió; sigue /);
+	// A fresh run whose file is not there to be read when it goes on.
+	const source = await start(where, script({ ...asks(call("read", { path: "src/saludo.ts" })), text: "Voy a mirar" }, cut).provider).done;
 	const text = readFileSync(path, "utf8");
 	rmSync(path);
-	const second = await start(where, script(cut).provider, { sessionId: first.runId }).done;
+	const second = await start(where, script(cut).provider, { sessionId: source.runId }).done;
 	writeFileSync(path, text);
 	await refusedAfter(second.runId);
 	let withdrawn: readonly string[] = [];
@@ -621,9 +626,13 @@ test("a request that nobody answered takes its place in what is left to whoever 
 	assert.ok(asked > CORE_LIMITS.maxAnswerTokens);
 	let last = first;
 	let turns = 0;
-	for (; turns < 8 && last.outcome === "uncertain"; turns++) last = await start(where, script(cut).provider, { limits, sessionId: last.runId }).done;
-	assert.equal(last.outcome, "incomplete", "it does not ask for ever, a cut request at a time");
-	assert.match(last.text, /Se acabó el margen/);
+	for (; turns < 8 && last.outcome === "uncertain"; turns++) {
+		const next = await start(where, script(cut).provider, { limits, sessionId: last.runId }).done;
+		last = next;
+		if (next.outcome === "refused") break;
+	}
+	assert.equal(last.outcome, "refused", "it does not ask for ever, a cut request at a time");
+	assert.match(last.text, /no queda margen/);
 	assert.ok(turns <= Math.ceil(limits.maxTokens / asked), `${turns} veces con ${asked}`);
 });
 
@@ -733,4 +742,20 @@ test("from idu_do: the work is done by API with no CLI started, the CLI still do
 	assert.ok(!(await textOf({}, off)).includes("core.lectura"));
 	assert.match(await textOf({ need: TASK, agent: "core.lectura" }, off), /No conozco a @core\.lectura/);
 	assert.equal(requests.length, 3);
+});
+
+test("the engine says whether another run can go on from this one", async (t) => {
+	const where = folder(t);
+	const cut = new ProviderError("Se cortó", true, "PROVIDER_UNAVAILABLE", "provider_or_account");
+	const normal = await start(where, script(cut).provider).done;
+	assert.equal(normal.canFollow, true);
+	const noTurns = await start(where, script(cut).provider, { limits: { maxTurns: 1 } }).done;
+	assert.equal(noTurns.canFollow, false, "no requests left");
+	let n = 0;
+	const busy = () => asks(call("read", { path: "src/saludo.ts", from: 1, to: (n++ % 4) + 1 }, `c${n}`));
+	const model = script((request) => (request.tools.length > 0 ? { ...busy(), account: account(1_500, 100) } : says("Hasta aquí", { account: account(1_500, 100) })));
+	const noTokens = await start(where, model.provider, { limits: { maxTokens: 10_000, maxAnswerTokens: 3_000 }, task: "palabra ".repeat(8_000) }).done;
+	assert.deepEqual([noTokens.limit, noTokens.canFollow], ["tokens", false], "no tokens left even after compacting");
+	const noIdentity = await start(where, script(asks(call("read", { path: "src/saludo.ts" })), cut).provider, { conversationId: "" }).done;
+	assert.equal(noIdentity.canFollow, false, "without a reliable conversation it cannot be followed");
 });
