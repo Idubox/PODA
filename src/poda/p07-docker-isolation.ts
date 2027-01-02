@@ -13,7 +13,8 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname as osHostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { LAB_LABEL, removeLab, runDocker, type Docker } from "../lab.js";
+import { HOME_LABEL, LAB_LABEL, labHomeId, removeLab, runDocker, type Docker } from "../lab.js";
+import { podaContainerConfirmedGone } from "./p07-5-docker-close.js";
 import type {
 	P07IsolationNegativeProbeResult,
 	P07IsolationObservation,
@@ -115,6 +116,8 @@ export function buildP07HardenedDockerCreateArgs(
 		options.name,
 		"--label",
 		`${LAB_LABEL}=${options.runId}`,
+		"--label",
+		`${HOME_LABEL}=${labHomeId()}`,
 		"--user",
 		"1000:1000",
 		...(options.openStdin ? ["--interactive"] : []),
@@ -544,7 +547,7 @@ export async function runP07DockerIsolationProbe(
 		}
 	} finally {
 		await removeLab(runId, docker).catch(() => {});
-		const leftover = await docker(["ps", "-aq", ...["--filter", `label=${LAB_LABEL}=${runId}`]]);
+		const leftover = await docker(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${runId}`, "--filter", `label=${HOME_LABEL}=${labHomeId()}`]);
 		const leftoverIds =
 			leftover.code === 0
 				? leftover.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
@@ -560,7 +563,7 @@ export async function runP07DockerIsolationProbe(
 		const inspectControl = await docker(["inspect", controlName]);
 		const inspectTerm = await docker(["inspect", termName]);
 		const containerRemoved =
-			inspectWorker.code !== 0 && inspectControl.code !== 0 && inspectTerm.code !== 0;
+			podaContainerConfirmedGone(inspectWorker) && podaContainerConfirmedGone(inspectControl) && podaContainerConfirmedGone(inspectTerm);
 		terminationProbe.containerRemoved = containerRemoved;
 		if (previousHostSecret === undefined) delete process.env.PODA_P07_4_FAKE_HOST_SECRET;
 		else process.env.PODA_P07_4_FAKE_HOST_SECRET = previousHostSecret;

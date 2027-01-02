@@ -2,7 +2,7 @@
  * When a process began. A pid alone is not an identity: the system hands it out again. The pid together with the moment the system says
  * that it was created is one, so the runner writes both in the record of a run and whoever ends it later compares them.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 const START_TIME_DEADLINE_MS = 8_000;
@@ -46,6 +46,44 @@ export function linuxProcessStart(pid: number, read: (path: string) => string = 
 	} catch {
 		return null;
 	}
+}
+
+
+let selfStart: ProcessStart | null | undefined;
+
+/**
+ * The same answer as `askStartTime`, without waiting on a promise. Used when a record is written and cannot wait. The process's
+ * own start is asked once. Null when the system did not say.
+ */
+export function processStartSync(pid: number): ProcessStart | null {
+	if (!Number.isInteger(pid) || pid <= 0) return null;
+	if (pid === process.pid && selfStart !== undefined) return selfStart;
+	let value: ProcessStart | null = null;
+	if (process.platform === "linux") {
+		value = linuxProcessStart(pid);
+	} else if (process.platform === "win32") {
+		try {
+			const res = spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`], {
+				encoding: "utf8", timeout: START_TIME_DEADLINE_MS, windowsHide: true,
+			});
+			const at = res.status === 0 ? Date.parse(res.stdout.trim()) : Number.NaN;
+			value = Number.isFinite(at) ? at : null;
+		} catch {
+			value = null;
+		}
+	} else {
+		try {
+			const res = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+				encoding: "utf8", timeout: START_TIME_DEADLINE_MS, env: { ...process.env, LC_ALL: "C" },
+			});
+			const at = res.status === 0 ? Date.parse(res.stdout.trim()) : Number.NaN;
+			value = Number.isFinite(at) ? at : null;
+		} catch {
+			value = null;
+		}
+	}
+	if (pid === process.pid) selfStart = value;
+	return value;
 }
 
 /** The PowerShell of the system, by its full path. */

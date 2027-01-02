@@ -17,7 +17,8 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LAB_LABEL, removeLab, runDocker, type Docker } from "../lab.js";
+import { HOME_LABEL, LAB_LABEL, labHomeId, removeLab, runDocker, type Docker } from "../lab.js";
+import { podaContainerConfirmedGone } from "./p07-5-docker-close.js";
 import {
 	buildP07HardenedDockerCreateArgs,
 	resolveP07ImmutableLocalImage,
@@ -336,15 +337,15 @@ export async function runP07DockerFakeTransportProbe(options: {
 			});
 	} finally {
 		await removeLab(runId, docker).catch(() => {});
-		const left = await docker(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${runId}`]);
+		const left = await docker(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${runId}`, "--filter", `label=${HOME_LABEL}=${labHomeId()}`]);
 		const leftIds = left.code === 0 ? left.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
-		const netLeft = await docker(["network", "ls", "-q", "--filter", `label=${LAB_LABEL}=${runId}`]);
+		const netLeft = await docker(["network", "ls", "-q", "--filter", `label=${LAB_LABEL}=${runId}`, "--filter", `label=${HOME_LABEL}=${labHomeId()}`]);
 		const netIds =
 			netLeft.code === 0 ? netLeft.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
 		leftovers = [...new Set([...leftIds, ...netIds])];
 		const ib = await docker(["inspect", brokerName]);
 		const iw = await docker(["inspect", workerName]);
-		containerRemoved = ib.code !== 0 && iw.code !== 0;
+		containerRemoved = podaContainerConfirmedGone(ib) && podaContainerConfirmedGone(iw);
 	}
 	const netOut = (workerOutcome?.network ?? {}) as Record<string, unknown>;
 	const evidence: P07DockerTransportProbeEvidence = {

@@ -15,19 +15,21 @@
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { IDU_HOME } from "./config-defaults.js";
 import { classifyModelDataPolicy } from "./data-tiers.js";
+import { removePodaNamedContainerWithProof } from "./poda/p07-5-docker-ownership.js";
 import { encodeProject, parseLabProject, readProject, RECEIVE_SCRIPT } from "./lab-project.js";
+import { askStartTime, parseStart, processStartSync, sameStart, startText, type ProcessStart } from "./process-start.js";
 import { isProcessAlive } from "./process-utils.js";
 import { redactSecretsInText } from "./security-scan.js";
 import { canonicalHarnessName } from "./session-policy.js";
 import type { DelegateRequest, IduProfile, RunRecord } from "./types.js";
 
 export const LAB_LABEL = "idu-lab";
-const HOME_LABEL = "idu-lab-home";
+export const HOME_LABEL = "idu-lab-home";
 const IMAGE_LABEL = "idu-lab-image";
 
 const REPO_HOSTS = ["github.com", "gitlab.com", "codeberg.org"];
@@ -541,9 +543,11 @@ export function buildLabTask(repo: string, task: string): string {
 export interface DockerResult {
 	code: number | null;
 	out: string;
+	stdout?: string;
+	stderr?: string;
 }
 /** Runs the docker CLI. `stream` sends its stdout to ours instead of returning it; `mask` hides a key in it. */
-export type Docker = (args: string[], opts?: { input?: string | Iterable<string>; stream?: boolean; mask?: string; maxOut?: number }) => Promise<DockerResult>;
+export type Docker = (args: string[], opts?: { input?: string | Iterable<string>; stream?: boolean; mask?: string; maxOut?: number; signal?: AbortSignal }) => Promise<DockerResult>;
 
 /** Hides a key in streamed text. It holds each line until it is whole, so a key cut in two is still found. */
 export function maskedLines(secret: string): { push: (chunk: string) => string; end: () => string } {
@@ -563,27 +567,56 @@ export function maskedLines(secret: string): { push: (chunk: string) => string; 
 
 export const runDocker: Docker = (args, opts = {}) =>
 	new Promise((done) => {
+		if (opts.signal?.aborted) {
+			done({ code: null, out: "docker call aborted", stdout: "", stderr: "" });
+			return;
+		}
 		const child = spawn("docker", args, { stdio: ["pipe", opts.stream && !opts.mask ? "inherit" : "pipe", "pipe"], windowsHide: true });
 		let out = "";
+		let stdout = "";
+		let stderr = "";
+		let settled = false;
+		const finish = (result: DockerResult): void => {
+			if (settled) return;
+			settled = true;
+			opts.signal?.removeEventListener("abort", onAbort);
+			done(result);
+		};
+		const onAbort = (): void => {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				/* the client is already gone */
+			}
+			finish({ code: null, out: "docker call aborted", stdout: stdout.trim(), stderr: stderr.trim() });
+		};
+		opts.signal?.addEventListener("abort", onAbort, { once: true });
 		const maxOut = typeof opts.maxOut === "number" && opts.maxOut > 0 ? Math.floor(opts.maxOut) : 20_000;
-		const add = (chunk: Buffer): void => {
-			out = (out + chunk.toString("utf8")).slice(-maxOut);
+		const addOut = (chunk: Buffer): void => {
+			const text = chunk.toString("utf8");
+			out = (out + text).slice(-maxOut);
+			stdout = (stdout + text).slice(-maxOut);
+		};
+		const addErr = (chunk: Buffer): void => {
+			const text = chunk.toString("utf8");
+			out = (out + text).slice(-maxOut);
+			stderr = (stderr + text).slice(-maxOut);
 		};
 		if (opts.stream && opts.mask) {
 			const mask = maskedLines(opts.mask);
 			child.stdout?.setEncoding("utf8");
 			child.stdout?.on("data", (text: string) => process.stdout.write(mask.push(text)));
 			child.stdout?.on("end", () => process.stdout.write(mask.end()));
-		} else child.stdout?.on("data", add);
-		child.stderr?.on("data", add);
+		} else child.stdout?.on("data", addOut);
+		child.stderr?.on("data", addErr);
 		child.stdin?.on("error", () => {});
-		child.on("error", (err) => done({ code: null, out: err.message }));
-		child.on("close", (code) => done({ code, out: out.trim() }));
+		child.on("error", (err) => finish({ code: null, out: err.message, stdout: stdout.trim(), stderr: stderr.trim() }));
+		child.on("close", (code) => finish({ code, out: out.trim(), stdout: stdout.trim(), stderr: stderr.trim() }));
 		if (typeof opts.input === "object") {
 			const source = Readable.from(opts.input);
 			// A copy that breaks halfway must not look complete.
 			source.on("error", (err) => {
-				add(Buffer.from(err.message));
+				addErr(Buffer.from(err.message));
 				child.kill();
 			});
 			if (child.stdin) source.pipe(child.stdin);
@@ -680,7 +713,8 @@ export async function runLab(plan: LabPlan, docker: Docker = runDocker, log: (li
 		const kits = lines(detected).filter((line) => Object.hasOwn(KITS, line));
 		if (kits.length > 0) {
 			image = await ensureImage(docker, log, kits, tools);
-			await must("No pude cambiar el contenedor del código", ["rm", "-f", "-v", name("repo")]);
+			const removedRepo = await removePodaNamedContainerWithProof(docker, name("repo"), plan.runId);
+			if (removedRepo.code !== 0) throw new Error(`No pude cambiar el contenedor del código: ${removedRepo.out.slice(0, 200)}`);
 			await download();
 		}
 		for (const note of kept) {
@@ -690,7 +724,8 @@ export async function runLab(plan: LabPlan, docker: Docker = runDocker, log: (li
 		notes(DOWNLOAD_SCRIPT, (await docker(["exec", ...viaProxy, name("repo"), "bash", "-c", DOWNLOAD_SCRIPT])).out);
 
 		// From here on the repo's code may run, so its way out must be gone.
-		await must("No pude cerrar la salida de la descarga", ["rm", "-f", "-v", name("download")]);
+		const removedDownload = await removePodaNamedContainerWithProof(docker, name("download"), plan.runId);
+		if (removedDownload.code !== 0) throw new Error(`No pude cerrar la salida de la descarga: ${removedDownload.out.slice(0, 200)}`);
 		const probe = await docker(["exec", name("repo"), "node", "-e", NO_EXIT_PROBE]);
 		if (probe.code !== 0 || !probe.out.includes("isolated")) {
 			throw new Error(`El contenedor del código no quedó aislado, así que no ejecuté nada del repositorio: ${probe.out.slice(-300)}`);
@@ -785,59 +820,359 @@ async function buildBaseImage(docker: Docker, log: (line: string) => void): Prom
 
 /* ---------- cleanup ---------- */
 
-const lines = (out: string): string[] => out.split("\n").map((l) => l.trim()).filter(Boolean);
+const lines = (out: string): string[] => out.trim().split("\n").map((l) => l.trim()).filter(Boolean);
 /** Labs of another IDU_HOME belong to another installation, so they are never swept from here. */
-const homeId = (): string => createHash("sha256").update(resolve(IDU_HOME).toLowerCase()).digest("hex").slice(0, 12);
+/** Paths are case-insensitive only where the platform treats them that way (Windows); elsewhere case is part of identity. */
+const normalizeLabPath = (path: string): string => {
+	const absolute = resolve(path);
+	return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+};
 
-/** Removes one run's containers and networks, found only by its label. */
+/** Labs of another IDU_HOME belong to another installation, so they are never swept from here. */
+export const labHomeId = (): string => createHash("sha256").update(normalizeLabPath(IDU_HOME)).digest("hex").slice(0, 12);
+const homeId = labHomeId;
+
+/**
+ * Which process wrote a lease. One file per process owner, never read-modify-write: two executions that share a run id keep their own
+ * record and neither can erase the other.
+ */
+const OWNER_ID = `${process.pid}-${createHash("sha256").update(`${process.pid}:${Date.now()}:${Math.random()}`).digest("hex").slice(0, 16)}`;
+const runDir = (runId: string): string => join(IDU_HOME, "poda", "lab-runs", `${runId.replace(/[^a-zA-Z0-9._-]/g, "_")}`);
+const leaseFile = (runId: string, owner = OWNER_ID): string => join(runDir(runId), `${owner}.json`);
+
+/** A lease proves an execution belongs to this installation while a process of it is alive; a dead pid is a dead run. */
+interface LabRunLease {
+	readonly homeId: string;
+	readonly pids: readonly { readonly pid: number; readonly startedAt: string }[];
+}
+interface LabCopyLease {
+	readonly homeId: string;
+	readonly path: string;
+	readonly owner: string;
+	readonly identity: string;
+	readonly pids: readonly { readonly pid: number; readonly startedAt: string }[];
+}
+
+const ownLease = (): { readonly homeId: string; readonly pids: readonly { readonly pid: number; readonly startedAt: string }[] } => {
+	const start = processStartSync(process.pid);
+	return { homeId: labHomeId(), pids: [{ pid: process.pid, startedAt: start === null ? "" : startText(start) }] };
+};
+
+/** Records that this process owns `runId`, so a later sweep may collect its containers only after it is gone. */
+export function registerLabRun(runId: string): void {
+	try {
+		const path = leaseFile(runId);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, `${JSON.stringify({ ...ownLease(), runId })}\n`, "utf8");
+	} catch {
+		/* without a lease the sweep keeps the objects rather than deleting someone else's */
+	}
+}
+
+/** Drops this process's lease of `runId` once its objects were removed. Other owners of the same id are untouched. */
+export function releaseLabRun(runId: string): void {
+	try {
+		const path = leaseFile(runId);
+		if (existsSync(path)) rmSync(path, { force: true });
+		const dir = runDir(runId);
+		try {
+			if (readdirSync(dir).length === 0) rmdirSync(dir);
+		} catch {
+			/* another owner still has a lease here, or it is already gone */
+		}
+	} catch {
+		/* a stale lease with a dead pid is collected by a later sweep */
+	}
+}
+
+/** Removes one run's containers and networks, found only by both its run label and this installation's home label. */
 export async function removeLab(runId: string, docker: Docker = runDocker): Promise<void> {
-	const filter = ["--filter", `label=${LAB_LABEL}=${runId}`];
-	const containers = lines((await docker(["ps", "-aq", ...filter])).out);
-	if (containers.length > 0) await docker(["rm", "-f", "-v", ...containers]);
-	const networks = lines((await docker(["network", "ls", "-q", ...filter])).out);
-	if (networks.length > 0) await docker(["network", "rm", ...networks]);
+	const filter = ["--filter", `label=${LAB_LABEL}=${runId}`, "--filter", `label=${HOME_LABEL}=${homeId()}`];
+	const listed = await docker(["ps", "-aq", ...filter]);
+	if (listed.code !== 0) throw new Error(`No pude listar los contenedores del laboratorio: ${listed.out.slice(0, 200)}`);
+	const containers = lines(listed.out);
+	if (containers.length > 0) {
+		const removed = await docker(["rm", "-f", "-v", ...containers]);
+		if (removed.code !== 0) throw new Error(`No pude eliminar los contenedores del laboratorio: ${removed.out.slice(0, 200)}`);
+	}
+	const listedNetworks = await docker(["network", "ls", "-q", ...filter]);
+	if (listedNetworks.code !== 0) throw new Error(`No pude listar las redes del laboratorio: ${listedNetworks.out.slice(0, 200)}`);
+	const networks = lines(listedNetworks.out);
+	if (networks.length > 0) {
+		const removed = await docker(["network", "rm", ...networks]);
+		if (removed.code !== 0) throw new Error(`No pude eliminar las redes del laboratorio: ${removed.out.slice(0, 200)}`);
+	}
 }
 
 /** `removeLab` for the runner's exit path, which cannot wait for a promise. */
 export function removeLabSync(runId: string): void {
-	const run = (args: string[]): string[] => {
-		const res = spawnSync("docker", args, { encoding: "utf8", windowsHide: true });
-		return res.status === 0 ? lines(res.stdout) : [];
-	};
-	const filter = ["--filter", `label=${LAB_LABEL}=${runId}`];
-	const containers = run(["ps", "-aq", ...filter]);
-	if (containers.length > 0) run(["rm", "-f", "-v", ...containers]);
-	const networks = run(["network", "ls", "-q", ...filter]);
-	if (networks.length > 0) run(["network", "rm", ...networks]);
+	const run = (args: string[]) => spawnSync("docker", args, { encoding: "utf8", windowsHide: true });
+	const filter = ["--filter", `label=${LAB_LABEL}=${runId}`, "--filter", `label=${HOME_LABEL}=${homeId()}`];
+	const listed = run(["ps", "-aq", ...filter]);
+	if (listed.status !== 0) throw new Error("No pude listar los contenedores del laboratorio.");
+	const containers = lines(listed.stdout ?? "");
+	if (containers.length > 0) {
+		const removed = run(["rm", "-f", "-v", ...containers]);
+		if (removed.status !== 0) throw new Error("No pude eliminar los contenedores del laboratorio.");
+	}
+	const listedNetworks = run(["network", "ls", "-q", ...filter]);
+	if (listedNetworks.status !== 0) throw new Error("No pude listar las redes del laboratorio.");
+	const networks = lines(listedNetworks.stdout ?? "");
+	if (networks.length > 0) {
+		const removed = run(["network", "rm", ...networks]);
+		if (removed.status !== 0) throw new Error("No pude eliminar las redes del laboratorio.");
+	}
 }
 
 /** Run ids of this installation's labs that still have something in Docker. */
 export async function listLabs(docker: Docker = runDocker): Promise<Array<{ runId: string; active: boolean }>> {
 	const filter = ["--filter", `label=${HOME_LABEL}=${homeId()}`, "--format", `{{.Label "${LAB_LABEL}"}}`];
 	const found = await Promise.all([docker(["ps", "-a", ...filter]), docker(["network", "ls", ...filter])]);
-	const ids = new Set(found.flatMap((res) => (res.code === 0 ? lines(res.out) : [])));
-	return [...ids].sort().map((runId) => ({ runId, active: isRunActive(runId) }));
+	const failed = found.some((res) => res.code !== 0);
+	if (failed) throw new Error("No pude consultar los laboratorios de Docker.");
+	const ids = new Set(found.flatMap((res) => lines(res.out)));
+	return Promise.all([...ids].sort().map(async (runId) => ({ runId, active: await isRunActive(runId) })));
 }
 
-function isRunActive(runId: string): boolean {
-	const path = join(IDU_HOME, "sessions", `${runId}.json`);
-	if (!existsSync(path)) return false;
+function readLeaseFiles(runId: string): Array<{ readonly label: string; readonly value: unknown }> {
+	const out: Array<{ readonly label: string; readonly value: unknown }> = [];
+	const dir = runDir(runId);
 	try {
-		const record = JSON.parse(readFileSync(path, "utf8")) as RunRecord;
-		if (record.status !== "running" && record.status !== "pending") return false;
-		// No pid yet means the runner is just starting.
-		return record.runnerPid ? isProcessAlive(record.runnerPid) : true;
+		for (const name of readdirSync(dir)) {
+			if (!name.endsWith(".json")) continue;
+			try {
+				out.push({ label: join(dir, name), value: JSON.parse(readFileSync(join(dir, name), "utf8")) });
+			} catch {
+				out.push({ label: join(dir, name), value: null });
+			}
+		}
 	} catch {
-		// Half-written by a live runner: keep it, a later sweep decides.
-		return true;
+		/* no lease directory: an old flat lease may still be there */
 	}
+	const flat = join(IDU_HOME, "poda", "lab-runs", `${runId.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`);
+	if (existsSync(flat)) {
+		try {
+			out.push({ label: flat, value: JSON.parse(readFileSync(flat, "utf8")) });
+		} catch {
+			out.push({ label: flat, value: null });
+		}
+	}
+	return out;
+}
+
+function validStartedAt(text: unknown): ProcessStart | null {
+	return typeof text === "string" ? parseStart(text) : null;
+}
+
+/** A lease is active if any valid pid is alive with the recorded start, or if anything makes ownership doubtful. */
+async function leaseKeepsRun(lease: unknown): Promise<boolean> {
+	if (!lease || typeof lease !== "object") return true;
+	const candidate = lease as Partial<LabRunLease>;
+	// A lease from another installation is doubtful ownership: it is never treated as proof that this run is dead.
+	if (candidate.homeId !== labHomeId()) return true;
+	if (!Array.isArray(candidate.pids) || candidate.pids.length === 0) return true;
+	const checks = candidate.pids.map(async (entry) => {
+		if (!entry || typeof entry !== "object") return true;
+		const pid = (entry as { pid?: unknown }).pid;
+		const started = validStartedAt((entry as { startedAt?: unknown }).startedAt);
+		if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || started === null) return true;
+		if (!isProcessAlive(pid)) return false;
+		const actual = await askStartTime(pid);
+		if (actual === null) return true;
+		const same = sameStart(started, actual);
+		if (same === null) return true;
+		// The pid is alive but another process has it: the recorded owner is gone.
+		return same;
+	});
+	const results = await Promise.all(checks);
+	return results.some(Boolean);
+}
+
+/** Record evidence is conclusive only when it names a live process with the recorded start, or proves that one died. Doubt keeps the run. */
+async function recordKeepsRun(runId: string): Promise<{ readonly decisive: boolean; readonly keeps: boolean }> {
+	const path = join(IDU_HOME, "sessions", `${runId}.json`);
+	if (!existsSync(path)) return { decisive: false, keeps: false };
+	let record: RunRecord;
+	try {
+		record = JSON.parse(readFileSync(path, "utf8")) as RunRecord;
+	} catch {
+		return { decisive: true, keeps: true };
+	}
+	if (!record || typeof record !== "object") return { decisive: true, keeps: true };
+	if (record.status !== "running" && record.status !== "pending") return { decisive: true, keeps: false };
+	if (record.runnerPid === undefined) return { decisive: true, keeps: true };
+	const pid = record.runnerPid;
+	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return { decisive: true, keeps: true };
+	if (!isProcessAlive(pid)) return { decisive: true, keeps: false };
+	const started = validStartedAt(record.runnerPidStartedAt);
+	const actual = await askStartTime(pid);
+	if (started === null || actual === null) return { decisive: true, keeps: true };
+	const same = sameStart(started, actual);
+	if (same === null || same) return { decisive: true, keeps: true };
+	// Same number, different process: the runner of this record is gone.
+	return { decisive: true, keeps: false };
+}
+
+async function isRunActive(runId: string): Promise<boolean> {
+	const leases = readLeaseFiles(runId);
+	const leaseResults = await Promise.all(leases.map((entry) => leaseKeepsRun(entry.value)));
+	if (leaseResults.some(Boolean)) return true;
+	const record = await recordKeepsRun(runId);
+	if (record.keeps) return true;
+	// A lease of this installation that was read and proved dead is enough evidence to collect. No evidence at all is doubtful.
+	return !(leaseResults.length > 0 || record.decisive);
 }
 
 /** Removes labs whose run is over, such as after a reboot or a killed runner. */
 export async function sweepDeadLabs(docker: Docker = runDocker): Promise<string[]> {
 	const dead = (await listLabs(docker)).filter((lab) => !lab.active).map((lab) => lab.runId);
-	for (const runId of dead) await removeLab(runId, docker);
-	return dead;
+	const removed: string[] = [];
+	for (const runId of dead) {
+		// Check again right before deleting: another process may have registered this run after the first list.
+		if (await isRunActive(runId)) continue;
+		await removeLab(runId, docker);
+		removed.push(runId);
+	}
+	await sweepDeadLabCopies();
+	return removed;
+}
+
+/* ---------- orphan dependency copies ---------- */
+
+const copiesDir = (): string => join(IDU_HOME, "poda", "lab-copies");
+const copyKey = (path: string): string => createHash("sha256").update(normalizeLabPath(path)).digest("hex").slice(0, 24);
+const copyLeasePath = (path: string, owner = OWNER_ID): string => join(copiesDir(), `${copyKey(path)}-${owner}.json`);
+
+function fileIdentity(path: string): string {
+	const info = lstatSync(path);
+	return `${info.dev}:${info.ino}:${Math.trunc(info.birthtimeMs)}:${info.isDirectory() ? "d" : "f"}`;
+}
+
+/** Records a dependency copy so a later sweep can collect it with the same ownership proof as a lab run. */
+export function registerLabCopy(path: string): void {
+	try {
+		const lease: LabCopyLease = { ...ownLease(), path: resolve(path), owner: OWNER_ID, identity: fileIdentity(path) };
+		mkdirSync(copiesDir(), { recursive: true });
+		writeFileSync(copyLeasePath(path), `${JSON.stringify(lease)}\n`, "utf8");
+	} catch {
+		/* without a lease the copy is removed by its owner; a sweep leaves it alone */
+	}
+}
+
+/** Drops this owner's copy lease after the copy was safely removed. */
+export function releaseLabCopy(path: string): void {
+	try {
+		rmSync(copyLeasePath(path), { force: true });
+	} catch {
+		/* a dead-owner sweep will remove it */
+	}
+}
+
+function linkedAncestor(path: string): string | null {
+	const absolute = resolve(path);
+	const root = parse(absolute).root;
+	let current = root;
+	for (const part of relative(root, absolute).split(sep).filter(Boolean)) {
+		current = join(current, part);
+		try {
+			if (lstatSync(current).isSymbolicLink()) return current;
+		} catch {
+			return null;
+		}
+	}
+	return null;
+}
+
+function removeTreeWithoutLinks(path: string): void {
+	for (const entry of readdirSync(path, { withFileTypes: true })) {
+		const child = join(path, entry.name);
+		const info = lstatSync(child);
+		if (info.isSymbolicLink()) unlinkSync(child);
+		else if (info.isDirectory()) removeTreeWithoutLinks(child);
+		else unlinkSync(child);
+	}
+	rmdirSync(path);
+}
+
+async function leaseIsDead(lease: unknown): Promise<boolean> {
+	if (!lease || typeof lease !== "object") return false;
+	const candidate = lease as Partial<LabCopyLease>;
+	if (candidate.homeId !== labHomeId() || typeof candidate.path !== "string") return false;
+	if (!Array.isArray(candidate.pids) || candidate.pids.length === 0) return false;
+	const checks = candidate.pids.map(async (entry) => {
+		if (!entry || typeof entry !== "object") return true;
+		const pid = (entry as { pid?: unknown }).pid;
+		const started = validStartedAt((entry as { startedAt?: unknown }).startedAt);
+		if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || started === null) return true;
+		if (!isProcessAlive(pid)) return false;
+		const actual = await askStartTime(pid);
+		if (actual === null) return true;
+		const same = sameStart(started, actual);
+		return same === null ? true : same;
+	});
+	return !(await Promise.all(checks)).some(Boolean);
+}
+
+/** Collects dependency copies left by dead owners, checking their lease, identity and path before deleting them without following links. */
+export async function sweepDeadLabCopies(): Promise<string[]> {
+	let names: string[];
+	try {
+		names = readdirSync(copiesDir()).filter((name) => name.endsWith(".json"));
+	} catch {
+		return [];
+	}
+	const groups = new Map<string, Array<{ readonly file: string; readonly lease: unknown }>>();
+	const filesByKey = new Map<string, number>();
+	for (const name of names) {
+		const file = join(copiesDir(), name);
+		const keyInName = /^([0-9a-f]{24})-/.exec(name)?.[1] ?? "";
+		if (keyInName) filesByKey.set(keyInName, (filesByKey.get(keyInName) ?? 0) + 1);
+		let value: unknown;
+		try {
+			value = JSON.parse(readFileSync(file, "utf8"));
+		} catch {
+			value = null;
+		}
+		const path = value && typeof value === "object" && typeof (value as { path?: unknown }).path === "string"
+			? resolve((value as { path: string }).path)
+			: "";
+		const key = path || `unreadable:${name}`;
+		groups.set(key, [...(groups.get(key) ?? []), { file, lease: value }]);
+	}
+	const removed: string[] = [];
+	for (const [path, entries] of groups) {
+		if (!path || path.startsWith("unreadable:")) continue;
+		// A corrupt or misnamed lease with the same key makes the copy doubtful: it is kept for a person.
+		if (entries.length !== (filesByKey.get(copyKey(path)) ?? 0)) continue;
+		if (entries.some((entry) => !basename(entry.file).startsWith(`${copyKey(path)}-`))) continue;
+		// Every lease of this path must be valid, this installation's, and dead: a live or doubtful owner keeps the copy.
+		const dead = await Promise.all(entries.map(async (entry) => {
+			const lease = entry.lease as Partial<LabCopyLease> | null;
+			if (!lease || lease.homeId !== labHomeId() || normalizeLabPath(String(lease.path)) !== normalizeLabPath(path)) return false;
+			return leaseIsDead(lease);
+		}));
+		if (dead.some((value) => !value)) continue;
+		const identities = new Set(entries.map((entry) => (entry.lease as Partial<LabCopyLease> | null)?.identity));
+		if (identities.size !== 1 || [...identities][0] === undefined) continue;
+		try {
+			if (!existsSync(path)) {
+				for (const entry of entries) rmSync(entry.file, { force: true });
+				continue;
+			}
+			const info = lstatSync(path);
+			if (info.isSymbolicLink() || !info.isDirectory()) continue;
+			if (linkedAncestor(dirname(path)) !== null) continue;
+			const real = realpathSync(path);
+			if (normalizeLabPath(real) !== normalizeLabPath(path)) continue;
+			if (fileIdentity(path) !== [...identities][0]) continue;
+			removeTreeWithoutLinks(path);
+			for (const entry of entries) rmSync(entry.file, { force: true });
+			removed.push(path);
+		} catch {
+			/* what could not be proved is kept for a person */
+		}
+	}
+	return removed;
 }
 
 /** Removes the lab image; the next lab builds it again. */

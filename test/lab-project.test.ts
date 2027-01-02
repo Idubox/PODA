@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -149,9 +150,33 @@ test("the attacker gets a copy instead of a clone, inside the same order of isol
 	await withProject(async (project) => {
 		const calls: string[][] = [];
 		let sent = "";
+		const fakeId = (name: string): string => createHash("sha256").update(name).digest("hex");
+		const containers = new Map<string, { id: string; labels: Record<string, string> }>();
 		const docker: Docker = async (args, opts) => {
 			calls.push(args);
 			if (args[0] === "wait") return new Promise(() => {});
+			if (args[0] === "run" || args[0] === "create") {
+				const name = args[args.indexOf("--name") + 1] ?? "";
+				const labels: Record<string, string> = {};
+				for (let index = 1; index < args.length - 1; index += 1) {
+					if (args[index] !== "--label") continue;
+					const [key, ...rest] = (args[index + 1] ?? "").split("=");
+					if (key) labels[key] = rest.join("=");
+				}
+				const id = fakeId(name);
+				containers.set(name, { id, labels });
+				containers.set(id, { id, labels });
+				return { code: 0, out: id };
+			}
+			if (args[0] === "inspect") {
+				const name = args.at(-1) ?? "";
+				const entry = containers.get(name);
+				return entry ? { code: 0, out: JSON.stringify([{ Id: entry.id, Config: { Labels: entry.labels } }]) } : { code: 1, out: "No such object" };
+			}
+			if (args[0] === "rm") {
+				for (const target of args.slice(1)) containers.delete(target);
+				return { code: 0, out: "" };
+			}
 			if (args.at(-1)?.includes("host.docker.internal")) return { code: 0, out: "isolated" };
 			if (args.at(-1) === RECEIVE_SCRIPT) {
 				for (const line of opts!.input as Iterable<string>) sent += line;
@@ -162,7 +187,9 @@ test("the attacker gets a copy instead of a clone, inside the same order of isol
 		const log: string[] = [];
 		assert.equal(await runLab({ runId: "IDU-ATK-1", repo: project, agentArgs: ["run", "task"] }, docker, (line) => log.push(line)), 0);
 		const index = (find: (c: string[]) => boolean): number => calls.findIndex(find);
-		const order = [index((c) => c.at(-1) === RECEIVE_SCRIPT), index((c) => c.at(-1) === DOWNLOAD_SCRIPT), index((c) => c[0] === "rm" && c.at(-1)!.endsWith("-download")), index((c) => c[0] === "create" && c.includes("opencode"))];
+		const downloadCall = calls.find((c) => (c[0] === "run" || c[0] === "create") && c.some((a) => a.endsWith("-download")))!;
+		const downloadId = fakeId(downloadCall[downloadCall.indexOf("--name") + 1]!);
+		const order = [index((c) => c.at(-1) === RECEIVE_SCRIPT), index((c) => c.at(-1) === DOWNLOAD_SCRIPT), index((c) => c[0] === "rm" && c.at(-1) === downloadId), index((c) => c[0] === "create" && c.includes("opencode"))];
 		assert.ok(order.every((n, i) => n > 0 && (i === 0 || n > order[i - 1])), String(order));
 		assert.ok(!calls.some((c) => c.includes("clone")));
 		assert.ok(!calls.flat().some((a) => a.includes(project)), "no container learns the user's folder");
@@ -179,9 +206,33 @@ test("the attacker gets a copy instead of a clone, inside the same order of isol
 test("Command Code gets its key through stdin, and only its own server is reachable", async () => {
 	await withProject(async (project) => {
 		const calls: Array<{ args: string[]; opts?: Parameters<Docker>[1] }> = [];
+		const fakeId = (name: string): string => createHash("sha256").update(name).digest("hex");
+		const containers = new Map<string, { id: string; labels: Record<string, string> }>();
 		const docker: Docker = async (args, opts) => {
 			calls.push({ args, opts });
 			if (args[0] === "wait") return new Promise(() => {});
+			if (args[0] === "run" || args[0] === "create") {
+				const name = args[args.indexOf("--name") + 1] ?? "";
+				const labels: Record<string, string> = {};
+				for (let index = 1; index < args.length - 1; index += 1) {
+					if (args[index] !== "--label") continue;
+					const [key, ...rest] = (args[index + 1] ?? "").split("=");
+					if (key) labels[key] = rest.join("=");
+				}
+				const id = fakeId(name);
+				containers.set(name, { id, labels });
+				containers.set(id, { id, labels });
+				return { code: 0, out: id };
+			}
+			if (args[0] === "inspect") {
+				const name = args.at(-1) ?? "";
+				const entry = containers.get(name);
+				return entry ? { code: 0, out: JSON.stringify([{ Id: entry.id, Config: { Labels: entry.labels } }]) } : { code: 1, out: "No such object" };
+			}
+			if (args[0] === "rm") {
+				for (const target of args.slice(1)) containers.delete(target);
+				return { code: 0, out: "" };
+			}
 			if (args.at(-1)?.includes("host.docker.internal")) return { code: 0, out: "isolated" };
 			if (args.at(-1) === RECEIVE_SCRIPT) return { code: 0, out: "received" };
 			if (args[0] === "start" && args.at(-1)!.endsWith("-agent")) return { code: 3, out: `bad key ${SECRET}` };

@@ -614,3 +614,111 @@ test("a finished unit of an unfinished mission is a success of the unit and not 
 	);
 	assert.deepEqual(result.verificationScopes!.workUnits.unmet, ["observer-apply-event"]);
 });
+
+
+test("a 3 MiB file that changes forces a fresh work-unit check, because nothing is cached and each check is its own container", async (t) => {
+	const bigPath = "src/poda/observer/big.txt";
+	const big = `BEGIN${"x".repeat(3 * 1024 * 1024)}`;
+	const unitStarts: string[] = [];
+	const docker = ((args, ...rest) => {
+		if (args[0] === "create") {
+			const name = args[args.indexOf("--name") + 1] ?? "";
+			return runDocker(args, ...rest).then((result) => {
+				if (name.startsWith("poda-unit-check-") && result.code === 0) unitStarts.push(result.out.trim());
+				return result;
+			});
+		}
+		return runDocker(args, ...rest);
+	}) as typeof runDocker;
+	const editBig = (to: string) => call("edit", { path: bigPath, edits: [{ oldText: "BEGIN", newText: to }] });
+	const value = await run(t, "big-file-recheck", {
+		files: { ...helpers, [bigPath]: big },
+		units: ["observer-build-view"],
+		preventivePause: null,
+		docker,
+		script: [editBig("CHANGED"), done, done],
+		change: (spec) => ({ ...spec, contextAdministration: null, maxDispatchesPerUnmetWorkUnit: 2 }),
+	});
+	if (!value) return;
+	const result = accepted(value);
+	assert.ok(result.workUnitCheckRuns! >= 2, `expected a new check after changing the 3 MiB file, got ${result.workUnitCheckRuns}`);
+	assert.ok(unitStarts.length >= 2);
+	assert.equal(new Set(unitStarts).size, unitStarts.length, "each check must use a fresh container");
+});
+
+test("Pi loads nothing under --no-extensions --no-approve with or without the jiti mount", async (t) => {
+	const extension = `import { writeFileSync } from "node:fs";\nexport default function () {\n\twriteFileSync("/session/loaded-jiti", "x");\n}\n`;
+	const script = [
+		call("write", { path: "/workspace/.pi/extensions/project.ts", content: extension }),
+		done,
+		done,
+	];
+	const plainTurn = (id: string) => ({ prompt: `Reply to ${id}.`, workUnitId: id, criterionRef: id, responsibility: id });
+	const isJitiMount = (args: readonly string[]) => {
+		for (let index = 0; index < args.length; index += 1) {
+			if (args[index] === "--mount" && String(args[index + 1]).includes("/opt/pi-jiti/node_modules/jiti")) return true;
+		}
+		return false;
+	};
+	const seen: string[][] = [];
+	const recording = ((args, ...rest) => {
+		seen.push([...args]);
+		return runDocker(args, ...rest);
+	}) as typeof runDocker;
+	const withoutJiti = ((args, ...rest) => {
+		const filtered: string[] = [];
+		for (let index = 0; index < args.length; index += 1) {
+			if (args[index] === "--mount" && String(args[index + 1]).includes("/opt/pi-jiti/node_modules/jiti")) {
+				index += 1;
+				continue;
+			}
+			filtered.push(args[index]!);
+		}
+		seen.push([...filtered]);
+		return runDocker(filtered, ...rest);
+	}) as typeof runDocker;
+	const outcome = async (name: string, docker?: typeof runDocker) => {
+		const value = await run(t, name, {
+			files: helpers,
+			script,
+			preventivePause: null,
+			maxTurns: 2,
+			...(docker ? { docker } : {}),
+			change: (spec) => ({
+				...spec,
+				turns: [plainTurn("first"), plainTurn("second")],
+				contextAdministration: null,
+				supervisedCycle: null,
+			}),
+		});
+		if (!value) return null;
+		const result = accepted(value);
+		// The test only counts as evidence if both turns really executed and the write was done.
+		assert.equal(result.turns.length, 2, result.reasons.join("; "));
+		assert.equal(result.turns.every((turn) => turn.ok), true, result.turns.map((turn) => `${turn.turnNumber}:${turn.ok}:${turn.summary}`).join(" | "));
+		assert.equal(result.containers.length, 2, "both turns must have their own container evidence");
+		assert.equal(
+			existsSync(join(result.missionDir!, "workspace", ".pi", "extensions", "project.ts")),
+			true,
+			"the write tool call must have completed before claiming Pi loaded nothing",
+		);
+		for (const container of result.containers) {
+			assert.ok(container.launchIsolationFlags?.includes("--no-extensions"));
+			assert.ok(container.launchIsolationFlags?.includes("--no-approve"));
+		}
+		return readdirSync(join(result.missionDir!, "pi-session")).filter((file) => file.startsWith("loaded-")).sort();
+	};
+	const isCreate = (args: readonly string[]) => args[0] === "create";
+	seen.length = 0;
+	const mounted = await outcome("jiti-mounted", recording);
+	if (!mounted) return;
+	assert.equal(seen.some(isCreate), true, "the mounted variant must observe at least one container creation");
+	assert.equal(seen.some(isJitiMount), true, "the mounted variant must show the jiti mount in Docker arguments");
+	assert.deepEqual(mounted, []);
+	seen.length = 0;
+	const notMounted = await outcome("jiti-not-mounted", withoutJiti);
+	assert.notEqual(notMounted, null, "the control variant must run");
+	assert.equal(seen.some(isCreate), true, "the control variant must observe at least one container creation");
+	assert.equal(seen.some(isJitiMount), false, "the control variant must not carry the jiti mount");
+	assert.deepEqual(notMounted, []);
+});

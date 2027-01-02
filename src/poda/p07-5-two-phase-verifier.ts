@@ -15,8 +15,16 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { runInPodaSandbox, SANDBOX_NODE_FLAGS, type PodaSandboxReport } from "./sandbox/windows-sandbox.js";
-import { materializePodaPlainDependencyTree, type PodaPlainDependencyTree } from "./sandbox/dependency-tree.js";
-import { LAB_LABEL, removeLab, runDocker, type Docker } from "../lab.js";
+import { materializePodaPlainDependencyTree, removePodaPlainDependencyTree, type PodaPlainDependencyTree } from "./sandbox/dependency-tree.js";
+import { preparePodaDockerDependencies, type PodaDockerDependencyPreparation } from "./p07-5-docker-dependencies.js";
+import { HOME_LABEL, LAB_LABEL, labHomeId, registerLabRun, releaseLabRun, removeLab, runDocker, type Docker } from "../lab.js";
+import { podaContainerConfirmedGone } from "./p07-5-docker-close.js";
+import {
+	createPodaOwnedContainer,
+	podaOwnedContainerConfirmedGone,
+	removePodaOwnedContainer,
+	type PodaOwnedContainer,
+} from "./p07-5-docker-ownership.js";
 import {
 	buildP07HardenedDockerCreateArgs,
 	resolveP07ImmutableLocalImage,
@@ -527,13 +535,12 @@ async function inspectContainerStateForVerifier(docker: Docker, name: string): P
 			return { status: "error", message: "inspect output was not valid JSON" };
 		}
 	}
-	const out = String(res.out ?? "");
-	if (/no such (object|container|image)/i.test(out)) {
+	if (podaContainerConfirmedGone(res)) {
 		return { status: "missing", confirmedMissing: true };
 	}
 	return {
 		status: "error",
-		message: `docker inspect failed with code ${res.code ?? "null"}: ${out.slice(-300)}`,
+		message: `docker inspect failed with code ${res.code ?? "null"}: ${String(res.out ?? "").slice(-300)}`,
 	};
 }
 
@@ -584,30 +591,35 @@ async function runSealedPhaseContainer(params: {
 	let leftovers: string[] = [];
 	let rawOutput: string | null = null;
 	let runnerToken: string | null = null;
-	let containerCreated = false;
+	let owned: PodaOwnedContainer | null = null;
+	registerLabRun(params.runId);
 	try {
-		const created = await docker(
-			buildP07HardenedDockerCreateArgs({
-				name: params.containerName,
-				runId: params.runId,
-				imageRef: params.imageRef,
-				mounts: [
-					...params.mounts,
-					{ source: verifierMountDir, target: "/verifier", readOnly: true },
-				],
-				command: ["node", "/verifier/runner.cjs"],
-				tmpfsSizeMb: 32,
-				pidsLimit: 64,
-				memoryMb: 384,
-				cpus: 1,
-				openStdin: params.openStdin !== false,
-			}),
-		);
-		if (created.code !== 0) {
-			throw new Error(`container create failed: ${created.out.slice(-500)}`);
+		const createArgs = buildP07HardenedDockerCreateArgs({
+			name: params.containerName,
+			runId: params.runId,
+			imageRef: params.imageRef,
+			mounts: [
+				...params.mounts,
+				{ source: verifierMountDir, target: "/verifier", readOnly: true },
+			],
+			command: ["node", "/verifier/runner.cjs"],
+			tmpfsSizeMb: 32,
+			pidsLimit: 64,
+			memoryMb: 384,
+			cpus: 1,
+			openStdin: params.openStdin !== false,
+		});
+		const creation = await createPodaOwnedContainer(docker, {
+			name: params.containerName,
+			runId: params.runId,
+			createArgs,
+		});
+		owned = creation.container;
+		if (!creation.created) {
+			throw new Error(`container create failed: ${(creation.reason ?? "unknown").slice(-500)}`);
 		}
-		containerCreated = true;
-		const beforeState = await inspectContainerStateForVerifier(docker, params.containerName);
+		const createdId = owned!.id;
+		const beforeState = await inspectContainerStateForVerifier(docker, createdId);
 		if (beforeState.status !== "present") {
 			throw new Error(
 				beforeState.status === "missing"
@@ -617,13 +629,13 @@ async function runSealedPhaseContainer(params: {
 		}
 		inspectSummary = summarizeInspect(beforeState.inspect);
 		runnerToken = randomBytes(16).toString("hex");
-		const started = await docker(["start", "-a", "-i", params.containerName], {
+		const started = await docker(["start", "-a", "-i", createdId], {
 			input: `${runnerToken}\n`,
 			maxOut: 2_000_000,
 		});
 		exitCode = started.code;
 		rawOutput = started.out;
-		const afterStartState = await inspectContainerStateForVerifier(docker, params.containerName);
+		const afterStartState = await inspectContainerStateForVerifier(docker, createdId);
 		if (afterStartState.status === "present") {
 			const state = (afterStartState.inspect.State ?? {}) as Record<string, unknown>;
 			if (state.Running === false) {
@@ -639,33 +651,50 @@ async function runSealedPhaseContainer(params: {
 	} catch (err) {
 		failures.push(err instanceof Error ? err.message : String(err));
 	} finally {
-		try {
-			await docker(["rm", "-f", params.containerName]);
-		} catch (err) {
-			failures.push(`docker rm failed: ${err instanceof Error ? err.message : String(err)}`);
-		}
-		const afterRemoval = await inspectContainerStateForVerifier(docker, params.containerName);
-		if (afterRemoval.status === "missing") {
-			containerRemoved = true;
-		} else if (afterRemoval.status === "present") {
-			failures.push("phase container remains present after forced removal");
+		if (owned) {
+			const removed = await removePodaOwnedContainer(docker, owned);
+			if (removed.code !== 0 && !podaContainerConfirmedGone(removed)) {
+				// A failed rm is not proof of absence: inspect by the same full identifier decides.
+			}
+			if (await podaOwnedContainerConfirmedGone(docker, owned)) containerRemoved = true;
+			else {
+				const afterRemoval = await inspectContainerStateForVerifier(docker, owned.id);
+				if (afterRemoval.status === "present") failures.push("phase container remains present after forced removal");
+				else if (afterRemoval.status === "error") failures.push(`container removal could not be positively confirmed: ${afterRemoval.message}`);
+				else failures.push("container removal could not be positively confirmed");
+			}
 		} else {
-			failures.push(`container removal could not be positively confirmed: ${afterRemoval.message}`);
+			failures.push("container removal could not be positively confirmed: no owned container identifier");
 		}
+		let removeLabOk = true;
 		await removeLab(params.runId, docker).catch((err: unknown) => {
+			removeLabOk = false;
 			failures.push(`removeLab failed: ${err instanceof Error ? err.message : String(err)}`);
 		});
+		let containerQueryOk = false;
+		let networkQueryOk = false;
 		try {
-			const left = await docker(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${params.runId}`]);
+			const filter = ["--filter", `label=${LAB_LABEL}=${params.runId}`, "--filter", `label=${HOME_LABEL}=${labHomeId()}`];
+			const left = await docker(["ps", "-aq", ...filter]);
 			if (left.code !== 0) {
 				failures.push(`leftover container query failed with code ${left.code ?? "null"}`);
 			} else {
+				containerQueryOk = true;
 				leftovers = left.out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 			}
+			const networks = await docker(["network", "ls", "-q", ...filter]);
+			if (networks.code !== 0) {
+				failures.push(`leftover network query failed with code ${networks.code ?? "null"}`);
+			} else {
+				networkQueryOk = true;
+				const leftNetworks = networks.out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+				if (leftNetworks.length > 0) failures.push(`leftover networks found: ${leftNetworks.join(",")}`);
+			}
 		} catch (err) {
-			failures.push(`leftover container query failed: ${err instanceof Error ? err.message : String(err)}`);
+			failures.push(`leftover Docker query failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		if (leftovers.length > 0) failures.push(`leftover containers found: ${leftovers.join(",")}`);
+		if (removeLabOk && containerQueryOk && networkQueryOk && leftovers.length === 0) releaseLabRun(params.runId);
 		if (!containerRemoved) failures.push("phase container removal not positively confirmed");
 		if (!terminationConfirmed) failures.push("phase container termination not positively confirmed");
 	}
@@ -1088,6 +1117,7 @@ export async function runPodaTwoPhaseVerification(options: {
 	};
 	let sandboxDependencies: PodaTwoPhaseVerificationEvidence["sandboxDependencies"];
 	let plainDependencies: string | null = null;
+	let dockerDependencies: PodaDockerDependencyPreparation | null = null;
 	if (sandbox && options.dependencySourceDir) {
 		try {
 			const { path, ...tree } = materializePodaPlainDependencyTree(options.dependencySourceDir, join(verificationRoot, "node_modules"));
@@ -1095,6 +1125,16 @@ export async function runPodaTwoPhaseVerification(options: {
 			sandboxDependencies = { source: options.dependencySourceDir, ...tree };
 		} catch (err) {
 			stageFailures.push(`the dependencies could not be copied for PODA's sandbox: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	} else if (!sandbox && options.dependencySourceDir) {
+		try {
+			dockerDependencies = preparePodaDockerDependencies(
+				options.dependencySourceDir,
+				join(verificationRoot, "node_modules"),
+			);
+			if (dockerDependencies.materialized) plainDependencies = dockerDependencies.mountSource;
+		} catch (err) {
+			stageFailures.push(`the dependencies could not be copied for the container: ${err instanceof Error ? err.message : String(err)}`);
 		}
 	}
 	// What the candidate must not reach in the sandbox: protected, host-only copies the runner tries to read.
@@ -1161,7 +1201,8 @@ export async function runPodaTwoPhaseVerification(options: {
 		};
 	};
 	try {
-		if (sandbox && stageFailures.length > 0) {
+		if (stageFailures.length > 0) {
+			// A dependency copy that failed leaves no approved mount to run against: stop here, in Docker as in the sandbox.
 			containerRemoved = true;
 		} else if (sandbox && !staged) {
 			copyWorkspace(options.workspacePath, candidateWorkspace);
@@ -1192,8 +1233,9 @@ export async function runPodaTwoPhaseVerification(options: {
 			const testWorkspace = join(verificationRoot, "stage-test-workspace");
 			const initialSourceManifest = buildManifest(options.workspacePath);
 			copyWorkspace(options.workspacePath, buildWorkspace);
-			const depMounts = options.dependencySourceDir
-				? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
+			const depSource = dockerDependencies?.mountSource ?? options.dependencySourceDir;
+			const depMounts = depSource
+				? [{ source: depSource, target: "/workspace/node_modules", readOnly: true }]
 				: [];
 			// Each stage runs in a container, or in PODA's sandbox: the sealed workspace of acceptance is only read in both.
 			const runStage = (label: string, workspace: string, commands: readonly PodaVerifierCommandSpec[], acceptance: boolean): Promise<PodaSealedPhaseRun> =>
@@ -1377,8 +1419,8 @@ export async function runPodaTwoPhaseVerification(options: {
 				runId,
 				mounts: [
 					{ source: candidateWorkspace, target: "/workspace", readOnly: false },
-					...(options.dependencySourceDir
-						? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
+					...(dockerDependencies?.mountSource ?? options.dependencySourceDir
+						? [{ source: dockerDependencies?.mountSource ?? options.dependencySourceDir!, target: "/workspace/node_modules", readOnly: true }]
 						: []),
 				],
 				commands: effectiveCriteria.commands,
@@ -1397,11 +1439,19 @@ export async function runPodaTwoPhaseVerification(options: {
 		}
 	} finally {
 		// One removal that fails does not keep the others from running.
-		for (const path of [...sentinels, ...(plainDependencies ? [plainDependencies] : [])]) {
+		dockerDependencies?.cleanup();
+		for (const path of sentinels) {
 			try {
 				rmSync(path, { recursive: true, force: true });
 			} catch {
 				// What could not be removed stays in the mission folder, or the sentinel in PODA's home.
+			}
+		}
+		if (plainDependencies) {
+			try {
+				removePodaPlainDependencyTree(plainDependencies);
+			} catch {
+				// The copy is registered so a later sweep can collect it after this process is gone.
 			}
 		}
 	}

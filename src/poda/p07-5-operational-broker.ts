@@ -15,8 +15,18 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { LAB_LABEL, PROXY_SCRIPT, removeLab, runDocker, type Docker } from "../lab.js";
-import { PODA_DOCKER_CLOSE_TIMEOUT_MS, podaContainerConfirmedGone, withPodaDockerDeadline } from "./p07-5-docker-close.js";
+import { HOME_LABEL, LAB_LABEL, PROXY_SCRIPT, labHomeId, registerLabRun, releaseLabRun, removeLab, runDocker, type Docker } from "../lab.js";
+import {
+	PODA_DOCKER_CLOSE_TIMEOUT_MS,
+	podaContainerConfirmedGone,
+	withPodaCancelableDocker,
+	withPodaDockerDeadline,
+} from "./p07-5-docker-close.js";
+import {
+	createPodaOwnedContainer,
+	removePodaOwnedContainer,
+	type PodaOwnedContainer,
+} from "./p07-5-docker-ownership.js";
 import { buildP07HardenedDockerCreateArgs, resolveP07ImmutableLocalImage } from "./p07-docker-isolation.js";
 import type { PodaLiveActivationEnvelope } from "./p07-5-live-readiness.js";
 import { podaSandboxAvailable, runInPodaSandbox, type PodaSandboxResult } from "./sandbox/windows-sandbox.js";
@@ -1769,6 +1779,7 @@ export interface PodaOperationalBrokerOptions {
 	readonly egressTarget?: string;
 	readonly imageTag?: string;
 	readonly docker?: Docker;
+	readonly abortSignal?: AbortSignal;
 	/** How long `stop()` waits for Docker in total. */
 	readonly closeTimeoutMs?: number;
 	readonly nowFn?: () => string;
@@ -1953,7 +1964,9 @@ export async function startPodaOperationalBroker(
 	const usageRefusal = upstreamModeRequested === "real_provider" ? podaRealUsageReadingRefusal(options.usageReading) : null;
 	// Before any folder or container exists.
 	if (usageRefusal) throw new Error(usageRefusal);
-	const docker = options.docker ?? runDocker;
+	const rawDocker = options.docker ?? runDocker;
+	const cancelable = withPodaCancelableDocker(rawDocker, options.abortSignal);
+	const docker = cancelable.docker;
 	const runId = `p07-5-broker-${randomUUID().slice(0, 8)}`;
 	const brokerDir = join(options.missionDir, "broker");
 	const stateDir = join(options.missionDir, "broker-state");
@@ -2038,11 +2051,186 @@ export async function startPodaOperationalBroker(
 	if (sandboxed) {
 		return sandboxBroker({ options, runId, brokerDir, stateDir, controlDir, configPath, pipeName, egressName, real: upstreamMode === "real_provider" });
 	}
-	const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
+	let image: Awaited<ReturnType<typeof resolveP07ImmutableLocalImage>>;
+	try {
+		if (options.abortSignal?.aborted) throw new Error("broker aborted before image resolution");
+		image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
+	} catch (err) {
+		cancelable.dispose();
+		throw err;
+	}
 	const networkName = `poda-p07-5-net-${runId}`;
 	const proxyNetworkName = upstreamMode === "real_provider" ? `poda-p07-5-proxynet-${runId}` : null;
 	const containerName = `poda-p07-5-broker-${runId}`;
 	let credentialChild: ChildProcess | null = null;
+	let startPromise: Promise<void> | null = null;
+	const homeLabel = ["--label", `${HOME_LABEL}=${labHomeId()}`];
+	let closing = false;
+	const assertOpen = (): void => {
+		if (closing) throw new Error("broker is closing; late Docker objects are removed without starting");
+		if (options.abortSignal?.aborted) throw new Error("broker aborted during startup");
+	};
+	const doStart = async (): Promise<void> => {
+		assertOpen();
+		registerLabRun(runId);
+		let ownedProxy: PodaOwnedContainer | null = null;
+		let ownedContainer: PodaOwnedContainer | null = null;
+		try {
+			const net = await docker([
+				"network",
+				"create",
+				"--internal",
+				"--opt",
+				"com.docker.network.bridge.gateway_mode_ipv4=isolated",
+				"--label",
+				`${LAB_LABEL}=${runId}`,
+				...homeLabel,
+				networkName,
+			]);
+			assertOpen();
+			if (net.code !== 0) {
+				throw new Error(`broker network create failed: ${net.out.slice(-400)}`);
+			}
+			if (proxyNetworkName) {
+				const proxyNet = await docker([
+					"network",
+					"create",
+					"--internal",
+					"--opt",
+					"com.docker.network.bridge.gateway_mode_ipv4=isolated",
+					"--label",
+					`${LAB_LABEL}=${runId}`,
+					...homeLabel,
+					proxyNetworkName,
+				]);
+				assertOpen();
+				if (proxyNet.code !== 0) {
+					throw new Error(`proxy network create failed: ${proxyNet.out.slice(-400)}`);
+				}
+			}
+			const proxyName = `poda-p07-5-egress-${runId}`;
+			if (upstreamMode === "real_provider") {
+				const proxyCreation = await createPodaOwnedContainer(docker, {
+					name: proxyName,
+					runId,
+					createArgs: buildP07HardenedDockerCreateArgs({
+						name: proxyName,
+						runId,
+						imageRef: image.immutableRef,
+						networkMode: proxyNetworkName!,
+						networkAliases: ["egress-proxy"],
+						mounts: [{ source: brokerDir, target: "/proxy", readOnly: true }],
+						extraEnv: { ALLOW: "api.commandcode.ai", PORT: "8080" },
+						command: ["node", "/proxy/proxy.mjs"],
+						tmpfsSizeMb: 8,
+						pidsLimit: 32,
+						memoryMb: 128,
+						cpus: 1,
+					}),
+				});
+				ownedProxy = proxyCreation.container;
+				assertOpen();
+				if (!proxyCreation.created) {
+					throw new Error(`egress proxy create failed: ${(proxyCreation.reason ?? "unknown").slice(-500)}`);
+				}
+				const proxyStarted = await docker(["start", "poda-p07-5-egress-" + runId]);
+				assertOpen();
+				if (proxyStarted.code !== 0) {
+					throw new Error(`egress proxy start failed: ${proxyStarted.out.slice(-400)}`);
+				}
+				const bridge = await docker(["network", "connect", "bridge", proxyName]);
+				assertOpen();
+				if (bridge.code !== 0) {
+					throw new Error(`egress proxy could not join its egress network: ${bridge.out.slice(-400)}`);
+				}
+			}
+			const createArgs = (() => {
+				const args = buildP07HardenedDockerCreateArgs({
+					name: containerName,
+					runId,
+					imageRef: image.immutableRef,
+					networkMode: networkName,
+					networkAliases: ["broker"],
+					mounts: [
+						{ source: brokerDir, target: "/broker", readOnly: true },
+						{ source: stateDir, target: "/state", readOnly: false },
+						{ source: controlDir, target: "/control", readOnly: false },
+					],
+					extraEnv: {
+						...(options.brokerExtraEnv ?? {}),
+						PODA_BROKER_CONFIG: "/broker/config.json",
+						PODA_BROKER_STATE: "/state",
+						PODA_BROKER_CONTROL: "/control",
+					},
+					command: ["node", "/broker/broker.cjs"],
+					tmpfsSizeMb: 16,
+					pidsLimit: 64,
+					memoryMb: 256,
+					cpus: 1,
+				});
+				if (upstreamMode === "real_provider") args.splice(1, 0, "-i");
+				return args;
+			})();
+			const creation = await createPodaOwnedContainer(docker, { name: containerName, runId, createArgs });
+			ownedContainer = creation.container;
+			assertOpen();
+			if (!creation.created) {
+				throw new Error(`broker container create failed: ${(creation.reason ?? "unknown").slice(-500)}`);
+			}
+			if (proxyNetworkName) {
+				const attach = await docker(["network", "connect", proxyNetworkName, containerName]);
+				assertOpen();
+				if (attach.code !== 0) {
+					throw new Error(`broker could not join the proxy network: ${attach.out.slice(-400)}`);
+				}
+			}
+			assertOpen();
+			if (upstreamMode === "real_provider") {
+				credentialChild = spawn("docker", ["start", "-i", containerName], {
+					stdio: ["pipe", "ignore", "ignore"],
+					windowsHide: true,
+				});
+				credentialChild.on("error", () => {
+					credentialChild = null;
+				});
+				credentialChild.stdin?.write(`${options.providerCredential}\n`);
+			} else {
+				const started = await docker(["start", containerName]);
+				assertOpen();
+				if (started.code !== 0) {
+					throw new Error(`broker container start failed: ${started.out.slice(-500)}`);
+				}
+			}
+			for (let i = 0; i < 50; i += 1) {
+				const logs = await docker(["logs", containerName]);
+				assertOpen();
+				if (logs.out.includes("PODA_BROKER_READY")) return;
+				const state = await docker(["inspect", "--format", "{{.State.Running}}", containerName]);
+				assertOpen();
+				if (state.code === 0 && state.out.trim() === "false") {
+					throw new Error(`broker exited before ready: ${logs.out.slice(-800)}`);
+				}
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				assertOpen();
+			}
+			throw new Error("broker did not become ready in time");
+		} catch (err) {
+			if (closing || options.abortSignal?.aborted) {
+				const timeoutMs = options.closeTimeoutMs ?? PODA_DOCKER_CLOSE_TIMEOUT_MS;
+				try {
+					await withPodaDockerDeadline(rawDocker, timeoutMs, async (call) => {
+						// Anything created while closing or aborting goes straight to cleanup and never starts or receives credentials.
+						if (ownedProxy) await removePodaOwnedContainer(call, ownedProxy);
+						if (ownedContainer) await removePodaOwnedContainer(call, ownedContainer);
+						await removeLab(runId, call).catch(() => undefined);
+					});
+				} catch {
+					/* the lease stays and a later sweep verifies labels before touching it */
+				}
+			}
+			throw err;
+		}
+	};
 	const broker: PodaOperationalBroker = {
 		brokerId: `poda-operational-broker:${runId}`,
 		containerName,
@@ -2057,140 +2245,33 @@ export async function startPodaOperationalBroker(
 		isolation: "docker",
 		pipeTarget: () => null,
 		async start() {
-			const net = await docker([
-				"network",
-				"create",
-				"--internal",
-				"--opt",
-				"com.docker.network.bridge.gateway_mode_ipv4=isolated",
-				"--label",
-				`${LAB_LABEL}=${runId}`,
-				networkName,
-			]);
-			if (net.code !== 0) {
-				throw new Error(`broker network create failed: ${net.out.slice(-400)}`);
-			}
-			if (proxyNetworkName) {
-				const proxyNet = await docker([
-					"network",
-					"create",
-					"--internal",
-					"--opt",
-					"com.docker.network.bridge.gateway_mode_ipv4=isolated",
-					"--label",
-					`${LAB_LABEL}=${runId}`,
-					proxyNetworkName,
-				]);
-				if (proxyNet.code !== 0) {
-					throw new Error(`proxy network create failed: ${proxyNet.out.slice(-400)}`);
-				}
-			}
-			const proxyName = `poda-p07-5-egress-${runId}`;
-			if (upstreamMode === "real_provider") {
-				const proxyCreated = await docker(
-					buildP07HardenedDockerCreateArgs({
-						name: proxyName,
-						runId,
-						imageRef: image.immutableRef,
-						networkMode: proxyNetworkName!,
-						networkAliases: ["egress-proxy"],
-						mounts: [{ source: brokerDir, target: "/proxy", readOnly: true }],
-						extraEnv: { ALLOW: "api.commandcode.ai", PORT: "8080" },
-						command: ["node", "/proxy/proxy.mjs"],
-						tmpfsSizeMb: 8,
-						pidsLimit: 32,
-						memoryMb: 128,
-						cpus: 1,
-					}),
-				);
-				if (proxyCreated.code !== 0) {
-					throw new Error(`egress proxy create failed: ${proxyCreated.out.slice(-500)}`);
-				}
-				const proxyStarted = await docker(["start", proxyName]);
-				if (proxyStarted.code !== 0) {
-					throw new Error(`egress proxy start failed: ${proxyStarted.out.slice(-400)}`);
-				}
-				const bridge = await docker(["network", "connect", "bridge", proxyName]);
-				if (bridge.code !== 0) {
-					throw new Error(`egress proxy could not join its egress network: ${bridge.out.slice(-400)}`);
-				}
-			}
-			const created = await docker(
-				(() => {
-					const args = buildP07HardenedDockerCreateArgs({
-						name: containerName,
-						runId,
-						imageRef: image.immutableRef,
-						networkMode: networkName,
-						networkAliases: ["broker"],
-						mounts: [
-							{ source: brokerDir, target: "/broker", readOnly: true },
-							{ source: stateDir, target: "/state", readOnly: false },
-							{ source: controlDir, target: "/control", readOnly: false },
-						],
-						extraEnv: {
-							...(options.brokerExtraEnv ?? {}),
-							PODA_BROKER_CONFIG: "/broker/config.json",
-							PODA_BROKER_STATE: "/state",
-							PODA_BROKER_CONTROL: "/control",
-						},
-						command: ["node", "/broker/broker.cjs"],
-						tmpfsSizeMb: 16,
-						pidsLimit: 64,
-						memoryMb: 256,
-						cpus: 1,
-					});
-					if (upstreamMode === "real_provider") args.splice(1, 0, "-i");
-					return args;
-				})(),
-			);
-			if (created.code !== 0) {
-				throw new Error(`broker container create failed: ${created.out.slice(-500)}`);
-			}
-			if (proxyNetworkName) {
-				const attach = await docker(["network", "connect", proxyNetworkName, containerName]);
-				if (attach.code !== 0) {
-					throw new Error(`broker could not join the proxy network: ${attach.out.slice(-400)}`);
-				}
-			}
-			if (upstreamMode === "real_provider") {
-				credentialChild = spawn("docker", ["start", "-i", containerName], {
-					stdio: ["pipe", "ignore", "ignore"],
-					windowsHide: true,
-				});
-				credentialChild.on("error", () => {
-					credentialChild = null;
-				});
-				credentialChild.stdin?.write(`${options.providerCredential}\n`);
-			} else {
-				const started = await docker(["start", containerName]);
-				if (started.code !== 0) {
-					throw new Error(`broker container start failed: ${started.out.slice(-500)}`);
-				}
-			}
-			for (let i = 0; i < 50; i += 1) {
-				const logs = await docker(["logs", containerName]);
-				if (logs.out.includes("PODA_BROKER_READY")) return;
-				const state = await docker(["inspect", "--format", "{{.State.Running}}", containerName]);
-				if (state.code === 0 && state.out.trim() === "false") {
-					throw new Error(`broker exited before ready: ${logs.out.slice(-800)}`);
-				}
-				await new Promise((resolve) => setTimeout(resolve, 100));
-			}
-			throw new Error("broker did not become ready in time");
+			if (closing) throw new Error("broker is closing; refusing to start");
+			if (options.abortSignal?.aborted) throw new Error("broker aborted before start");
+			if (startPromise) return startPromise;
+			startPromise = doStart();
+			return startPromise;
 		},
 		...brokerControls(controlDir, stateDir),
 		async inspect() {
-			const res = await docker(["inspect", containerName]);
-			if (res.code !== 0) return null;
+			let res: Awaited<ReturnType<Docker>>;
 			try {
-				const parsed = JSON.parse(res.out) as Array<Record<string, unknown>>;
-				return parsed[0] ?? null;
-			} catch {
-				return null;
+				res = await docker(["inspect", containerName]);
+			} catch (err) {
+				throw new Error(`broker inspect failed: ${err instanceof Error ? err.message : String(err)}`);
+			}
+			if (podaContainerConfirmedGone(res)) return null;
+			if (res.code !== 0) throw new Error(`broker inspect failed with code ${res.code ?? "null"}: ${String(res.out).slice(-300)}`);
+			try {
+				const parsed = JSON.parse((res.stdout ?? res.out).trim()) as Array<Record<string, unknown>>;
+				if (!parsed[0] || typeof parsed[0] !== "object") throw new Error("inspect returned no container object");
+				return parsed[0];
+			} catch (err) {
+				throw new Error(`broker inspect output was not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
 			}
 		},
 		async stop() {
+			// Activate closing on entry, before waiting, so any pending create goes straight to cleanup and never starts or receives credentials.
+			closing = true;
 			appendCommand(controlDir, { cmd: "close", at: new Date().toISOString() });
 			await new Promise((resolve) => setTimeout(resolve, 150));
 			try {
@@ -2200,22 +2281,58 @@ export async function startPodaOperationalBroker(
 				// best effort
 			}
 			credentialChild = null;
-			return withPodaDockerDeadline(docker, options.closeTimeoutMs ?? PODA_DOCKER_CLOSE_TIMEOUT_MS, async (call) => {
-				await removeLab(runId, call);
-				const left = await call(["ps", "-aq", "--filter", `label=${LAB_LABEL}=${runId}`]);
-				const leftIds = left.code === 0 ? left.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
-				const netLeft = await call(["network", "ls", "-q", "--filter", `label=${LAB_LABEL}=${runId}`]);
-				const netIds = netLeft.code === 0 ? netLeft.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
-				const leftovers = [...new Set([...leftIds, ...netIds])];
-				const inspect = await call(["inspect", containerName]);
-				return {
-					containerRemoved: podaContainerConfirmedGone(inspect),
-					networkRemoved: netLeft.code === 0 && netIds.length === 0,
-					leftoversFound: leftovers.length > 0,
-					leftoverIds: leftovers,
-					accountingRecords: broker.readAccounting().length,
-				};
-			});
+			const timeoutMs = options.closeTimeoutMs ?? PODA_DOCKER_CLOSE_TIMEOUT_MS;
+			try {
+				return await withPodaDockerDeadline(rawDocker, timeoutMs, async (call) => {
+					const startedAt = Date.now();
+					const filter = ["--filter", `label=${LAB_LABEL}=${runId}`, "--filter", `label=${HOME_LABEL}=${labHomeId()}`];
+					// A creation still in flight when cancellation arrives finishes first, but only within the close deadline:
+					// a Docker call that never answers cannot keep stop() waiting for ever.
+					if (startPromise) {
+						const settled = await Promise.race([
+							startPromise.then(() => true, () => true),
+							new Promise<boolean>((resolve) => {
+								const timer = setTimeout(() => resolve(false), Math.max(1, timeoutMs - (Date.now() - startedAt)));
+								timer.unref?.();
+							}),
+						]);
+						if (!settled) {
+							return {
+								containerRemoved: false,
+								networkRemoved: false,
+								leftoversFound: true,
+								leftoverIds: [containerName, networkName, ...(proxyNetworkName ? [proxyNetworkName] : []), `poda-p07-5-egress-${runId}`],
+								accountingRecords: broker.readAccounting().length,
+							};
+						}
+					}
+					let removeLabOk = true;
+					await removeLab(runId, call).catch(() => {
+						removeLabOk = false;
+					});
+					const left = await call(["ps", "-aq", ...filter]);
+					const leftIds = left.code === 0 ? left.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+					const netLeft = await call(["network", "ls", "-q", ...filter]);
+					const netIds = netLeft.code === 0 ? netLeft.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+					const leftovers = [...new Set([...leftIds, ...netIds])];
+					const inspect = await call(["inspect", containerName]);
+					const containerRemoved = podaContainerConfirmedGone(inspect);
+					const queriesOk = left.code === 0 && netLeft.code === 0;
+					const networkRemoved = netLeft.code === 0 && netIds.length === 0;
+					const leftoversFound = !queriesOk || leftovers.length > 0;
+					// A failed query is not an absence, and an unconfirmed close keeps the lease for a later sweep.
+					if (removeLabOk && queriesOk && leftovers.length === 0 && containerRemoved) releaseLabRun(runId);
+					return {
+						containerRemoved,
+						networkRemoved,
+						leftoversFound,
+						leftoverIds: leftovers,
+						accountingRecords: broker.readAccounting().length,
+					};
+				});
+			} finally {
+				cancelable.dispose();
+			}
 		},
 	};
 	return broker;

@@ -582,7 +582,13 @@ async function runDaemon(): Promise<void> {
 		if (watchdogTimer) clearInterval(watchdogTimer);
 		if (fallbackTimer) clearTimeout(fallbackTimer);
 		// The lab cleans up after itself; this covers a lab process that was killed.
-		if (spec.lab) removeLabSync(spec.runId);
+		if (spec.lab) {
+			try {
+				removeLabSync(spec.runId);
+			} catch (err) {
+				console.error(`No pude limpiar el laboratorio: ${err instanceof Error ? err.message : String(err)}`);
+			}
+		}
 
 		const closedAfterFinish = closedAfterFinishNote;
 		if (closedAfterFinish) {
