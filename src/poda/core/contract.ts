@@ -39,6 +39,8 @@ export interface CoreRequest {
 	/** A run to go on with. */
 	readonly sessionId: string | null;
 	readonly askedBy: string;
+	/** Stable identity of the conversation or task that asks; absent when there is none, and then nothing is followed. */
+	readonly conversationId?: string;
 }
 
 export type CoreRefusal =
@@ -73,13 +75,35 @@ export interface CoreEvidence {
 export type CoreEventBody =
 	| { readonly kind: "started"; readonly destination: CoreDestination }
 	/** `tokens`: the most that it may cost, as it was estimated. If nobody ever says what it cost, that is what counts. */
-	| { readonly kind: "model_request"; readonly request: string; readonly turn: number; readonly concluding: boolean; readonly tokens: number }
+	| {
+			readonly kind: "model_request";
+			readonly request: string;
+			readonly turn: number;
+			readonly concluding: boolean;
+			readonly tokens: number;
+			/** Which readings were in the messages this request carried, so they count as seen only if it really left. */
+			readonly carried?: readonly string[];
+		}
 	| { readonly kind: "model_answer"; readonly request: string; readonly account: TokenAccount | null; readonly servedModel: Known<string>; /** What counts for it in the margin: what the provider said, or as it was estimated then. */ readonly tokens: number }
 	/** `uncertain` false: it was refused or never left, so it cost nothing. */
 	| { readonly kind: "model_failed"; readonly request: string; readonly uncertain: boolean }
 	| { readonly kind: "tool_requested"; readonly call: string; readonly tool: string; readonly what: string }
 	| { readonly kind: "tool_denied"; readonly call: string; readonly why: string }
-	| { readonly kind: "tool_done"; readonly call: string; readonly evidence: readonly CoreEvidence[]; readonly note: string }
+	| { readonly kind: "tool_done"; readonly call: string; readonly evidence: readonly CoreEvidence[]; readonly note: string; /** Identity of this concrete reading. */ readonly reading?: string }
+	/** An old reading was taken out to make room; only what was asked and where stays, never its text. One event for the whole batch. */
+	| {
+			readonly kind: "tool_compacted";
+			readonly call: string;
+			readonly what: string;
+			/** The exact line left in place of the reading, so a later run rebuilds the same messages. */
+			readonly line?: string;
+			/** Which answer asked for it, counted from one in the chain. */
+			readonly fromAnswer?: number;
+			/** Where the compacted reading looked, for an individual event. */
+			readonly evidence?: readonly CoreEvidence[];
+			/** All the readings taken out in this batch; an individual event may have only the fields above. */
+			readonly items?: readonly { readonly call: string; readonly what: string; readonly line?: string; readonly fromAnswer?: number; readonly evidence?: readonly CoreEvidence[] }[];
+		}
 	| { readonly kind: "limit"; readonly limit: CoreLimit }
 	| { readonly kind: "ended"; readonly outcome: CoreOutcome };
 export type CoreEvent = CoreEventBody & { readonly seq: number; readonly at: string };
@@ -121,6 +145,8 @@ export interface CoreResult {
 	readonly notes: readonly string[];
 	/** It had to be ended from outside, and nobody could confirm that it was: it may go on, and spend. */
 	readonly unconfirmed?: true;
+	/** Whether another run can go on from this one: requests and tokens are left, and the conversation is known. */
+	readonly canFollow?: boolean;
 }
 
 export interface CoreSnapshot {

@@ -1,6 +1,6 @@
 # PODA Core: un agente propio que lee por API
 
-**Experimental y apagado por defecto** (#883, #884 y la primera parte de #885). No forma parte de la 2.6.0. Solo se ha probado con proveedores simulados: que funcione con el simulador no demuestra que funcione con uno real.
+**Experimental y apagado por defecto** (#883, #884 y #885). No forma parte de la 2.6.0. Solo se ha probado con proveedores simulados: que funcione con el simulador no demuestra que funcione con uno real.
 
 ## Qué es
 
@@ -47,7 +47,7 @@ Para apagarlo, quita el archivo o pon `"enabled": false`, y reinicia. Los regist
 
 Pide «que `core.lectura` busque dónde se define…». Antes de gastar, la lista de agentes enseña el proveedor y el modelo. La respuesta termina con dos datos que anota PODA, no el modelo:
 
-- **Leído de verdad:** archivos y líneas que recibió.
+- **Leído de verdad:** archivos y líneas que llegaron a recibir el modelo en algún momento de la ejecución, aunque después se hayan compactado.
 - **Citas sin leer:** líneas que nombra y no llegó a ver.
 
 ## Planes de varios pasos
@@ -100,6 +100,67 @@ Límites de los planes:
 - Si aparece un archivo nuevo mientras el plan trabaja, las búsquedas ya hechas no se repiten. Solo se nota al seguirlo.
 - Que una cita se haya leído no demuestra que lo que se dice de ella sea cierto: eso depende del auditor.
 - Que un texto hable de datos delicados se decide por sus palabras. Puede rechazar uno inofensivo, y no reconoce uno que no las use.
+
+## Seguir la ejecución de un agente suelto
+
+Si un agente de PODA Core se queda a medias o se corta, la respuesta dice en una línea cómo seguir. Se manda otra vez lo mismo que se pidió (si el encargo llevaba `files`, también) con `run` y el identificador que dio la respuesta:
+
+```json
+{ "need": "Dónde se define el saludo", "agent": "core.lectura", "files": ["src/saludo.ts"], "run": "CORE-20260101000000-core.lectura-00000000" }
+```
+
+Solo se sigue si es el mismo agente, el mismo encargo, la misma carpeta, la misma configuración y la misma conversación o tarea. La conversación no se identifica por la pantalla —dos ventanas o un reinicio podrían compartir una pantalla desconocida—: se usa el identificador estable de la tarea de PODA o, si no hay tarea, el de la sesión del orquestador (`cli` y sesión). Si no hay ninguno de los dos, no se sigue nada y no se ofrece seguir. Si el identificador no existe, no es de PODA Core o es de otra ejecución, se rechaza con un mensaje claro y no se gasta. Una petición sin `run` empieza de cero.
+
+**Se sigue a mano y es una decisión explícita.** Si una petición al modelo quedó sin respuesta, pudo cobrarse ya, y al seguirla el modelo puede volver a pedir algo parecido y cobrarse otra vez; PODA no lo reintenta solo, pero tampoco lo impide. Lo que quedó sin respuesta sigue contando como incierto y se descuenta por su máximo del margen de la ejecución que sigue, sin sumar dos veces su gasto.
+
+Cada ejecución tiene como mucho una continuación para siempre: un archivo `<id>.next` en la carpeta de diarios que se publica entero y sin pisar nada (si ya existe, no se sustituye), y no se borra ni se recupera. Lo publica el proceso que va a hacer las peticiones, no el que lo lanzó.
+
+**El diario es una máquina de estados.** Hay un único reductor puro (`reduceJournal` en `journal.ts`) que convierte los eventos en el estado de la ejecución o en el motivo por el que el diario no se puede leer; lo usan la admisión, la reproducción y la cuenta. Son imposibles y dejan el diario ilegible: `taken` en una raíz, `ended: incomplete` con una petición propia sin respuesta, una herramienta cuyos eventos no corresponden a una llamada de una respuesta anterior, y dos resultados para la misma llamada. Cada llamada de una respuesta tiene exactamente un resultado (`tool_done` o `tool_denied`); si el proceso murió antes de tenerlo, la reproducción lo reconstruye con una denegación y nunca deja una llamada sin resultado ni dos mensajes para la misma.
+
+**Formato y versión.** El formato actual es la versión 2: la cabecera lleva `"version": 2`. Los diarios sin `version` son de la versión 1 (anteriores). En una continuación, la cabecera declara lo que hereda (`requests`, `pending`, `pendingTokens` y `read`) y los eventos volcados antes de `taken` tienen que cuadrar con esa declaración y con la ejecución anterior; si no se puede demostrar completa (por ejemplo, diarios de `e60169c`, que escribía `taken` antes de la herencia), se rechaza con un motivo claro y no se gasta. Los diarios de raíz sin `taken` siguen aceptándose con o sin versión.
+
+**Cola incompleta frente a corrupción interior.** Una última línea cortada, sin su salto de línea, es una escritura parcial: se deja fuera y la ejecución se recupera. Cualquier otra línea dañada, o una línea cortada con salto de línea, es corrupción interior y se rechaza. Tras una escritura fallida (error de escritura o `fsync`) el diario no admite más líneas detrás: si falla `taken`, `started`, `model_request`, `model_answer` o `ended`, no se añade nada después de la cola cortada. Al recuperar, toda petición cuyo cierre (`model_answer` o `model_failed` no incierto) no conste cuenta como pendiente y se descuenta por su máximo.
+
+**Secuencia exacta de una continuación.** No se altera el orden y cada paso comprueba lo que necesita antes de pasar al siguiente:
+
+1. Leer el diario de la ejecución anterior (A) entero con el reductor: cabecera, formato, orden, estado de las peticiones y de las herramientas; una cola cortada se deja fuera y la corrupción interior o un estado imposible se rechazan.
+2. Comprobar que el dueño de A está muerto, con su PID y su hora de arranque válida. Sin hora de arranque legible no se acepta ni siquiera `ESRCH` como muerte. Si sigue vivo, si no se puede saber o hay duda, se rechaza sin gastar.
+3. Volver a leer A entera desde el disco **siempre que no haya `ended`**, aunque la primera lectura pareciera una continuación a medias, y repetir todas las comprobaciones sobre esa segunda lectura: entre la primera y la muerte A pudo pedir más, terminar o ser seguida. Solo la segunda lectura decide si se retrocede a su antecesor por ser media continuación.
+4. Preparar la continuación (B) en su propio diario, versión 2: escribir en un solo volcado la cabecera que hereda de A (encargo, conversación, lo pendiente y su tope de tokens, las lecturas y las peticiones contadas) y TODOS los eventos heredados de A (respuestas del modelo, lecturas entregadas o rechazadas, compactaciones y lo que quedó sin respuesta). El reductor contrasta la herencia declarada con esos eventos antes de `taken`. B aún no es visible para nadie: no hay enlace que la publique.
+5. Comprobar otra vez la cancelación y el plazo. La cancelación del proceso hijo se observa de forma síncrona con una marca que escribe el padre antes de publicar: si se canceló o venció, no se publica B, no se consume A y no se manda ninguna petición.
+6. Publicar `A.next` con el identificador de B, entero y sin pisar nada. Primero se escribe y sincroniza la marca del temporal (con identidad de proceso); si la marca no se puede escribir, no se crea el temporal. Después temporal, `fsync` y enlace duro. La marca se conserva hasta confirmar el borrado del temporal o `ENOENT`. Si el enlace ya existe, otro ganó: se rechaza sin gastar y sin borrar el enlace ajeno.
+7. Escribir `taken` en el diario de B, sincronizado. Desde aquí B es la única continuación de A.
+8. Comprobar cancelación y plazo y hacer la primera petición.
+
+**Qué pasa si el proceso muere o falla la escritura en cada hueco:**
+
+| Muere entre | Qué queda | Qué se puede hacer |
+| --- | --- | --- |
+| Pasos 1 y 4 | Nada escrito por B | A se puede seguir otra vez |
+| Paso 4 y 5 | El diario de B con la cabecera y lo heredado, sin `A.next` | B no se admite como continuación (nadie la publicó); A se puede seguir otra vez y el diario huérfano de B no cuenta |
+| Paso 5 y 6 | Nada publicado | A se puede seguir otra vez; lo escrito para B no se toma por una continuación |
+| Paso 6 y 7, o fallo al escribir `taken` | `A.next` apunta a B y B tiene ya todo lo heredado, sin `taken` (o con `taken` cortado) | B se sigue desde la petición que la nombró si su dueño está muerto; como A la publicó, se admite y conserva todo lo heredado |
+| Paso 7 y 8, o fallo en `started`, `model_request`, `model_answer` o `ended` | B con `taken` y una cola incompleta como mucho; ninguna línea detrás del fallo | B se sigue desde lo que consta; lo heredado no se pierde ni se cuenta dos veces; toda petición sin cierre consta como pendiente y se descuenta |
+
+**Qué se recupera y qué no.** Se recupera una escritura parcial en la última línea (esa línea se descarta), un fallo de `fsync` tras escribir una línea completa, y la cadena sigue tras un fallo en `taken`, `started`, `model_request`, `model_answer` o `ended`. No se recupera la corrupción interior ni un diario con estados imposibles (incluido `taken` en una raíz o `ended: incomplete` con una petición propia abierta): se rechazan. Tampoco se acepta una continuación cuya herencia no se pueda demostrar completa. Una pérdida de alimentación no está demostrada: se sincronizan los archivos (temporal, marca y diario), pero no el directorio que contiene los enlaces, así que no se puede garantizar que el nombre publicado sobreviva a un corte de corriente.
+
+Lo que se escribe antes del enlace es lo que permite que un corte después del enlace no pierda respuestas del modelo, tokens, turnos ni evidencia. Un `model_request` escrito antes de enviar la petición cuenta como pendiente si el proceso muere antes de recibir la respuesta; solo lo que llevó una petición que de verdad salió cuenta como visto por el modelo.
+
+No se puede seguir una ejecución cuyo proceso siga vivo —se sabe por su diario y por su PID con la hora de arranque—, ni una que ya tenga continuación: el rechazo dice cuál es la última de la cadena. Si no se puede saber si sigue viva, o el diario o el enlace no se pueden leer, se rechaza y se dice por qué; nunca se toma lo ilegible por ausente. Un diario antiguo sin PID ni hora de arranque, y sin `ended`, tampoco se sigue. Un diario ilegible nunca libera a un dueño vivo. Una continuación que no llegó a anotar `taken` solo vale si la anterior la publicó a ella como su siguiente; así no sirve de puerta trasera para seguir a la anterior. Si el enlace no se puede publicar (por ejemplo, en un disco que no admite enlaces duros), no se hace ninguna petición. No se publica sin identidad de proceso (PID y hora de arranque), y un `null` al leerla no se guarda en caché.
+
+`maxTurns` cuenta todas las peticiones de la cadena, también las inciertas y las descartadas. Para ofrecer seguir y para admitir la continuación se usa la misma cuenta sobre los mensajes que de verdad se van a reconstruir, teniendo en cuenta lo que se puede compactar: no se sigue si ya terminó, si un archivo fue retirado o si no queda ni una petición de cierre. Tampoco se ofrece seguir si ya no queda margen de peticiones o de tokens.
+
+## Cuando no cabe en el margen
+
+Cada petición vuelve a enviar toda la conversación. Si no cabe o hay que concluir por falta de margen, PODA retira en un solo lote las lecturas antiguas de `search` y `read` que salieron bien, de la más vieja a la más nueva, y deja en su sitio una línea con lo que se pidió, el archivo y las líneas, y que se puede volver a pedir. No toca las de la última respuesta del modelo ni pide al modelo que resuma: no hace ninguna petición de más.
+
+No se retiran las instrucciones, el encargo, los archivos señalados, lo de otros pasos, lo que dijo el modelo, los rechazos ni los avisos de cambio (estos se conservan aunque se quite su contenido). Solo se compacta lo que el modelo ya recibió, nunca una lectura nueva ni una que cambió hasta que la reciba de verdad; la evidencia y la nota de que se usó el valor actual solo cuentan si la petición llegó a salir. No se sustituye nada si la línea que quedaría no es más corta que lo que sustituye. Si ni siquiera compactando cabe un resultado nuevo, no se compacta nada y se rechaza ese resultado. Antes de abortar por falta de margen de peticiones, tiempo o repeticiones también se intenta compactar.
+
+Lo que se retira se puede volver a pedir: no cuenta como repetido y se lee otra vez con los permisos de ese momento, hasta que se acaba por los límites de siempre. La evidencia y las cuentas no cambian; una retirada de archivo detiene igual la ejecución. El aviso de búsqueda incompleta se conserva tal cual, y la línea dice que volver a pedirla leerá lo que haya entonces. Las rutas y los textos que vienen del proyecto o del modelo se escapan y se acotan, para que ningún corchete ni separador Unicode pueda imitar un aviso de PODA. Queda anotado en el diario como `tool_compacted`, con la línea exacta y la evidencia, en un solo evento y un solo volcado a disco por lote; el lector también acepta el evento individual de diarios anteriores. El contenido compactado se libera: no llega a la pantalla ni al registro de delegación.
+
+Al seguir una ejecución que compactó, el diario dice qué se compactó y se reconstruyen los mismos mensajes que vio el modelo: una lectura ya compactada se reconstruye con su línea y su evidencia guardadas, sin reabrir el archivo. La conversación se reconstruye por respuesta y por llamada, con exactamente un resultado por llamada. La evidencia y las notas de una lectura nueva o cambiada van ligadas a la identidad concreta de esa lectura y solo cuentan si viajó en una petición que de verdad salió. La sustitución se decide comparando los bytes del mensaje ya serializado, no solo los del contenido. Volver a leer algo compactado no aparece como repetido y una lectura ya compactada no se rechaza por no caber. Lo que se vuelve a leer en la continuación también se puede compactar.
+
+En una prueba con proveedor simulado, con un archivo fijo de 120 líneas, se ahorraron 3.459 tokens estimados (10.375 bytes); es una simulación, no una medida real.
 
 ## La misma evidencia para una CLI y para una API
 
@@ -159,7 +220,7 @@ El mismo encargo de lectura por las dos vías, con proveedores simulados. **No c
 - `/limite` y `/cuota` no miden estas cuentas, y no se calcula su costo en dinero.
 - La pantalla no enseña el detalle de una ejecución de PODA Core, solo su progreso y su resultado.
 - Escribir a `core.lectura` desde la pantalla no funciona: solo se llega por `idu_do`.
-- Un plan se puede seguir desde `idu_do`. Un agente suelto no: está hecho y probado en el motor, pero `idu_do` todavía no lo pide.
+- Un plan y un agente suelto se pueden seguir desde `idu_do`. Para un agente suelto se repite el mismo `need`, `agent` y, si los hubo, `files`, con `run`, y solo desde la misma conversación o tarea con identidad estable. Para un plan se repite el mismo plan con `resume`; seguir un plan no exige la misma conversación, solo el mismo plan, archivos, carpeta y configuración.
 - No recibe habilidades, instrucciones del proyecto ni servidores MCP. Si se le piden habilidades, lo dice y no empieza.
 - Un plan no espera sitio: si uno de sus agentes ya tiene todos sus trabajos ocupados, no empieza.
 - Que retires un archivo a mitad de trabajo se nota si el encargo tiene una tarea de PODA. Si esa tarea no se puede leer, el agente se detiene.
@@ -190,6 +251,7 @@ Todo vive en `src/poda/core/`. El resto de PODA solo lo conoce donde `idu_do` ab
 | `plan-runner.ts` | Hacer los pasos en su orden y decir qué quedó comprobado |
 | `budget.ts` | Los tokens de un plan: lo apartado, lo prestado y lo gastado |
 | `places.ts` | Cuántos trabajos tiene cada agente a la vez |
+| `reservations.ts` | El único sucesor de cada ejecución (`<id>.next`), publicado sin pisar, y si otra puede seguirla |
 | `plan-journal.ts` | El registro de un plan, para poder seguirlo |
 
 ### Decisiones
@@ -260,6 +322,6 @@ Sale de leer los adaptadores, no de ejecutarlas con cuentas reales. Los detalles
 
 ## Probarlo
 
-`test/poda-core-contract.test.ts`, `test/poda-core-engine.test.ts`, `test/poda-core-process.test.ts` para el proceso aparte, `test/poda-core-evidence.test.ts` para la evidencia de las dos vías y `test/poda-core-plan.test.ts` para los planes. La segunda levanta un servidor en este equipo y recorre el camino completo desde `idu_do`: respuesta en trozos, cortada o ilegible, error, redirección, cancelación, límite y reanudación.
+`test/poda-core-contract.test.ts`, `test/poda-core-engine.test.ts`, `test/poda-core-process.test.ts` para el proceso aparte, `test/poda-core-evidence.test.ts` para la evidencia de las dos vías, `test/poda-core-plan.test.ts` para los planes, `test/poda-core-follow.test.ts` para seguir la ejecución de un agente suelto desde `idu_do` (también con el proceso hijo real y un servidor HTTP local en `127.0.0.1`) y `test/poda-core-compact.test.ts` para retirar lecturas antiguas cuando falta margen. La segunda levanta un servidor en este equipo y recorre el camino completo desde `idu_do`: respuesta en trozos, cortada o ilegible, error, redirección, cancelación, límite y reanudación.
 
 Falta, y necesita permiso para gastar: una petición real a un proveedor.

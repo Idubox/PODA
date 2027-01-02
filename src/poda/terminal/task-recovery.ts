@@ -33,7 +33,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { renameOver } from "../../json-file.js";
 import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
-import { askStartTime, linuxProcessStart, parseStart, sameStart, startText, windowsPowerShell, type ProcessStart } from "../../process-start.js";
+import { askStartTime, linuxProcessStart, parseStart, processStartSync, sameStart, startText, type ProcessStart } from "../../process-start.js";
 import { redactSecretsInText } from "../../security-scan.js";
 import { readPackageVersion } from "../../version.js";
 import { turnLink, type PodaTurnLink } from "./intent.js";
@@ -463,21 +463,6 @@ function ownProcessStart(): ProcessStart | null {
 		}, () => undefined);
 	}
 	return ownStartCache;
-}
-
-/**
- * The same reading as askStartTime, synchronously: only used when a lock is already contended and stale. `clock`: as a time
- * of the day, which the date of a file can be compared with; Linux gives another thing by default.
- */
-function processStartSync(pid: number, clock = false): ProcessStart | null {
-	if (!Number.isInteger(pid) || pid <= 0) return null;
-	if (process.platform === "linux" && !clock) return linuxProcessStart(pid);
-	if (process.platform === "win32") {
-		const run = spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`], { encoding: "utf8", timeout: 3_000, windowsHide: true });
-		return run.status === 0 ? parseStart((run.stdout ?? "").trim()) : null;
-	}
-	const run = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 3_000, windowsHide: true, env: { ...process.env, LC_ALL: "C" } });
-	return run.status === 0 ? parseStart((run.stdout ?? "").trim()) : null;
 }
 
 interface PathSnapshot {

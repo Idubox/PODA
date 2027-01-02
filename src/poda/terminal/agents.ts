@@ -116,6 +116,8 @@ export interface PodaAgentReply {
 	readonly failureOrigin?: FailureOrigin;
 	/** What it had written when it was stopped. */
 	readonly partial?: string;
+	/** PODA Core says whether another run can go on from this one. */
+	readonly canFollow?: boolean;
 }
 
 export { endRun, type PodaStopOutcome } from "./run-stop.js";
@@ -213,6 +215,8 @@ export interface PodaAgentPort {
 	pingModel?(params: { readonly model: string; readonly harness?: string; readonly workingDir: string }): Promise<{ readonly ok: boolean; readonly message: string }>;
 	/** Looks at the project as a run begins; what it gives back says, once it ended, what changed since. Absent: nobody looks. */
 	watch?(workingDir: string): Promise<() => Promise<NonNullable<PodaDelegationRecord["seen"]>>>;
+	/** Whether an earlier run of that agent can go on, asked for by its id beside the same `need`. Absent: it cannot. */
+	follows?(slot: string): boolean;
 	resolveProfile?(params: { readonly slot: string; readonly task: string; readonly files: readonly string[]; readonly fleet?: string; readonly dataFloor?: "libre" | "normal" | "critico"; readonly workingDir: string }): (Partial<PodaResolvedProfile> & { readonly canWrite?: boolean; readonly fleet?: string }) | { readonly error: string };
 	send(params: {
 		readonly slot: string;
@@ -226,6 +230,8 @@ export interface PodaAgentPort {
 		readonly contextFiles?: readonly string[];
 		/** Who asked, written in the run: `poda-terminal:<screen>:<turn>`. It is how a run is told to be this screen's. */
 		readonly parent?: string;
+		/** Stable identity of the conversation or task that asks, when known. Following a PODA Core run needs it. */
+		readonly conversationId?: string;
 		/** A fleet to go up to, never down: the data floor of what the user said. */
 		readonly fleet?: string;
 		/** Minimum data tier already known from the conversation; never lowers the task's floor. */

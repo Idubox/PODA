@@ -2,7 +2,7 @@
  * When a process began. A pid alone is not an identity: the system hands it out again. The pid together with the moment the system says
  * that it was created is one, so the runner writes both in the record of a run and whoever ends it later compares them.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 const START_TIME_DEADLINE_MS = 8_000;
@@ -69,6 +69,18 @@ export async function askStartTime(pid: number): Promise<ProcessStart | null> {
 	if (left > 1_000) return null;
 	await new Promise((resume) => setTimeout(resume, left));
 	return askStartTime(pid);
+}
+
+/** The same reading as `askStartTime`, synchronously: only used when a lock is already contended or stale. `clock`: a time of the day. */
+export function processStartSync(pid: number, clock = false): ProcessStart | null {
+	if (!Number.isInteger(pid) || pid <= 0) return null;
+	if (process.platform === "linux" && !clock) return linuxProcessStart(pid);
+	if (process.platform === "win32") {
+		const run = spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToString('o')`], { encoding: "utf8", timeout: 3_000, windowsHide: true });
+		return run.status === 0 ? parseStart((run.stdout ?? "").trim()) : null;
+	}
+	const run = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 3_000, windowsHide: true, env: { ...process.env, LC_ALL: "C" } });
+	return run.status === 0 ? parseStart((run.stdout ?? "").trim()) : null;
 }
 
 function askDate(pid: number): Promise<number | null> {

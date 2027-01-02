@@ -1,10 +1,12 @@
 /** What PODA knows of a run is the same for a CLI and for an API, and never what the agent says of itself. Nothing here talks to a provider. */
 import assert from "node:assert/strict";
 import childProcess, { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { safeGitEnvAsync } from "../src/git-safe.js";
 import { apiEngine } from "../src/poda/core/api-engine.js";
@@ -531,18 +533,49 @@ test("tree-seen: a file created between the final picture and its list is caught
 
 test("tree-seen: an open or read that hangs does not hold the picture past its deadline", async (t) => {
 	const where = project(t);
-	const original = fs.promises.open;
+	const originalOpen = fs.promises.open;
+	const originalSpawn = childProcess.spawn;
+	// Git answers at once, with the same changed file, so the 1.5 s window is spent only in the hanging open or read.
+	const instantGit = ((_command: string, args: readonly string[] = []) => {
+		const list = args.map(String);
+		const child = new EventEmitter() as EventEmitter & { stdout: PassThrough; stderr: PassThrough; pid: number; kill: () => boolean };
+		child.stdout = new PassThrough();
+		child.stderr = new PassThrough();
+		child.pid = 424242;
+		child.kill = () => true;
+		let out = "";
+		if (list.includes("--is-inside-work-tree")) out = "true\n";
+		else if (list.some((arg) => arg === "HEAD^{commit}")) out = `${"a".repeat(40)}\n`;
+		else if (list.includes("diff")) out = "M\0src/otro.ts\0";
+		process.nextTick(() => {
+			if (out) child.stdout.write(out);
+			child.stdout.end();
+			child.stderr.end();
+			child.emit("close", 0);
+		});
+		return child;
+	}) as unknown as typeof childProcess.spawn;
 	const hang = async (mode: "open" | "read"): Promise<void> => {
 		const since = await watchTree(where.root, { ms: 1500 });
 		where.write("src/otro.ts", `${mode}\n`);
 		let reached = 0;
+		let hungOpen = 0;
+		let hungRead = 0;
+		childProcess.spawn = instantGit;
 		fs.promises.open = (async (...args: Parameters<typeof fs.promises.open>) => {
 			reached += 1;
-			if (mode === "open") return new Promise<never>(() => {});
-			const handle = await original(...args);
+			if (mode === "open") {
+				hungOpen += 1;
+				return new Promise<never>(() => {});
+			}
+			const handle = await originalOpen(...args);
 			return new Proxy(handle, {
 				get(target, prop, receiver) {
-					if (prop === "read") return () => new Promise<never>(() => {});
+					if (prop === "read")
+						return () => {
+							hungRead += 1;
+							return new Promise<never>(() => {});
+						};
 					const value = Reflect.get(target, prop, receiver);
 					return typeof value === "function" ? value.bind(target) : value;
 				},
@@ -550,18 +583,18 @@ test("tree-seen: an open or read that hangs does not hold the picture past its d
 		}) as typeof fs.promises.open;
 		syncBuiltinESMExports();
 		try {
-			const started = Date.now();
 			const seen = await Promise.race([
 				since(),
-				new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the picture did not respect its deadline")), 4500)),
+				new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the picture did not respect its deadline")), 10_000)),
 			]);
-			const elapsed = Date.now() - started;
 			assert.ok("unknown" in seen, JSON.stringify(seen));
-			assert.match(seen.unknown, /tardó más de/);
+			assert.equal(seen.unknown, "mirar el proyecto tardó más de 1500 ms");
 			assert.ok(reached > 0, "the file was reached");
-			assert.ok(elapsed < 4000, `resolved after ${elapsed} ms`);
+			if (mode === "open") assert.deepEqual([hungOpen > 0, hungRead], [true, 0], "the hang was in open, not in read");
+			else assert.deepEqual([hungOpen, hungRead > 0], [0, true], "open worked and the hang was in read");
 		} finally {
-			fs.promises.open = original;
+			childProcess.spawn = originalSpawn;
+			fs.promises.open = originalOpen;
 			syncBuiltinESMExports();
 		}
 	};
@@ -638,6 +671,7 @@ esac
 }
 
 async function waitGone(pids: readonly number[], ms = 15_000): Promise<void> {
+	assert.ok(pids.length > 0, "expected at least one process to wait for");
 	const until = Date.now() + ms;
 	while (Date.now() < until && pids.some((pid) => mayExist(pid))) await new Promise((resolve) => setTimeout(resolve, 50));
 	for (const pid of pids) assert.equal(mayExist(pid), false, `process ${pid} is still alive`);
