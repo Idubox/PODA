@@ -190,6 +190,31 @@ function recordQuietly(ledger: PodaDelegationLedger | undefined, entry: PodaDele
 	}
 }
 
+/** Whether the opt-in passive note is on. Absent means off, whatever the environment says only when explicitly enabled. */
+function reserveShadowOn(options: DelegateToolOptions): boolean {
+	if (options.reserveShadow !== undefined) return options.reserveShadow;
+	return process.env.PODA_RESERVE_SHADOW === "1";
+}
+
+/** Minimal passive note of a refused delegation: no request text, no path, no new identifier, never changes the answer. */
+function noteLimitHit(options: DelegateToolOptions, limitHit: "per_turn" | "at_once", asked: string, wrote: boolean): void {
+	if (!reserveShadowOn(options)) return;
+	recordQuietly(options.ledger, {
+		v: 1,
+		at: new Date().toISOString(),
+		kind: "held",
+		parent: options.parent ?? null,
+		asked,
+		slot: null,
+		words: [],
+		needHash: "",
+		files: 0,
+		labels: [],
+		limitHit,
+		wrote,
+	});
+}
+
 export function podaArmarioRequestLogPath(iduHome: string = getIduHome()): string {
 	return join(podaLearningDir(iduHome), "requests", `${Date.now()}-${randomUUID()}.jsonl`);
 }
@@ -249,6 +274,8 @@ export interface DelegateToolOptions {
 	readonly reads?: (size: PodaReadSize) => void;
 	/** The random source of the shadow choice. Tests pass their own. */
 	readonly random?: () => number;
+	/** Opt-in passive note when a turn limit refuses a delegation; off by default and never changes the answer. */
+	readonly reserveShadow?: boolean;
 	/** What the user writes to the orchestrator during this turn. */
 	readonly inbox?: PodaUserInbox;
 	/** The user's messages arrive through the CLI's stdin: this server only wakes waits and never takes or pastes them. */
@@ -3452,8 +3479,14 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	if (options.closed?.value) return text("The orchestrator is gone: nothing was started.", true);
 	const started: NonNullable<DelegateToolOptions["started"]> = options.started ?? { count: 0 };
 	const atOnce = (): number => (options.active?.size ?? 0) + (started.starting ?? 0);
-	if (atOnce() >= MAX_AT_ONCE) return text(`Too many delegations at once (${MAX_AT_ONCE}). Wait for one to finish.`, true);
-	if (started.count >= MAX_PER_TURN) return text(`This turn already started ${MAX_PER_TURN} delegations. Answer with what you have.`, true);
+	if (atOnce() >= MAX_AT_ONCE) {
+		noteLimitHit(options, "at_once", agentRef, canWrite);
+		return text(`Too many delegations at once (${MAX_AT_ONCE}). Wait for one to finish.`, true);
+	}
+	if (started.count >= MAX_PER_TURN) {
+		noteLimitHit(options, "per_turn", agentRef, canWrite);
+		return text(`This turn already started ${MAX_PER_TURN} delegations. Answer with what you have.`, true);
+	}
 	let guessSuffix = "";
 	let hint: { readonly state: NeedPredictionState; readonly files: readonly PredictedFile[] } | null = null;
 	if (options.clean && (inside as string[]).length === 0) {
@@ -3468,8 +3501,14 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 			guessSuffix = `\n\nPODA's guess of where to look (it may be wrong): ${named.map((file) => file.path).join(", ")}`;
 		}
 	}
-	if (atOnce() >= MAX_AT_ONCE) return text(`Too many delegations at once (${MAX_AT_ONCE}). Wait for one to finish.`, true);
-	if (started.count >= MAX_PER_TURN) return text(`This turn already started ${MAX_PER_TURN} delegations. Answer with what you have.`, true);
+	if (atOnce() >= MAX_AT_ONCE) {
+		noteLimitHit(options, "at_once", agentRef, canWrite);
+		return text(`Too many delegations at once (${MAX_AT_ONCE}). Wait for one to finish.`, true);
+	}
+	if (started.count >= MAX_PER_TURN) {
+		noteLimitHit(options, "per_turn", agentRef, canWrite);
+		return text(`This turn already started ${MAX_PER_TURN} delegations. Answer with what you have.`, true);
+	}
 	started.count += 1;
 	started.starting = (started.starting ?? 0) + 1;
 	let waiting = true;

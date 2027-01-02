@@ -240,6 +240,11 @@ export interface PodaDelegationRecord {
 	readonly verdict?: PodaAuditVerdict;
 	/** Where agents of the role were close: the one PODA would have chosen. Recorded only, never acted on (shadow mode). */
 	readonly shadow?: PodaShadowChoice;
+	/**
+	 * Passive note of a delegation refused by a turn limit, only when the opt-in shadow option is on: no text, path or new id.
+	 * Absent by default; when absent nothing changes.
+	 */
+	readonly limitHit?: "per_turn" | "at_once";
 	/** For kind `turn`: the orchestrator turn that ended, joined to its agents by `parent`. */
 	readonly turn?: PodaTurnRecord;
 }
