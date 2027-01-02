@@ -155,20 +155,26 @@ test("results: only direct edit counts, undo takes one back without going below 
 	assertWidth(out);
 });
 
+const TREE_DIGEST = "tree-digest-results-1";
+const WORK_EVIDENCE = { state: "changed_attributed" as const, complete: true, attributed: ["src/w2.ts"], blocksVerification: false, treeDigest: TREE_DIGEST };
+const AUDIT_EVIDENCE_OK = { state: "unchanged" as const, complete: true, blocksVerification: false, treeDigest: TREE_DIGEST };
+const READ_W2_CURRENT = { files: ["src/w2.ts"], coverage: "full" as const, hashes: { "src/w2.ts": "w2" }, treeDigest: TREE_DIGEST };
+const STAGE_NOW = { currentTreeDigest: TREE_DIGEST };
+
 test("results: duplicated audits of the same work count once, and quality comes only from audits and corrections", () => {
 	const parent = "poda-terminal:t:7";
 	const history = [
 		run("work-1", { at: ago(40), parent, runId: "IDU-w1", wrote: true }),
-		run("work-2", { at: ago(41), parent: "poda-terminal:t:8", runId: "IDU-w2", wrote: true, changed: ["src/w2.ts"], fileHashes: { "src/w2.ts": "w2" } }),
+		run("work-2", { at: ago(41), parent: "poda-terminal:t:8", runId: "IDU-w2", wrote: true, changed: ["src/w2.ts"], fileHashes: { "src/w2.ts": "w2" }, fileEvidence: WORK_EVIDENCE }),
 		run("work-3", { at: ago(42), parent: "poda-terminal:t:9", runId: "IDU-w3", wrote: true }),
 		run("audit-1", { at: ago(30), audited: "IDU-w1", defects: 3, runId: "IDU-a1" }),
 		run("audit-1", { at: ago(29), audited: "IDU-w1", defects: 2, runId: "IDU-a2" }),
-		run("audit-1", { at: ago(28), audited: "IDU-w2", clean: true, evidence: READ_W2, runId: "IDU-a3" }),
-		run("audit-1", { at: ago(27), audited: "IDU-w2", clean: true, evidence: READ_W2, runId: "IDU-a4" }),
+		run("audit-1", { at: ago(28), audited: "IDU-w2", clean: true, evidence: READ_W2_CURRENT, fileEvidence: AUDIT_EVIDENCE_OK, runId: "IDU-a3" }),
+		run("audit-1", { at: ago(27), audited: "IDU-w2", clean: true, evidence: READ_W2_CURRENT, fileEvidence: AUDIT_EVIDENCE_OK, runId: "IDU-a4" }),
 		run("audit-1", { at: ago(26), audited: "IDU-w3", defects: 1, runId: "IDU-a5" }),
 		{ v: 1 as const, at: ago(25), kind: "correction" as const, parent, asked: "", slot: null, words: [], needHash: "", files: 0, labels: ["corrected"] as const },
 	];
-	const text = flat(resultsSummary(history, [], NOW));
+	const text = flat(resultsSummary(history, [], NOW, undefined, STAGE_NOW));
 	assert.match(text, /3 trabajos revisados, 1 sin problemas · 4 problemas encontrados · 1 corrección tuya/);
 	assert.doesNotMatch(text, /4 trabajos revisados|5 problemas|2 correcciones/);
 });
@@ -176,14 +182,14 @@ test("results: duplicated audits of the same work count once, and quality comes 
 test("results: quality counts reviewed work only when named, and says sin veredicto instead of hiding a job without verdict", () => {
 	const history = [
 		run("work-1", { at: ago(40), runId: "IDU-w1", wrote: true }),
-		run("work-2", { at: ago(41), runId: "IDU-w2", wrote: true, changed: ["src/w2.ts"], fileHashes: { "src/w2.ts": "w2" } }),
+		run("work-2", { at: ago(41), runId: "IDU-w2", wrote: true, changed: ["src/w2.ts"], fileHashes: { "src/w2.ts": "w2" }, fileEvidence: WORK_EVIDENCE }),
 		run("work-3", { at: ago(42), runId: "IDU-w3", wrote: true }),
 		run("audit-1", { at: ago(30), audited: "IDU-w1", runId: "IDU-a1" }),
-		run("audit-1", { at: ago(29), audited: "IDU-w2", clean: true, evidence: READ_W2, runId: "IDU-a2" }),
+		run("audit-1", { at: ago(29), audited: "IDU-w2", clean: true, evidence: READ_W2_CURRENT, fileEvidence: AUDIT_EVIDENCE_OK, runId: "IDU-a2" }),
 		run("audit-1", { at: ago(28), audited: "IDU-w3", defects: 2, runId: "IDU-a3" }),
 		run("audit-1", { at: ago(27), unattributed: 1, orchestrator: 2, runId: "IDU-a4" }),
 	];
-	const text = flat(resultsSummary(history, [], NOW));
+	const text = flat(resultsSummary(history, [], NOW, undefined, STAGE_NOW));
 	assert.match(text, /Calidad 3 trabajos revisados, 1 sin problemas · 1 sin veredicto · 5 problemas encontrados/);
 	assert.doesNotMatch(text, /4 trabajos revisados|3 trabajos revisados, 2 sin problemas/);
 
@@ -220,12 +226,34 @@ test("audit-1: an inconclusive audit plus a good test is not reviewed without pr
 
 test("audit-1: /resultados and /aprendizaje agree on cases 7 to 12", () => {
 	const work = (id: string, minutes: number, fields: Partial<PodaDelegationRecord> = {}) =>
-		run("work-1", { at: ago(minutes), runId: id, wrote: true, changed: ["src/a.ts"], fileHashes: { "src/a.ts": "h1" }, ...fields });
+		run("work-1", {
+			at: ago(minutes),
+			runId: id,
+			wrote: true,
+			changed: ["src/a.ts"],
+			fileHashes: { "src/a.ts": "h1" },
+			fileEvidence: { state: "changed_attributed", complete: true, attributed: ["src/a.ts"], blocksVerification: false, treeDigest: TREE_DIGEST },
+			...fields,
+		});
 	const pass = (minutes: number, fields: Record<string, unknown> = {}) =>
-		direct("test", { at: ago(minutes), ok: true, testName: "test", testScope: ["src/a.ts"], testRevision: { "src/a.ts": "h1" }, ...fields });
+		direct("test", { at: ago(minutes), ok: true, testName: "test", testScope: ["src/a.ts"], testRevision: { "src/a.ts": "h1" }, testTreeDigest: TREE_DIGEST, testEvidenceComplete: true, ...fields });
 	const cleanAudit = (id: string, minutes: number, runId: string) =>
-		run("audit-1", { at: ago(minutes), runId: id, wrote: false, changed: [], clean: true, verdict: "clean", audited: runId, reviewed: [runId], evidence: { files: ["src/a.ts"], coverage: "full", hashes: { "src/a.ts": "h1" } } });
-	const both = (history: PodaDelegationRecord[]) => ({ l: flat(learningSummary(history, NOW)), r: flat(resultsSummary(history, [], NOW)) });
+		run("audit-1", {
+			at: ago(minutes),
+			runId: id,
+			wrote: false,
+			changed: [],
+			clean: true,
+			verdict: "clean",
+			audited: runId,
+			reviewed: [runId],
+			fileEvidence: AUDIT_EVIDENCE_OK,
+			evidence: { files: ["src/a.ts"], coverage: "full", hashes: { "src/a.ts": "h1" }, treeDigest: TREE_DIGEST },
+		});
+	const both = (history: PodaDelegationRecord[]) => ({
+		l: flat(learningSummary(history, NOW, [], STAGE_NOW)),
+		r: flat(resultsSummary(history, [], NOW, undefined, STAGE_NOW)),
+	});
 
 	// 7. A current failed test blocks verification by test and by clean audit.
 	const failed = both([work("IDU-7", 60), pass(50), pass(40, { ok: false }), cleanAudit("IDU-a7", 30, "IDU-7")]);
@@ -325,10 +353,10 @@ test("results: every line fits 100 columns and the whole view stays around ten l
 		run("explore-1", { at: ago(66), outcome: "not_started", ok: false, tokens: null, runId: null }),
 		run("work-3", { at: ago(67), outcome: "unknown", tokens: null, durationMs: 1000 }),
 		run("work-1", { at: ago(40), parent, runId: "IDU-long-w1", wrote: true }),
-		run("work-2", { at: ago(41), runId: "IDU-long-w2", wrote: true, changed: ["src/w2.ts"], fileHashes: { "src/w2.ts": "w2" } }),
+		run("work-2", { at: ago(41), runId: "IDU-long-w2", wrote: true, changed: ["src/w2.ts"], fileHashes: { "src/w2.ts": "w2" }, fileEvidence: WORK_EVIDENCE }),
 		run("work-3", { at: ago(42), runId: "IDU-long-w3", wrote: true }),
 		run("audit-1", { at: ago(30), audited: "IDU-long-w1", defects: 4, unattributed: 2, orchestrator: 1 }),
-		run("audit-1", { at: ago(29), audited: "IDU-long-w2", clean: true, evidence: READ_W2 }),
+		run("audit-1", { at: ago(29), audited: "IDU-long-w2", clean: true, evidence: READ_W2_CURRENT, fileEvidence: AUDIT_EVIDENCE_OK }),
 		run("audit-1", { at: ago(28), audited: "IDU-long-w3", defects: 2 }),
 		direct("edit", { at: ago(20) }),
 		direct("edit", { at: ago(19) }),
@@ -341,7 +369,7 @@ test("results: every line fits 100 columns and the whole view stays around ten l
 		armario({ at: ago(40), delivered: ["codegraph"], used: [] }),
 		armario({ at: ago(30), delivered: ["codegraph"], used: [] }),
 	];
-	const out = resultsSummary(history, bag, NOW);
+	const out = resultsSummary(history, bag, NOW, undefined, STAGE_NOW);
 	assertWidth(out);
 	assert.ok(out.split("\n").length <= 11, `view has ${out.split("\n").length} lines`);
 	assert.match(flat(out), /Eficiencia 106k tokens por trabajo terminado \(pocos datos\) · mediana 4 min \(pocos datos\)/);

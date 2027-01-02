@@ -10,7 +10,7 @@ import { runSigns, shortDuration } from "./agent-runs.js";
 import { claudeLiveMessagesEnabled, PODA_LIVE_MESSAGES_ENV, PodaTurnOutbox, type PodaHeldMessage, saveClaudeLiveMessagesPreference } from "./user-inbox.js";
 import { adviceSummary } from "./advice.js";
 import { podaCodeHash, podaScreenBuild, type PodaTurnBuild } from "./build-info.js";
-import { evidenceNowOptions } from "./evidence-now.js";
+import { evidenceNowOptions, evidenceNowOptionsAsync } from "./evidence-now.js";
 import { correctedRun, LATELY_DAYS, learningSummary, readPodaDelegations, roleOf } from "./learning.js";
 import { resultsSummary } from "./results.js";
 import { taskDetail, tasksSummary } from "./task-view.js";
@@ -3353,7 +3353,13 @@ export class PodaConversation {
 				const advice = adviceSummary(history, Date.now());
 				const days = podaHistoryDays();
 				const short = days !== null && days < LATELY_DAYS ? `\n\nAviso: el historial creció y solo se leen sus últimos ${Math.floor(days)} días, no ${LATELY_DAYS}. Las cifras de arriba son de esos días.` : "";
-				return this.say("system", `${learningSummary(history, Date.now(), (this.deps.armario ?? readArmario)(), evidenceNowOptions(history, this.deps.workingDir))}${advice ? `\n\n${advice}` : ""}${short}`);
+				const events = this.activeTaskId && this.deps.tasks?.enabled ? this.deps.tasks.readEvents(this.activeTaskId) : [];
+				const extras = this.deps.tasks ? { store: this.deps.tasks } : {};
+				return void evidenceNowOptionsAsync(history, this.deps.workingDir, events, {}, extras)
+					.catch(() => evidenceNowOptions(history, this.deps.workingDir, events, extras))
+					.then((stageOpts) =>
+						this.say("system", `${learningSummary(history, Date.now(), (this.deps.armario ?? readArmario)(), stageOpts)}${advice ? `\n\n${advice}` : ""}${short}`),
+					);
 			}
 			case "enrutamiento": {
 				const loaded = readOrchestratorRoutingConfig();
@@ -3410,10 +3416,22 @@ export class PodaConversation {
 				const history = (this.deps.learning ?? readPodaDelegations)();
 				const which = args.trim();
 				if (/^versiones$/i.test(which)) return this.say("system", turnComparison(history));
-				if (which) return this.say("system", (/^\d{1,2}$/.test(which) ? taskDetail(history, Number(which)) : null) ?? "Uso: /resultados, /resultados <número> con una de las tareas que lista, o /resultados versiones.");
 				const current = this.activeTaskId ? this.deps.tasks?.getTask(this.activeTaskId) : null;
 				const continuity = current?.recoveredCount ? "\nContinuidad · tarea activa " + current.id + " · " + current.recoveredCount + " recuperaciones · " + (current.recoveryChars ?? "?") + " caracteres de paquetes · coste separado desconocido, sin sumar al consumo del turno" : "";
-				return this.say("system", `${resultsSummary(history, (this.deps.armario ?? readArmario)(), Date.now())}\n${tasksSummary(history, Date.now())}${continuity}`);
+				const events = this.activeTaskId && this.deps.tasks?.enabled ? this.deps.tasks.readEvents(this.activeTaskId) : [];
+				const extras = this.deps.tasks ? { store: this.deps.tasks } : {};
+				return void evidenceNowOptionsAsync(history, this.deps.workingDir, events, {}, extras)
+					.catch(() => evidenceNowOptions(history, this.deps.workingDir, events, extras))
+					.then((stageOpts) => {
+						if (which) {
+							return this.say(
+								"system",
+								(/^\d{1,2}$/.test(which) ? taskDetail(history, Number(which), undefined, stageOpts) : null) ??
+									"Uso: /resultados, /resultados <número> con una de las tareas que lista, o /resultados versiones.",
+							);
+						}
+						return this.say("system", `${resultsSummary(history, (this.deps.armario ?? readArmario)(), Date.now(), undefined, stageOpts)}\n${tasksSummary(history, Date.now(), undefined, stageOpts)}${continuity}`);
+					});
 			}
 			case "misiones":
 				return this.host.openMissions();

@@ -8,9 +8,11 @@ import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from
 import { EVIDENCE_ROOM } from "../src/poda/terminal/audit-evidence.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
+import { evidenceNowOptionsAsync } from "../src/poda/terminal/evidence-now.js";
+import { captureFileSnapshot } from "../src/poda/terminal/file-evidence.js";
 import { AUDIT_COMPLETE, defectsByRun, runStages, testChecksOf, verifiedRuns } from "../src/poda/terminal/learning.js";
 import { fileKey } from "../src/poda/terminal/file-key.js";
-import { filePodaTaskStore, hashTaskContent, hashTaskFiles } from "../src/poda/terminal/task-recovery.js";
+import { evaluateTaskVerification, filePodaTaskStore, hashTaskContent, hashTaskFiles } from "../src/poda/terminal/task-recovery.js";
 
 const PARENT = "poda-terminal:t:1";
 const FINDING = "- **Defecto alto.** — `a.ts:1` falla.\n";
@@ -84,6 +86,20 @@ function setup(dir: string, answer: (slot: string, text: string, n: number) => P
 
 const lastRun = (f: { records: readonly PodaDelegationRecord[] }): PodaDelegationRecord => f.records.filter((record) => record.kind === "run").at(-1)!;
 
+function confirmedEditLog(t: TestContext, files: readonly string[]): string {
+	const dir = mkdtempSync(join(tmpdir(), "poda-verified-log-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+	const logPath = join(dir, "cli.jsonl");
+	const lines: string[] = [];
+	files.forEach((file, i) => {
+		const id = `e-${i + 1}`;
+		lines.push(JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "Edit", input: { file_path: file } }] } }));
+		lines.push(JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: false, content: "ok" }] } }));
+	});
+	writeFileSync(logPath, `${lines.join("\n")}\n`, "utf8");
+	return logPath;
+}
+
 test("872 path: one author, clean audit, verified", async (t) => {
 	const r = repo(t, { "a.ts": "const a = 1;\n" });
 	const f = setup(r.dir, (slot) => {
@@ -97,20 +113,27 @@ test("872 path: one author, clean audit, verified", async (t) => {
 	assert.equal(audit.verdict, "clean");
 	assert.equal(audit.clean, true);
 	assert.deepEqual(audit.evidence?.files, ["a.ts"]);
-	const current = hashTaskFiles(r.dir, ["a.ts"]);
-	const stage = runStages(f.records, { currentHashes: current }).get(work.runId!)!;
+	const nowOpts = await evidenceNowOptionsAsync(f.records, r.dir);
+	const stage = runStages(f.records, nowOpts).get(work.runId!)!;
 	assert.equal(stage.verified, true);
 	assert.equal(stage.label, "verificado (auditado)");
-	assert.deepEqual([...verifiedRuns(f.records, { currentHashes: current })], [work.runId]);
+	assert.deepEqual([...verifiedRuns(f.records, nowOpts)], [work.runId]);
 });
 
 test("872 path: findings, another agent corrects, new clean audit verifies the correction and the original keeps its finding", async (t) => {
 	const r = repo(t, { "a.ts": "1\n" });
+	const logA = confirmedEditLog(t, ["a.ts"]);
 	let auditReply = FINDING;
 	const f = setup(r.dir, (slot) => {
-		if (slot === "work-1") r.write("a.ts", "2\n");
-		if (slot === "work-2") r.write("a.ts", "3\n");
-		return { text: slot === "audit-1" ? auditReply : slot === "work-2" ? "corregido" : "hecho" };
+		if (slot === "work-1") {
+			r.write("a.ts", "2\n");
+			return { text: "hecho", logPath: logA };
+		}
+		if (slot === "work-2") {
+			r.write("a.ts", "3\n");
+			return { text: "corregido", logPath: logA };
+		}
+		return { text: auditReply };
 	});
 	await f.call({ need: "haz a", agent: "work-1" });
 	const first = lastRun(f);
@@ -127,9 +150,9 @@ test("872 path: findings, another agent corrects, new clean audit verifies the c
 	const cleanAudit = lastRun(f);
 	assert.equal(cleanAudit.verdict, "clean");
 	assert.equal(cleanAudit.clean, true);
-	const current = hashTaskFiles(r.dir, ["a.ts"]);
-	assert.deepEqual([...verifiedRuns(f.records, { currentHashes: current })], [second.runId]);
-	assert.equal(runStages(f.records, { currentHashes: current }).get(first.runId!)!.verified, false);
+	const nowOpts = await evidenceNowOptionsAsync(f.records, r.dir);
+	assert.deepEqual([...verifiedRuns(f.records, nowOpts)], [second.runId]);
+	assert.equal(runStages(f.records, nowOpts).get(first.runId!)!.verified, false);
 	assert.equal(defectsByRun(f.records).get(first.runId!), 1, "the original still carries its finding");
 });
 
@@ -149,8 +172,7 @@ test("872 path: replacement of cut work leaves the cut run unverified and verifi
 	await f.call({ need: "termina a", agent: "work-2" });
 	const replacement = lastRun(f);
 	await f.call({ need: `audita los cambios de ${replacement.runId}`, agent: "audit-1" });
-	const current = hashTaskFiles(r.dir, ["a.ts"]);
-	const verified = verifiedRuns(f.records, { currentHashes: current });
+	const verified = verifiedRuns(f.records, await evidenceNowOptionsAsync(f.records, r.dir));
 	assert.equal(verified.has(cut.runId!), false);
 	assert.equal(verified.has(replacement.runId!), true);
 });
@@ -173,11 +195,11 @@ test("872 path: two authors in the same file never invent an author", async (t) 
 });
 
 test("872 path: a partial audit does not verify", async (t) => {
-	const r = repo(t, { "a.ts": "1\n", "pnpm-lock.yaml": "v: 1\n" });
+	const r = repo(t, { "a.ts": "1\n" });
 	const f = setup(r.dir, (slot) => {
 		if (slot === "work-1") {
 			r.write("a.ts", "2\n");
-			r.write("pnpm-lock.yaml", "v: 2\n");
+			writeFileSync(join(r.dir, "asset.bin"), Buffer.from([0, 1, 2, 3]));
 		}
 		return { text: slot === "audit-1" ? AUDIT_COMPLETE : "hecho" };
 	});
@@ -187,7 +209,7 @@ test("872 path: a partial audit does not verify", async (t) => {
 	const audit = lastRun(f);
 	assert.equal(audit.verdict, "partial");
 	assert.equal(audit.clean, undefined);
-	assert.equal(verifiedRuns(f.records, { currentHashes: hashTaskFiles(r.dir, ["a.ts", "pnpm-lock.yaml"]) }).size, 0);
+	assert.equal(verifiedRuns(f.records, { currentHashes: hashTaskFiles(r.dir, ["a.ts", "asset.bin"]) }).size, 0);
 });
 
 test("872 path: an inconclusive audit does not verify", async (t) => {
@@ -214,10 +236,9 @@ test("872 path: a later edit expires the verification", async (t) => {
 	await f.call({ need: "cambia a", agent: "work-1" });
 	const work = lastRun(f);
 	await f.call({ need: `audita los cambios de ${work.runId}`, agent: "audit-1" });
-	assert.equal(verifiedRuns(f.records, { currentHashes: hashTaskFiles(r.dir, ["a.ts"]) }).has(work.runId!), true);
+	assert.equal(verifiedRuns(f.records, await evidenceNowOptionsAsync(f.records, r.dir)).has(work.runId!), true);
 	await f.call({ action: "edit", edit: { file: "a.ts", old: "2\n", new: "3\n" } });
-	const current = hashTaskFiles(r.dir, ["a.ts"]);
-	const stage = runStages(f.records, { currentHashes: current }).get(work.runId!)!;
+	const stage = runStages(f.records, await evidenceNowOptionsAsync(f.records, r.dir)).get(work.runId!)!;
 	assert.equal(stage.verified, false);
 	assert.notEqual(stage.stage, "verified");
 	assert.ok(stage.expired.includes("a.ts"));
@@ -243,8 +264,7 @@ test("872 path: two audits by groups verify the work by their union", async (t) 
 	const second = lastRun(f);
 	assert.equal(second.verdict, "clean");
 	assert.deepEqual(second.evidence?.files, ["b.ts"]);
-	const current = hashTaskFiles(r.dir, ["a.ts", "b.ts"]);
-	const stage = runStages(f.records, { currentHashes: current }).get(work.runId!)!;
+	const stage = runStages(f.records, await evidenceNowOptionsAsync(f.records, r.dir)).get(work.runId!)!;
 	assert.equal(stage.audited?.groups, 2);
 	assert.equal(stage.verified, true);
 	assert.equal(stage.label, "verificado (auditado)");
@@ -277,20 +297,39 @@ async function auditedInTwo(
 	assert.equal(store.getTask(task.id)!.evidence, "none", "half of the work is not all of it");
 	await second(f, r, work);
 	await f.call({ need: finalNeed(work, "b.ts"), files: [join(r.dir, "b.ts")], agent: "audit-1" });
-	return { evidence: store.getTask(task.id)!.evidence, last: store.readEvents(task.id).filter((event) => event.type === "audit" || event.type === "verified").at(-1)!, records: f.records };
+	const snap = await captureFileSnapshot(r.dir);
+	const events = store.readEvents(task.id);
+	const verdict = evaluateTaskVerification({
+		taskId: task.id,
+		events,
+		observation: {
+			kind: "complete",
+			treeDigest: snap.treeDigest,
+			pathsDigest: snap.pathsDigest,
+			currentCodeHashes: Object.fromEntries([...snap.code.entries()].map(([p, e]) => [p, e.hash])),
+		},
+	});
+	return {
+		evidence: verdict.state,
+		diskEvidence: store.getTask(task.id)!.evidence,
+		verdict,
+		last: events.filter((event) => event.type === "audit" || event.type === "verified").at(-1)!,
+		records: f.records,
+	};
 }
 
-test("872 path: the task is verified by the union of its clean audits, and says which ones", async (t) => {
+test("872 path: the task is verified by the union of its clean audits, and says which ones (disk stores ONLY facts)", async (t) => {
 	const done = await auditedInTwo(t, async () => {});
 	assert.equal(done.evidence, "verified");
-	assert.equal(done.last.type, "verified");
+	assert.notEqual(done.diskEvidence, "verified", "disk checkpoint never persists verified");
+	assert.equal(done.last.type, "audit", "disk event is audit, never verified");
 	assert.equal((done.last.data.withAudits as string[]).length, 1);
 });
 
 test("872 path: an earlier audit of another content does not count for the union", async (t) => {
 	const done = await auditedInTwo(t, async (f) => void (await f.call({ action: "edit", edit: { file: "a.ts", old: "a2\n", new: "a3\n" } })));
-	assert.equal(done.evidence, "none");
-	assert.deepEqual(done.last.data.missing, ["a.ts"]);
+	assert.notEqual(done.evidence, "verified");
+	assert.deepEqual(done.verdict.uncovered, ["a.ts"]);
 });
 
 test("872 path: what a later audit found wrong takes the earlier clean one out of the union", async (t) => {
@@ -305,8 +344,8 @@ test("872 path: what a later audit found wrong takes the earlier clean one out o
 		},
 		() => said,
 	);
-	assert.equal(done.evidence, "none");
-	assert.deepEqual(done.last.data.missing, ["a.ts"]);
+	assert.notEqual(done.evidence, "verified");
+	assert.ok(done.verdict.state === "failed" || done.verdict.uncovered.includes("a.ts"));
 });
 
 test("872 path: an audit with problems keeps invalidating even after the global history is cleared", async (t) => {
@@ -323,14 +362,14 @@ test("872 path: an audit with problems keeps invalidating even after the global 
 		},
 		() => said,
 	);
-	assert.equal(done.evidence, "none");
-	assert.deepEqual(done.last.data.missing, ["a.ts"]);
+	assert.notEqual(done.evidence, "verified");
+	assert.ok(done.verdict.state === "failed" || done.verdict.uncovered.includes("a.ts"));
 });
 
 test("872 path: the second audit adds to the union even when its request does not name the work run id", async (t) => {
 	const done = await auditedInTwo(t, async () => {}, () => AUDIT_COMPLETE, (_runId, file) => `audita los cambios en ${file}`);
 	assert.equal(done.evidence, "verified");
-	assert.equal(done.last.type, "verified");
+	assert.equal(done.last.type, "audit");
 });
 
 test("872 path: a test event of this project does not affect a run record of another project (testChecksOf with project)", async (t) => {
@@ -343,12 +382,13 @@ test("872 path: a test event of this project does not affect a run record of ano
 	const mine = lastRun(f);
 	assert.ok(mine.project, "the run record names its project");
 	const other = { ...mine, runId: "IDU-OTHER-PROJECT", project: "another-project" } as PodaDelegationRecord;
+	const snap = await captureFileSnapshot(r.dir);
 	const current = hashTaskFiles(r.dir, ["a.ts"]);
 	const at = new Date(Date.parse(mine.at) + 1_000).toISOString();
-	const events = [{ type: "test", at, data: { result: { name: "test", ok: true, at, files: [], revision: current } } }];
+	const events = [{ type: "test", at, data: { result: { name: "test", ok: true, at, files: [], revision: current, treeDigest: snap.treeDigest, evidenceComplete: true } } }];
 	const checks = testChecksOf([], events, mine.project);
 	assert.deepEqual(checks.map((check) => check.project), [mine.project]);
-	const stages = runStages([mine, other], { currentHashes: current, project: mine.project, events });
+	const stages = runStages([mine, other], { currentHashes: current, currentTreeDigest: snap.treeDigest, project: mine.project, events });
 	assert.equal(stages.get(mine.runId!)!.verified, true);
 	assert.equal(stages.get(other.runId!)!.verified, false, "the event of this project says nothing of another");
 });
@@ -374,7 +414,7 @@ test("872 path: a deleted file is verified as missing", async (t) => {
 	assert.equal(audit.evidence?.hashes?.["a.ts"], "missing");
 	const current = hashTaskFiles(r.dir, ["a.ts"]);
 	assert.deepEqual(current, { "a.ts": "missing" });
-	assert.equal(verifiedRuns(f.records, { currentHashes: current }).has(work.runId!), true);
+	assert.equal(verifiedRuns(f.records, await evidenceNowOptionsAsync(f.records, r.dir)).has(work.runId!), true);
 });
 
 test("872 path: a writer that ended after the audit started is not verified by it", async (t) => {
@@ -387,11 +427,11 @@ test("872 path: a writer that ended after the audit started is not verified by i
 	const work = lastRun(f);
 	await f.call({ need: `audita los cambios de ${work.runId}`, agent: "audit-1" });
 	const audit = lastRun(f);
-	const current = hashTaskFiles(r.dir, ["a.ts"]);
-	assert.equal(verifiedRuns(f.records, { currentHashes: current }).has(work.runId!), true);
+	const nowOpts = await evidenceNowOptionsAsync(f.records, r.dir);
+	assert.equal(verifiedRuns(f.records, nowOpts).has(work.runId!), true);
 	const earlier = { ...audit, at: new Date(Date.parse(work.at) - 1_000).toISOString() };
 	const history = [work, earlier];
-	const stage = runStages(history, { currentHashes: current }).get(work.runId!)!;
+	const stage = runStages(history, nowOpts).get(work.runId!)!;
 	assert.equal(stage.verified, false, "the audit started before the writer finished");
 });
 
@@ -403,6 +443,7 @@ test("872 path: a passing whole-project test verifies as tested", async (t) => {
 	});
 	await f.call({ need: "cambia a", agent: "work-1" });
 	const work = lastRun(f);
+	const snap = await captureFileSnapshot(r.dir);
 	const current = hashTaskFiles(r.dir, ["a.ts"]);
 	f.records.push({
 		v: 1,
@@ -420,9 +461,11 @@ test("872 path: a passing whole-project test verifies as tested", async (t) => {
 		testName: "test",
 		testScope: [],
 		testRevision: current,
+		testTreeDigest: snap.treeDigest,
+		testEvidenceComplete: true,
 		...(work.project ? { project: work.project } : {}),
 	} as PodaDelegationRecord);
-	const stage = runStages(f.records, { currentHashes: current }).get(work.runId!)!;
+	const stage = runStages(f.records, await evidenceNowOptionsAsync(f.records, r.dir)).get(work.runId!)!;
 	assert.equal(stage.verified, true);
 	assert.equal(stage.label, "verificado (probado)");
 });
@@ -441,6 +484,5 @@ test("872 path: work already committed in git and audited naming the commit is v
 	assert.equal(audit.verdict, "clean");
 	assert.equal(audit.clean, true);
 	assert.equal(audit.evidence?.hashes?.["a.ts"], hashTaskContent(Buffer.from("2\n")));
-	const current = hashTaskFiles(r.dir, ["a.ts"]);
-	assert.equal(verifiedRuns(f.records, { currentHashes: current }).has(work.runId!), true);
+	assert.equal(verifiedRuns(f.records, await evidenceNowOptionsAsync(f.records, r.dir)).has(work.runId!), true);
 });

@@ -4,10 +4,10 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
-import { extname, join } from "node:path";
+import { extname } from "node:path";
 import { safeGitEnv } from "../../git-safe.js";
 import { redactSecretsInText } from "../../security-scan.js";
+import { isSensitivePath, safeInspectEntrySync, safeReadProjectFileSync } from "./safe-read.js";
 
 export interface SnapshotNames {
 	readonly declarations: readonly string[];
@@ -75,22 +75,13 @@ function hashOfText(text: string): string {
 	return `${bytes.length}:${createHash("sha256").update(bytes.subarray(0, Math.min(bytes.length, MAX_BYTES))).digest("hex")}`;
 }
 
-function readTextBounded(path: string): string | null {
-	try {
-		const fd = openSync(path, "r");
-		try {
-			const info = fstatSync(fd);
-			if (!info.isFile()) return null;
-			const length = Math.min(info.size, MAX_BYTES);
-			const buffer = Buffer.alloc(length);
-			const read = readSync(fd, buffer, 0, length, 0);
-			return buffer.subarray(0, read).toString("utf8");
-		} finally {
-			closeSync(fd);
-		}
-	} catch {
-		return null;
-	}
+function readTextBounded(workingDir: string, relPath: string): string | null {
+	const res = safeReadProjectFileSync(workingDir, relPath, {
+		maxBytes: MAX_BYTES,
+		isSensitive: isSensitivePath,
+		verifyStable: true,
+	});
+	return res.ok ? res.buffer.toString("utf8") : null;
 }
 
 function gitEnv(dir: string): NodeJS.ProcessEnv | null {
@@ -177,15 +168,13 @@ function gitBatchStart(dir: string, head: string, requests: readonly GitStartReq
 	return result;
 }
 
-/** Only ENOENT and ENOTDIR mean the file is gone; a locked file still exists. */
-function fileExists(path: string): boolean {
-	try {
-		statSync(path);
-		return true;
-	} catch (err) {
-		const code = (err as NodeJS.ErrnoException).code;
-		return code !== "ENOENT" && code !== "ENOTDIR";
-	}
+/** Checks entry presence inside `workingDir` without following symlinks or exposing sensitive paths. */
+function inspectEntry(workingDir: string, relPath: string): "file" | "present_other" | "missing" | "blocked" {
+	const inspected = safeInspectEntrySync(workingDir, relPath, isSensitivePath);
+	if (inspected.status === "sensitive" || inspected.status === "outside") return "blocked";
+	if (inspected.status === "missing") return "missing";
+	if (inspected.status === "file") return "file";
+	return "present_other";
 }
 
 function safeName(value: string, max = 80): string {
@@ -230,7 +219,9 @@ export function removalWarning(params: {
 			const seen = new Set<string>();
 			const requests: GitStartRequest[] = [];
 			for (const path of changed) {
-				if (params.before.has(path) || seen.has(path)) continue;
+				const beforeInfo = params.before.get(path);
+				const needsGit = !beforeInfo || (params.isCode(path) && !beforeInfo.names);
+				if (!needsGit || seen.has(path)) continue;
 				seen.add(path);
 				requests.push({ path, code: params.isCode(path) });
 			}
@@ -241,6 +232,7 @@ export function removalWarning(params: {
 		const entries: Entry[] = [];
 		for (const path of changed) {
 			if (Date.now() >= deadline) break;
+			if (isSensitivePath(path)) continue;
 			const code = params.isCode(path);
 			const beforeInfo = params.before.get(path);
 			let existed = false;
@@ -250,6 +242,13 @@ export function removalWarning(params: {
 				existed = beforeInfo.exists !== false;
 				startHash = beforeInfo.hash;
 				if (code) startNames = beforeInfo.names ?? null;
+				// If a pre-run entry lacked declarations (e.g. clean file at start), recover them from Git HEAD (#872 Finding #15).
+				if (code && !startNames && params.head) {
+					const start = fromGit.get(path);
+					if (start?.existed && start.text !== null) {
+						startNames = namesInText(path, start.text);
+					}
+				}
 			} else if (params.head) {
 				const start = fromGit.get(path);
 				if (start?.existed) {
@@ -260,9 +259,10 @@ export function removalWarning(params: {
 					}
 				}
 			}
-			const full = join(params.workingDir, path);
-			const exists = fileExists(full);
-			const current = exists ? readTextBounded(full) : null;
+			const kind = inspectEntry(params.workingDir, path);
+			if (kind === "blocked") continue;
+			const exists = kind !== "missing";
+			const current = kind === "file" ? readTextBounded(params.workingDir, path) : null;
 			const present = exists;
 			const afterNames = code && current !== null ? namesInText(path, current) : { declarations: [], tests: [] };
 			const afterHash = present ? (params.after.get(path)?.hash ?? (current !== null ? hashOfText(current) : null)) : null;

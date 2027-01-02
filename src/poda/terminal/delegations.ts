@@ -12,6 +12,7 @@ import { getIduHome } from "../../config-defaults.js";
 import { redactSecretsDeep, redactSecretsInText } from "../../security-scan.js";
 import type { AwaitedTime } from "./agent-runs.js";
 import type { PodaTurnBuild } from "./build-info.js";
+import type { FileEvidenceReason, FileEvidenceState } from "./file-evidence.js";
 import type { PodaTurnLink } from "./intent.js";
 import type { PodaQuotaReading } from "./limits.js";
 import type { PodaSpendSource } from "./spend.js";
@@ -85,6 +86,44 @@ export interface PodaAuditEvidence {
 	readonly hashes?: Readonly<Record<string, string>>;
 	/** Digest of the whole evidence text, so two audits of different diffs are told apart. */
 	readonly digest?: string;
+	/** Snapshot tree digest captured when the audit was prepared/registered, to detect post-audit changes including new files. */
+	readonly treeDigest?: string;
+	/** SHA-256 of sorted class (a) code paths when the audit finished, for cheap zero-open detection of newly created/deleted files. */
+	readonly pathsDigest?: string;
+	/** Exact gitignored generated roots excluded from `pathsDigest`, so post-audit checks skip the exact same set without running git. */
+	readonly generatedRoots?: readonly string[];
+}
+
+/** Compact summary of the content-based file inventory observation for a run (#872). Never contains sensitive file names or `.git/config` content. */
+export interface PodaFileEvidence {
+	readonly state: FileEvidenceState;
+	readonly complete: boolean;
+	readonly reasons?: readonly FileEvidenceReason[];
+	readonly reasonDetails?: readonly string[];
+	readonly attributed?: readonly string[];
+	readonly observed?: readonly string[];
+	readonly unattributedCount?: number;
+	readonly renames?: readonly { readonly from: string; readonly to: string }[];
+	readonly hardLinks?: readonly string[];
+	readonly generatedChanged?: readonly string[];
+	readonly operative?: readonly string[];
+	readonly operativeChanged?: readonly string[];
+	readonly sensitiveCheckedByMetadata?: number;
+	readonly sensitiveChanged?: number;
+	readonly gitProtectedChanged?: readonly string[];
+	readonly nestedRepos?: readonly string[];
+	readonly nestedReposChanged?: readonly string[];
+	readonly commits?: {
+		readonly from: string | null;
+		readonly to: string | null;
+		readonly branchFrom: string | null;
+		readonly branchTo: string | null;
+		readonly branchesChanged?: readonly string[];
+		readonly headMoved: boolean;
+	};
+	readonly beforeCacheHits?: number;
+	readonly blocksVerification: boolean;
+	readonly treeDigest?: string;
 }
 
 /** Defect lifecycle of an audit: new, repeated from an earlier round, or fixed since one. */
@@ -149,6 +188,12 @@ export interface PodaDelegationRecord {
 	readonly testScope?: readonly string[];
 	/** For a direct `test`: content hashes of the covered files when it ran, so later edits expire it. */
 	readonly testRevision?: Readonly<Record<string, string>>;
+	/** For a direct `test`: complete snapshot treeDigest at test end (#872 Finding #5). */
+	readonly testTreeDigest?: string;
+	/** For a direct `test`: class (a) pathsDigest at test end. */
+	readonly testPathsDigest?: string;
+	/** For a direct `test`: true only when before & after snapshots were both complete and clean. */
+	readonly testEvidenceComplete?: boolean;
 	/** The screen and turn of PODA that asked; for a correction, the turn it corrects. */
 	readonly parent: string | null;
 	/** What the orchestrator named, and the slot it became. */
@@ -207,6 +252,8 @@ export interface PodaDelegationRecord {
 	readonly dirty?: readonly string[];
 	/** False when another agent that writes overlapped it in time. */
 	readonly exclusive?: boolean;
+	/** Content-based file inventory evidence for this run (#872). Absent in older records, which never gain verification from it. */
+	readonly fileEvidence?: PodaFileEvidence;
 	/** For an audit: the run of the work it reviewed, and the problems it reported in it. */
 	readonly audited?: string;
 	/** For an audit that got the changes from PODA: every run whose changed files were all among them. */
@@ -358,9 +405,10 @@ export interface PodaShadowChoice {
 }
 
 export interface PodaDelegationLedger {
-	record(entry: PodaDelegationRecord): void;
+	/** Appends a record. May return `false` when persistence failed so callers never claim an unpersisted state. */
+	record(entry: PodaDelegationRecord): boolean | void;
 	/** Writes a turn that is not whole yet (`unfinished`): the next record of that turn takes its place. Without it, nothing is kept until its end. */
-	draft?(entry: PodaDelegationRecord): void;
+	draft?(entry: PodaDelegationRecord): boolean | void;
 	/** The recent record, oldest first. Without it, nothing is learned from the past. */
 	history?(): readonly PodaDelegationRecord[];
 }
@@ -544,7 +592,7 @@ export const MAX_LEDGER_BYTES = 8 * 1024 * 1024;
 /** A ledger in a file. Writing never fails the delegation: a record lost is better than a turn lost. */
 export function filePodaDelegationLedger(path: string = podaDelegationsPath()): PodaDelegationLedger {
 	const cached = cachedDelegations(path);
-	const append = (entry: PodaDelegationRecord): void => {
+	const append = (entry: PodaDelegationRecord): boolean => {
 		try {
 			mkdirSync(dirname(path), { recursive: true });
 			try {
@@ -554,8 +602,10 @@ export function filePodaDelegationLedger(path: string = podaDelegationsPath()): 
 			}
 			// Hide secrets here too, whatever field they reached: the ledger is on disk.
 			appendFileSync(path, `${JSON.stringify(redactSecretsDeep(entry))}\n`, { encoding: "utf8", mode: 0o600 });
+			return true;
 		} catch {
 			// Not learning from one run is better than failing it.
+			return false;
 		}
 	};
 	return {

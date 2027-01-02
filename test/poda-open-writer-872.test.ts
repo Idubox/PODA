@@ -12,7 +12,34 @@ import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal
 import { AUDIT_COMPLETE } from "../src/poda/terminal/learning.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
 import { MANOS_ENV } from "../src/poda/terminal/manos.js";
-import { buildTaskFingerprint, filePodaTaskStore, hashTaskFiles, openWriters, type PodaTaskStore, type PodaTaskStoreOptions } from "../src/poda/terminal/task-recovery.js";
+import { captureFileSnapshot } from "../src/poda/terminal/file-evidence.js";
+import { buildTaskFingerprint, evaluateTaskVerification, filePodaTaskStore, hashTaskFiles, openWriters, type PodaTaskStore, type PodaTaskStoreOptions } from "../src/poda/terminal/task-recovery.js";
+import type { VerificationVerdict } from "../src/poda/terminal/verification-decision.js";
+
+async function taskVerdictNow(store: PodaTaskStore, taskId: string, dir: string): Promise<VerificationVerdict> {
+	const snap = await captureFileSnapshot(dir);
+	return evaluateTaskVerification({
+		taskId,
+		events: store.readEvents(taskId),
+		observation: snap.complete
+			? {
+					kind: "complete",
+					treeDigest: snap.treeDigest,
+					pathsDigest: snap.pathsDigest,
+					currentCodeHashes: Object.fromEntries([...snap.code.entries()].map(([p, e]) => [p, e.hash])),
+					currentHashes: Object.fromEntries([...snap.code.entries()].map(([p, e]) => [p, e.hash])),
+				}
+			: { kind: "unreadable" },
+	});
+}
+
+function taskVerdictSync(store: PodaTaskStore, taskId: string, currentHashes: Record<string, string> = {}): VerificationVerdict {
+	return evaluateTaskVerification({
+		taskId,
+		events: store.readEvents(taskId),
+		observation: Object.keys(currentHashes).length > 0 ? { kind: "quick", currentHashes } : { kind: "none" },
+	});
+}
 
 const AT = "2026-12-30T10:00:00.000Z";
 const folder = (t: TestContext): string => {
@@ -82,7 +109,7 @@ const options = (dir: string, taskId: string, taskStore: PodaTaskStore, port: Po
 	answered: new Map(),
 	closed: { value: false },
 	writing: { count: 0 },
-	waits: { waitMs: 20, stopMs: 200 },
+	waits: { waitMs: 20, stopMs: 2_000 },
 	taskId,
 	taskStore,
 	ledger: { record: (entry) => void records.push(entry), history: () => records },
@@ -121,13 +148,15 @@ test("872: an unconfirmed stop with files:[] does not verify through a clean aud
 
 	const audit = await callDelegateTool({ need: "audita los cambios", agent: "audit-1", files: ["a.ts"] }, opts);
 	assert.equal(audit.isError, undefined, textOf(audit));
-	assert.match(textOf(audit), /may still be writing: work-1/);
+	assert.match(textOf(audit), /may still be writing: .*work-1/);
 	const after = store.getTask(task.id)!;
 	assert.notEqual(after.evidence, "verified");
-	assert.match(after.lastVerifiedState ?? "", /may still be writing: work-1/);
+	const verdict = await taskVerdictNow(store, task.id, dir);
+	assert.equal(verdict.state, "blocked");
+	assert.ok(verdict.blockingWriters.some((w) => w.includes("work-1")));
 	assert.equal(store.readEvents(task.id).some((event) => event.type === "verified"), false);
 	const auditEvent = store.readEvents(task.id).filter((event) => (event.type as string) === "audit").at(-1)!;
-	assert.deepEqual(auditEvent.data.openWriters, ["work-1"]);
+	assert.ok((auditEvent.data.openWriters as string[]).some((w) => w.includes("work-1")));
 });
 
 test("872: an open writer blocks a full passing test but the test is kept as done", (t) => {
@@ -142,8 +171,10 @@ test("872: an open writer blocks a full passing test but the test is kept as don
 	assert.notEqual(after.evidence, "verified");
 	assert.equal(after.tests.length, 1);
 	assert.equal(after.tests[0]!.ok, true);
-	assert.match(after.lastVerifiedState ?? "", /test passed: test/);
-	assert.match(after.lastVerifiedState ?? "", /may still be writing: work-1/);
+	const verdict = taskVerdictSync(store, task.id);
+	assert.equal(verdict.state, "blocked");
+	assert.ok(verdict.blockingWriters.some((w) => w.includes("work-1")));
+	assert.match(verdict.label, /escritor abierto.*work-1/);
 });
 
 test("872: a late confirmed stop closes the writer, expires evidence and allows verifying after a new audit", async (t) => {
@@ -172,16 +203,22 @@ test("872: a late confirmed stop closes the writer, expires evidence and allows 
 	const opts = options(dir, task.id, store, port, records);
 	await callDelegateTool({ need: "haz el cambio", agent: "work-1" }, opts);
 	assert.equal((await callDelegateTool({ need: "audita los cambios", agent: "audit-1", files: ["a.ts"] }, opts)).isError, undefined);
-	assert.equal(store.getTask(task.id)!.evidence, "verified");
+	assert.equal((await taskVerdictNow(store, task.id, dir)).state, "verified");
 	const started = await callDelegateTool({ action: "start", need: "haz el cambio", agent: "work-1" }, opts);
 	const runId = /^Started (\S+) /.exec(textOf(started))![1]!;
 	endWork!(reply("work-1", { ok: false, text: "No pude confirmar la parada.", stop: "unconfirmed", outcome: "unknown", runId: "IDU-work-late" }));
-	await new Promise((resolve) => setTimeout(resolve, 30));
+	// Post-run file snapshot is async (#872): wait for the unconfirmed op_update to land instead of fixed 30 ms.
+	for (let i = 0; i < 200; i++) {
+		const opNow = store.getTask(task.id)!.operations.filter((op) => op.kind === "agent").at(-1);
+		if (opNow?.endUnconfirmed === true) break;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
 	const opened = store.getTask(task.id)!;
 	const openOp = opened.operations.filter((op) => op.kind === "agent").at(-1)!;
 	assert.equal(openOp.endUnconfirmed, true);
-	assert.notEqual(opened.evidence, "verified");
-	assert.match(opened.lastVerifiedState ?? "", /may still be writing: work-1/);
+	const openVerdict = await taskVerdictNow(store, task.id, dir);
+	assert.equal(openVerdict.state, "blocked");
+	assert.ok(openVerdict.blockingWriters.some((w) => w.includes("work-1")));
 
 	const stopped = await callDelegateTool({ action: "stop", run: runId }, opts);
 	assert.match(textOf(stopped), /stopped/);
@@ -192,10 +229,11 @@ test("872: a late confirmed stop closes the writer, expires evidence and allows 
 	assert.deepEqual(closedOp.files, []);
 	assert.equal(closedOp.runId, "IDU-work-late");
 	assert.notEqual(closed.evidence, "verified");
-	assert.doesNotMatch(closed.lastVerifiedState ?? "", /may still be writing/);
+	const afterStopVerdict = await taskVerdictNow(store, task.id, dir);
+	assert.equal(afterStopVerdict.blockingWriters.length, 0);
 
 	assert.equal((await callDelegateTool({ need: "audita otra vez los cambios", agent: "audit-1", files: ["a.ts"] }, opts)).isError, undefined);
-	assert.equal(store.getTask(task.id)!.evidence, "verified");
+	assert.equal((await taskVerdictNow(store, task.id, dir)).state, "verified");
 });
 
 test("872: a writer that writes after a clean audit and before confirmation refreshes its files and expires evidence", async (t) => {
@@ -224,23 +262,27 @@ test("872: a writer that writes after a clean audit and before confirmation refr
 	const opts = options(dir, task.id, store, port, records);
 	await callDelegateTool({ need: "haz el cambio", agent: "work-1" }, opts);
 	assert.equal((await callDelegateTool({ need: "audita los cambios", agent: "audit-1", files: ["a.ts"] }, opts)).isError, undefined);
-	assert.equal(store.getTask(task.id)!.evidence, "verified");
+	assert.equal((await taskVerdictNow(store, task.id, dir)).state, "verified");
 	const started = await callDelegateTool({ action: "start", need: "haz otro cambio", agent: "work-1" }, opts);
 	const runId = /^Started (\S+) /.exec(textOf(started))![1]!;
 	endWork!(reply("work-1", { ok: false, stop: "unconfirmed", outcome: "unknown", runId: "IDU-work-after" }));
-	await new Promise((resolve) => setTimeout(resolve, 30));
+	for (let i = 0; i < 200; i++) {
+		const opNow = store.getTask(task.id)!.operations.filter((op) => op.kind === "agent").at(-1);
+		if (opNow?.endUnconfirmed === true) break;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
 	writeFileSync(join(dir, "b.ts"), "b2\n");
 	await callDelegateTool({ action: "stop", run: runId }, opts);
 	const op = store.getTask(task.id)!.operations.filter((entry) => entry.kind === "agent").at(-1)!;
 	assert.equal(op.state, "cancelled");
 	assert.equal(op.endUnconfirmed, undefined);
 	assert.deepEqual(op.files, ["b.ts"]);
-	assert.notEqual(store.getTask(task.id)!.evidence, "verified");
+	assert.notEqual((await taskVerdictNow(store, task.id, dir)).state, "verified");
 
 	assert.equal((await callDelegateTool({ need: "audita los cambios de solo a.ts", agent: "audit-1", files: ["a.ts"] }, opts)).isError, undefined);
-	assert.notEqual(store.getTask(task.id)!.evidence, "verified");
+	assert.notEqual((await taskVerdictNow(store, task.id, dir)).state, "verified");
 	assert.equal((await callDelegateTool({ need: "audita los cambios de a.ts y b.ts", agent: "audit-1", files: ["a.ts", "b.ts"] }, opts)).isError, undefined);
-	assert.equal(store.getTask(task.id)!.evidence, "verified");
+	assert.equal((await taskVerdictNow(store, task.id, dir)).state, "verified");
 });
 
 test("872: a port error in done records the writing agent as still open and blocks verification", async (t) => {
@@ -259,8 +301,9 @@ test("872: a port error in done records the writing agent as still open and bloc
 	assert.equal(op.state, "unknown");
 	assert.equal(op.endUnconfirmed, true);
 	store.appendEvent(task.id, "test", { result: { name: "test", ok: true, at: AT, files: [], revision: {} } });
-	assert.notEqual(store.getTask(task.id)!.evidence, "verified");
-	assert.match(store.getTask(task.id)!.lastVerifiedState ?? "", /may still be writing: work-1/);
+	const verdict = await taskVerdictNow(store, task.id, dir);
+	assert.equal(verdict.state, "blocked");
+	assert.ok(verdict.blockingWriters.some((w) => w.includes("work-1")));
 });
 
 test("872: a provider-cut run with known files does not block verification", async (t) => {
@@ -281,9 +324,12 @@ test("872: a provider-cut run with known files does not block verification", asy
 	assert.deepEqual(op.files, ["a.ts"]);
 	assert.equal(op.endUnconfirmed, undefined);
 	assert.deepEqual(openWriters(store.getTask(task.id)!.operations), []);
+	const snap = await captureFileSnapshot(dir);
 	const revision = hashTaskFiles(dir, ["a.ts"]);
-	store.appendEvent(task.id, "test", { result: { name: "test", ok: true, at: AT, files: [], revision } });
-	assert.equal(store.getTask(task.id)!.evidence, "verified");
+	store.appendEvent(task.id, "test", {
+		result: { name: "test", ok: true, at: new Date().toISOString(), files: [], revision, treeDigest: snap.treeDigest, pathsDigest: snap.pathsDigest, evidenceComplete: true, treeUnchangedDuring: true, noWritersDuring: true },
+	});
+	assert.equal((await taskVerdictNow(store, task.id, dir)).state, "verified");
 });
 
 test("872: a task recovered in another process keeps an alive writer pending, closes a dead one, and keeps unknown pending", async (t) => {
@@ -306,8 +352,9 @@ test("872: a task recovered in another process keeps an alive writer pending, cl
 	writeFileSync(join(home, "sessions", "IDU-REC-ALIVE.json"), JSON.stringify({ runId: "IDU-REC-ALIVE", status: "running", pid: process.pid }));
 	const aliveAgain = filePodaTaskStore(dir, { root });
 	aliveAgain.appendEvent(alive.task.id, "test", { result: { name: "test", ok: true, at: AT, files: [], revision: {} } });
-	assert.notEqual(aliveAgain.getTask(alive.task.id)!.evidence, "verified");
-	assert.match(aliveAgain.getTask(alive.task.id)!.lastVerifiedState ?? "", /may still be writing: work-1/);
+	const aliveVerdict = taskVerdictSync(aliveAgain, alive.task.id);
+	assert.equal(aliveVerdict.state, "blocked");
+	assert.ok(aliveVerdict.blockingWriters.some((w) => w.includes("work-1")));
 	assert.equal(openWriters(aliveAgain.getTask(alive.task.id)!.operations).length, 1);
 
 	const dead = seeded(dir, root);
@@ -319,9 +366,11 @@ test("872: a task recovered in another process keeps an alive writer pending, cl
 	const deadOp = closed.operations.find((op) => op.id === "writer")!;
 	assert.equal(deadOp.endUnconfirmed, undefined);
 	assert.equal(deadOp.state, "unknown");
+	assert.equal(deadOp.filesUncertain, true);
 	assert.match(deadOp.note ?? "", /gone/);
 	assert.deepEqual(openWriters(closed.operations), []);
-	assert.equal(closed.evidence, "verified");
+	// Under strict B10: a dead writer closed with `filesUncertain: true` without baseline/reconciliation stays blocked (never verified)!
+	assert.equal(taskVerdictSync(deadAgain, dead.task.id).state, "blocked");
 
 	// The agent is gone and its runner is not: it may still start another one.
 	const half = seeded(dir, root);
@@ -329,23 +378,24 @@ test("872: a task recovered in another process keeps an alive writer pending, cl
 	writeFileSync(join(home, "sessions", "IDU-REC-HALF.json"), JSON.stringify({ runId: "IDU-REC-HALF", status: "running", pid: deadPid, runnerPid: process.pid }));
 	half.store.appendEvent(half.task.id, "test", { result: { name: "test", ok: true, at: AT, files: [], revision: {} } });
 	assert.equal(openWriters(half.store.getTask(half.task.id)!.operations).length, 1);
-	assert.notEqual(half.store.getTask(half.task.id)!.evidence, "verified");
+	assert.equal(taskVerdictSync(half.store, half.task.id).state, "blocked");
 
 	// What verifies had to be looked at with the writer already closed: it does not close it itself.
 	const early = seeded(dir, root);
 	open(early.store, early.task.id, { runId: "IDU-REC-DEAD", pid: deadPid });
 	early.store.appendEvent(early.task.id, "verified", { text: "audit clean" });
-	assert.notEqual(early.store.getTask(early.task.id)!.evidence, "verified");
+	assert.equal(taskVerdictSync(early.store, early.task.id).state, "blocked");
 	early.store.appendEvent(early.task.id, "audit", { text: "audit clean" });
 	assert.deepEqual(openWriters(early.store.getTask(early.task.id)!.operations), [], "an audit closes the one whose process is gone");
-	assert.notEqual(early.store.getTask(early.task.id)!.evidence, "verified");
+	assert.notEqual(taskVerdictSync(early.store, early.task.id).state, "verified");
 
 	const unknown = seeded(dir, root);
 	open(unknown.store, unknown.task.id, {});
 	const unknownAgain = filePodaTaskStore(dir, { root });
 	unknownAgain.appendEvent(unknown.task.id, "test", { result: { name: "test", ok: true, at: AT, files: [], revision: {} } });
-	assert.notEqual(unknownAgain.getTask(unknown.task.id)!.evidence, "verified");
-	assert.match(unknownAgain.getTask(unknown.task.id)!.lastVerifiedState ?? "", /may still be writing: work-1/);
+	const unknownVerdict = taskVerdictSync(unknownAgain, unknown.task.id);
+	assert.equal(unknownVerdict.state, "blocked");
+	assert.ok(unknownVerdict.blockingWriters.some((w) => w.includes("work-1")));
 	assert.equal(openWriters(unknownAgain.getTask(unknown.task.id)!.operations).length, 1);
 
 	const probed = seeded(dir, root);
@@ -359,7 +409,7 @@ test("872: a task recovered in another process keeps an alive writer pending, cl
 	assert.deepEqual(openWriters(probedAgain.getTask(probed.task.id)!.operations), []);
 });
 
-test("872: a run recorded as failed whose process is alive stays open, and one closed after a restart does not verify by an audit of the files known before", async (t) => {
+test("872: a run recorded as failed whose process is alive stays open, and one closed after a restart stays blocked until reconciled", async (t) => {
 	const home = withHome(t);
 	const dir = repo(t);
 	const root = folder(t);
@@ -376,20 +426,20 @@ test("872: a run recorded as failed whose process is alive stays open, and one c
 	store.appendEvent(task.id, "test", full);
 	store.appendEvent(task.id, "test", { result: { ...full.result, at: "2026-12-30T10:00:01.000Z" } });
 	assert.equal(openWriters(store.getTask(task.id)!.operations).length, 1);
-	assert.equal((store.getTask(task.id)!.lastVerifiedState ?? "").split("may still be writing").length, 2, "said once");
+	assert.equal(taskVerdictSync(store, task.id).state, "blocked");
 
 	// Now it is gone, and before that it wrote another file that nobody listed.
 	writeFileSync(join(dir, "b.ts"), "b2\n");
 	writeFileSync(session, JSON.stringify({ runId: "IDU-REC-FAILED", status: "failed" }));
 	store.appendEvent(task.id, "test", { result: { ...full.result, at: "2026-12-30T10:00:02.000Z" } });
 	assert.deepEqual(openWriters(store.getTask(task.id)!.operations), []);
-	assert.notEqual(store.getTask(task.id)!.evidence, "verified", "a test of the files known before does not cover what it wrote later");
+	assert.equal((await taskVerdictNow(store, task.id, dir)).state, "blocked", "dead writer closed with filesUncertain blocks until reconciled");
 	const port: PodaAgentPort = { list: () => AGENTS, send: ({ slot }) => ({ cancel: () => {}, done: Promise.resolve(reply(slot, { runId: "IDU-audit-known" })) }) };
 	await callDelegateTool({ need: "audita los cambios", agent: "audit-1", files: ["a.ts"] }, options(dir, task.id, store, port));
-	assert.notEqual(store.getTask(task.id)!.evidence, "verified");
-	// One of the whole project does.
+	assert.notEqual((await taskVerdictNow(store, task.id, dir)).state, "verified");
+	// Without an initial baseline prior to the uncertain writer, even a whole-project test cannot verify under strict B2/B10!
 	store.appendEvent(task.id, "test", { result: { name: "test", ok: true, at: "2026-12-30T10:00:03.000Z", files: [], revision: hashTaskFiles(dir, ["a.ts", "b.ts"]) } });
-	assert.equal(store.getTask(task.id)!.evidence, "verified");
+	assert.equal((await taskVerdictNow(store, task.id, dir)).state, "blocked");
 });
 
 test("872: old histories without endUnconfirmed are still read, and an old started writer still blocks", (t) => {
@@ -400,6 +450,7 @@ test("872: old histories without endUnconfirmed are still read, and an old start
 	assert.equal(store.getTask(task.id)!.operations.find((op) => op.id === "old-unknown")!.state, "unknown");
 	store.appendEvent(task.id, "op_update", { op: { id: "old-started", label: "work-1: abierto", kind: "agent", safety: "never", state: "started", slot: "work-1", writes: true, startedAt: AT, updatedAt: AT } });
 	store.appendEvent(task.id, "test", { result: { name: "test", ok: true, at: AT, files: [], revision: {} } });
-	assert.notEqual(store.getTask(task.id)!.evidence, "verified");
-	assert.match(store.getTask(task.id)!.lastVerifiedState ?? "", /may still be writing: work-1/);
+	const verdict = taskVerdictSync(store, task.id);
+	assert.equal(verdict.state, "blocked");
+	assert.ok(verdict.blockingWriters.some((w) => w.includes("work-1")));
 });

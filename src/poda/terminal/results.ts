@@ -5,7 +5,7 @@
 import type { ArmarioRecord } from "./armario.js";
 import { costParts, once, sharedPriceBook, turnAccount, type PriceBook } from "./costs.js";
 import { outcomeOf, type PodaDelegationRecord } from "./delegations.js";
-import { agentStandings, DAY_MS, defectsByRun, isConclusiveAudit, measureVersion, median, MIN_START_FAILURES_TO_SAY, ranSlotOf, shortTokens, spentBy, unownedProblems, verifiedRuns } from "./learning.js";
+import { agentStandings, DAY_MS, defectsByRun, isConclusiveAudit, measureVersion, median, MIN_START_FAILURES_TO_SAY, ranSlotOf, runStages, shortTokens, spentBy, unownedProblems, type EvidenceStageOptions } from "./learning.js";
 import { accountInput, accountWork } from "./token-accounting.js";
 import { workSplit } from "./turn-usage.js";
 
@@ -246,7 +246,13 @@ export function wrapped(prefix: string, body: string): string[] {
 }
 
 /** How well PODA worked in the last 7 days, compared with the 7 before, in a short Spanish view for /resultados. */
-export function resultsSummary(history: readonly PodaDelegationRecord[], armario: readonly ArmarioRecord[], nowMs: number, book: PriceBook = sharedPriceBook()): string {
+export function resultsSummary(
+	history: readonly PodaDelegationRecord[],
+	armario: readonly ArmarioRecord[],
+	nowMs: number,
+	book: PriceBook = sharedPriceBook(),
+	stageOptions: EvidenceStageOptions = {},
+): string {
 	const current = history.filter((record) => inCurrent(record, nowMs));
 	const previous = history.filter((record) => inPrevious(record, nowMs));
 	const measure = lastMeasure(current);
@@ -363,7 +369,10 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 	const unattributed = unowned.unattributed;
 	const fromOrchestrator = unowned.orchestrator;
 	const problems = found + unattributed + fromOrchestrator;
-	const verified = verifiedRuns(history);
+	const stagesMap = runStages(history, stageOptions);
+	const verified = new Set([...stagesMap.values()].filter((info) => info.verdict.state === "verified").map((info) => info.runId));
+	const operativeAll = [...new Set(current.flatMap((record) => (record.kind === "run" && record.runId ? (stagesMap.get(record.runId)?.verdict.scope.operative ?? []) : [])))].sort();
+	const operativeChg = [...new Set(current.flatMap((record) => (record.kind === "run" && record.runId ? (stagesMap.get(record.runId)?.verdict.scope.operativeChanged ?? []) : [])))].sort();
 	const reviewedIds = new Set<string>();
 	const cleanAudits = new Set<string>();
 	for (const record of audits) {
@@ -394,6 +403,13 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 	if (withoutVerdict > 0) quality.push(`${withoutVerdict} sin veredicto`);
 	quality.push(`${problems} ${problems === 1 ? "problema encontrado" : "problemas encontrados"}`);
 	quality.push(`${corrections} ${corrections === 1 ? "corrección tuya" : "correcciones tuyas"}`);
+	if (operativeAll.length > 0) {
+		const opRest = operativeAll.filter((p) => !operativeChg.includes(p));
+		const opText = operativeChg.length > 0
+			? `${operativeChg.join(", ")} (cambió)${opRest.length ? `, ${opRest.join(", ")}` : ""}`
+			: operativeAll.join(", ");
+		quality.push(`operativo fuera del código: ${opText}`);
+	}
 
 	// Mochila: what was handed over by the armario and how much of it was really called.
 	const currentArmario = armario.filter((record) => inCurrent(record, nowMs));
@@ -410,7 +426,7 @@ export function resultsSummary(history: readonly PodaDelegationRecord[], armario
 
 	// Atención: at most two facts from the record worth acting on, never invented.
 	const attention: string[] = [];
-	const standings = agentStandings(history, nowMs);
+	const standings = agentStandings(history, nowMs, stageOptions);
 	const notStartedNow = new Set(current.filter((record) => record.kind === "run" && outcomeOf(record) === "not_started").flatMap((record) => {
 		const slot = ranSlotOf(record);
 		return slot ? [slot] : [];

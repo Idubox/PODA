@@ -80,6 +80,10 @@ const base = (dir: string, port: PodaAgentPort, extra: Record<string, unknown> =
 
 const resultText = (result: DelegateToolResult): string => result.content[0]!.text;
 const settle = (ms = 15) => new Promise((resume) => setTimeout(resume, ms));
+const waitUntil = async (cond: () => boolean, timeoutMs = 2_000): Promise<void> => {
+	const deadline = Date.now() + timeoutMs;
+	while (!cond() && Date.now() < deadline) await settle(10);
+};
 
 function seeded(dir: string, root: string, options: PodaTaskStoreOptions = {}) {
 	const store = filePodaTaskStore(dir, { root, ...options });
@@ -221,7 +225,7 @@ test("P01: late runId updates the same operation once and a late receipt does no
 	const done = new Promise<PodaAgentReply>((resolve) => (resolveDone = resolve));
 	const port = fakePort(() => ({ cancel: () => {}, done, started }));
 	const pending = callDelegateTool({ need: "trabaja", agent: "work-1" }, base(dir, port.port, { taskId: task.id, taskStore: store }));
-	await settle();
+	await waitUntil(() => port.starts() >= 1);
 	let op = store.getTask(task.id)!.operations.find((one) => one.kind === "agent")!;
 	assert.equal(op.state, "started");
 	assert.equal(op.runId, undefined);
@@ -241,7 +245,7 @@ test("P01: late runId updates the same operation once and a late receipt does no
 	const done2 = new Promise<PodaAgentReply>((resolve) => (resolveDone2 = resolve));
 	const port2 = fakePort(() => ({ cancel: () => {}, done: done2, started: started2 }));
 	const pending2 = callDelegateTool({ need: "trabaja otra vez", agent: "work-1" }, base(dir, port2.port, { taskId: task.id, taskStore: store }));
-	await settle();
+	await waitUntil(() => port2.starts() >= 1);
 	resolveDone2(replyOf("work-1", { runId: "IDU-SECOND" }));
 	await pending2;
 	const closed = store.getTask(task.id)!.operations.find((one) => one.runId === "IDU-SECOND")!;
@@ -319,7 +323,7 @@ test("P01: a late runId that cannot be saved leaves the operation open and uncer
 	const done = new Promise<PodaAgentReply>((resolve) => (resolveDone = resolve));
 	const port = fakePort(() => ({ cancel: () => {}, done, started }));
 	const pending = callDelegateTool({ need: "trabaja", agent: "work-1" }, base(dir, port.port, { taskId: task.id, taskStore: lateDown }));
-	await settle();
+	await waitUntil(() => port.starts() >= 1);
 	resolveStarted("IDU-LATE");
 	await settle();
 	const reopened = filePodaTaskStore(dir, { root });

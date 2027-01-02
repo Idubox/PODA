@@ -43,6 +43,8 @@ Limits:
 - idu-pi picks the fleet by the words of what is sent, and that now includes the diff: one that speaks of keys or payments goes to paid
   models only. It can go up, never down.
 
+- **Actualización #872 (`file-evidence.ts`):** los cambios observados ya no salen solo de `git status` con recorte a 100 archivos y 1 MB, sino de un inventario propio asíncrono por contenido (SHA-256 completo por trozos). La auditoría recibe también archivos ignorados no sensibles y rangos `HEAD-antes..HEAD-después`, y separa lectura para auditar (donde lockfiles, `src/hooks/*` y `.github/workflows` sí pueden leerse) de edición directa (`/manos`), sin abrir ni nombrar nunca archivos sensibles. Ver [file-evidence.md](file-evidence.md).
+
 ## 3. The list of agents: what happened and a proposal (not implemented)
 
 In the first attempt of T3 with PODA, `idu_do {}` was called in requests 1 and 7 of 8: 4,093 and 4,104 characters. It gives the folder and

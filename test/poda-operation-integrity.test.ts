@@ -8,7 +8,8 @@ import { callDelegateTool } from "../src/poda/terminal/delegate-server.js";
 import { approveTest, MANOS_ENV } from "../src/poda/terminal/manos.js";
 import type { PodaAgentPort } from "../src/poda/terminal/agents.js";
 import type { PodaDelegationLedger, PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
-import { buildTaskFingerprint, filePodaTaskStore, hashTaskContent, type PodaTaskStoreOptions } from "../src/poda/terminal/task-recovery.js";
+import { captureFileSnapshot } from "../src/poda/terminal/file-evidence.js";
+import { buildTaskFingerprint, evaluateTaskVerification, filePodaTaskStore, hashTaskContent, type PodaTaskStoreOptions } from "../src/poda/terminal/task-recovery.js";
 
 const folder = (t: TestContext): string => {
 	const path = mkdtempSync(join(tmpdir(), "poda-integrity-"));
@@ -510,19 +511,36 @@ test("m: a clean audit verifies the task only when its evidence covers the task'
 	assert.ok(auditEvents.some((event) => Array.isArray(event.data.files) && (event.data.files as string[]).includes("a.ts")), "the audit keeps what it covered");
 	const full = await callDelegateTool({ need: "audita los cambios de IDU-work-1-1", agent: "audit-1", files: ["a.ts", "b.ts"] }, options);
 	assert.equal(full.isError, undefined, resultText(full));
-	assert.equal(store.getTask(task.id)!.evidence, "verified", JSON.stringify(store.readEvents(task.id).filter((event) => (event.type as string) === "audit" || event.type === "verified").map((event) => [event.type, event.data])));
-	const verifiedEvents = store.readEvents(task.id).filter((event) => event.type === "verified");
-	assert.equal(verifiedEvents.length, 1);
-	assert.deepEqual([...(verifiedEvents[0]!.data.files as string[])].sort(), ["a.ts", "b.ts"]);
+	// #872: On disk only facts are persisted (never `evidence: "verified"` or `type: "verified"`); `evaluateTaskVerification` decides.
+	assert.notEqual(store.getTask(task.id)!.evidence, "verified");
+	assert.equal(store.readEvents(task.id).some((event) => event.type === "verified"), false);
+	const snapAfterFull = await captureFileSnapshot(dir);
+	const fullVerdict = evaluateTaskVerification({
+		taskId: task.id,
+		events: store.readEvents(task.id),
+		observation: { kind: "complete", treeDigest: snapAfterFull.treeDigest, pathsDigest: snapAfterFull.pathsDigest },
+	});
+	assert.equal(fullVerdict.state, "verified");
+	assert.deepEqual([...fullVerdict.covered].sort(), ["a.ts", "b.ts"]);
 	// What a writer that failed left is not known: a clean audit of the rest does not verify the task.
 	assert.equal(store.appendEvent(task.id, "op_update", { op: { id: "roto", label: "work-1: x", kind: "agent", state: "failed", writes: true, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() } }).ok, true);
 	await callDelegateTool({ need: "audita otra vez los cambios de IDU-work-1-1", agent: "audit-1", files: ["a.ts", "b.ts"] }, options);
-	const count = (type: string): number => store.readEvents(task.id).filter((event) => (event.type as string) === type).length;
-	assert.equal(count("verified"), 1);
-	assert.equal(store.readEvents(task.id).filter((event) => (event.type as string) === "audit").at(-1)!.data.unknownChanges, true);
+	const snapAfterFailed = await captureFileSnapshot(dir);
+	const failedVerdict = evaluateTaskVerification({
+		taskId: task.id,
+		events: store.readEvents(task.id),
+		observation: { kind: "complete", treeDigest: snapAfterFailed.treeDigest, pathsDigest: snapAfterFailed.pathsDigest },
+	});
+	assert.notEqual(failedVerdict.state, "verified");
+	assert.equal(store.readEvents(task.id).some((event) => event.type === "verified"), false);
 	// Nor is there anything to verify of a task that changed nothing, however clean the audit of what was there.
 	const other = seeded(dir, folder(t));
 	await callDelegateTool({ need: "audita los cambios de IDU-work-1-1 una vez más", agent: "audit-1", files: ["a.ts", "b.ts"] }, { ...options, taskId: other.task.id, taskStore: other.store });
 	assert.equal(records.at(-1)!.clean, true);
-	assert.notEqual(other.store.getTask(other.task.id)!.evidence, "verified");
+	const otherVerdict = evaluateTaskVerification({
+		taskId: other.task.id,
+		events: other.store.readEvents(other.task.id),
+		observation: { kind: "complete", treeDigest: snapAfterFailed.treeDigest, pathsDigest: snapAfterFailed.pathsDigest },
+	});
+	assert.equal(otherVerdict.state, "unchanged");
 });

@@ -8,6 +8,7 @@ import { realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { KEY_FILE } from "./manos.js";
+import { safeInspectEntrySync } from "./safe-read.js";
 import { githubTarget } from "./routing-policy.js";
 import { sourceGuard, sourceLabel, withdrawnSourcesOf, type SourceGuard } from "./source-isolation.js";
 import { CLOSE, endingOf, EVERY_ONCE, extentOf, HAS_ONLY, limitsNext, LINK_NAME, NEXT_ORDER, NOTHING_OF, ONCE, onlyOnce, OPEN, ordersElse, plain, READ, REAUTHORIZE, SOURCE_AT, SPEAKS_OF_READING, type Extent } from "./source-order.js";
@@ -21,7 +22,7 @@ const FILE = "file:";
 // ── files ───────────────────────────────────────────────────────────────
 
 /** Databases, key stores and the like: they stay private although the user names one. */
-const PRIVATE_FILE = /(?:\.(?:db3?|sqlite\d?|mdb|accdb|kdbx?|ppk|ovpn|rdp|pst|ost|gpg|asc|wallet)(?:-(?:wal|shm|journal))?|^(?:passwords?|contrase(?:ñ|n)as?|claves)(?:\.\w+)?)$/i;
+export const PRIVATE_FILE = /(?:\.(?:db3?|sqlite\d?|mdb|accdb|kdbx?|ppk|ovpn|rdp|pst|ost|gpg|asc|wallet)(?:-(?:wal|shm|journal))?|^(?:passwords?|contrase(?:ñ|n)as?|claves)(?:\.\w+)?)$/i;
 
 export type ExternalFile = { readonly real: string; readonly mark: string } | { readonly refused: "missing" | "not_a_file" | "private"; readonly place?: string };
 
@@ -360,11 +361,8 @@ function sourcesIn(text: string, workingDir: string): Found[] {
 		const raw = match[0].replace(/\.+$/, "");
 		if (AND_OR.test(raw)) continue;
 		if (!/repo(?:s|sitorios?|sitory|sitories)?(?![\p{L}])|github/iu.test(text.slice(Math.max(0, match.index - 60), match.index + raw.length + 30))) continue;
-		try {
-			statSync(join(workingDir, raw));
-		} catch {
-			add(match.index, raw);
-		}
+		const inspected = safeInspectEntrySync(workingDir, raw, (rel) => KEY_FILE.test(rel.split("/").pop() ?? "") || PRIVATE_FILE.test(rel.split("/").pop() ?? ""));
+		if (inspected.status === "missing" || inspected.status === "outside") add(match.index, raw);
 	}
 	return found.sort((a, b) => a.at - b.at);
 }

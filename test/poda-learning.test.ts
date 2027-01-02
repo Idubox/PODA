@@ -472,7 +472,9 @@ test("learning: a writing run records the files it changed, even when git status
 	};
 	const first = callDelegateTool({ need: "uno", agent: "work-1" }, concurrent);
 	const second = callDelegateTool({ need: "dos", agent: "work-2" }, concurrent);
-	for (let tries = 0; tries < 50 && sent < 2; tries++) await new Promise((resume) => setImmediate(resume));
+	// Pre-send snapshot is now async (#872), so wait for both sends to reach the port rather than 50 immediate ticks.
+	const deadline = Date.now() + 5_000;
+	while (sent < 2 && Date.now() < deadline) await new Promise((resume) => setTimeout(resume, 10));
 	waiting.splice(0).forEach((finish) => finish());
 	await Promise.all([first, second]);
 	const writers = records.filter((record) => record.slot === "work-1" || record.slot === "work-2").slice(-2);

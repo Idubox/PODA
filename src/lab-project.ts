@@ -7,17 +7,18 @@
  */
 import { safeGitEnv } from "./git-safe.js";
 import { spawnSync } from "node:child_process";
-import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { redactSecretsInText } from "./security-scan.js";
+import { safeReadProjectFileSync } from "./poda/terminal/safe-read.js";
 
 /** Files whose purpose is to hold a key, whatever their content looks like. */
-const KEY_FILE_RE = /^(?:\.env(?:rc|\..+)?|.*\.(?:env|pem|der|key|p8|pfx|p12|jwks?|jks|keystore|kdbx|ppk|asc|gpg|ovpn|mobileprovision|tfvars)|kubeconfig|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?|\.netrc|\.npmrc|\.yarnrc(?:\.yml)?|\.pypirc|\.git-credentials|\.htpasswd|auth\.json)$/i;
+export const KEY_FILE_RE = /^(?:\.env(?:rc|\..+)?|.*\.(?:env|pem|der|key|p8|pfx|p12|jwks?|jks|keystore|kdbx|ppk|asc|gpg|ovpn|mobileprovision|tfvars)|kubeconfig|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?|\.netrc|\.npmrc|\.yarnrc(?:\.yml)?|\.pypirc|\.git-credentials|\.htpasswd|auth\.json)$/i;
 /** `credentials.ts` is source code; `credentials.json` is somebody's key. */
-const SECRET_NAME_RE = /credential|(?:^|[-_.])creds?(?:[-_.]|$)|secret|passw(?:or)?d|service[-_]?account|api[-_]?keys?/i;
-const SOURCE_RE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|swift|c|cc|cpp|h|hpp|vue|svelte|sh|ps1|md|html|css|sql)$/i;
+export const SECRET_NAME_RE = /credential|(?:^|[-_.])creds?(?:[-_.]|$)|secret|passw(?:or)?d|service[-_]?account|api[-_]?keys?/i;
+export const SOURCE_RE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|swift|c|cc|cpp|h|hpp|vue|svelte|sh|ps1|md|html|css|sql)$/i;
 /** The content of these is the user's data, not the project. */
-const DATABASE_RE = /\.(?:db|sqlite3?|mdb|accdb|dump|bak|tfstate)(?:-(?:wal|shm|journal))?$/i;
+export const DATABASE_RE = /\.(?:db|sqlite3?|mdb|accdb|dump|bak|tfstate)(?:-(?:wal|shm|journal))?$/i;
 const SAMPLE_RE = /\.(?:example|sample|template|dist)(?:\.(?:json|ya?ml|toml|ini|txt))?$/i;
 /** A larger file cannot be searched for secrets in reasonable time, so it stays out. */
 const MAX_BYTES = 5_000_000;
@@ -118,13 +119,17 @@ export function readProject(root: string): ProjectCopy {
 				left.push(path);
 				continue;
 			}
-			let data: Buffer;
-			try {
-				data = readFileSync(full);
-			} catch {
+			const read = safeReadProjectFileSync(root, path, {
+				maxBytes: MAX_BYTES,
+				rejectIfLarger: true,
+				isSensitive: (rel) => heldBack(rel) !== null,
+				verifyStable: true,
+			});
+			if (!read.ok) {
 				left.push(path);
 				continue;
 			}
+			const data = read.buffer;
 			const clean = withoutSecrets(data);
 			if (!clean) {
 				left.push(path);

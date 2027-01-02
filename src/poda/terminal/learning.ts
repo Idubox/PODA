@@ -9,8 +9,40 @@ import { readPodaReadSizes, summarizeReadSizes, type PodaReadSize } from "./read
 import { outcomeOf, type PodaAuditSeverity, type PodaAuditVerdict, type PodaDelegationLabel, type PodaDelegationRecord, type PodaRunOutcome, type PodaShadowChoice } from "./delegations.js";
 import { fileKey } from "./file-key.js";
 import { accountWork } from "./token-accounting.js";
+import {
+	decideVerification,
+	isFullRevision,
+	isTestName,
+	lookupHash as hashOf,
+	MAX_TEST_FILES,
+	normVerificationFile as normFile,
+	parseVerificationScope,
+	revisionCoversFiles,
+	sawFiles,
+	TEST_SCRIPT_RE,
+	testHashProves,
+	testScopeCovers,
+	testScopeIncludes,
+	type VerificationAuditInput,
+	type VerificationObservationInput,
+	type VerificationTestInput,
+	type VerificationVerdict,
+} from "./verification-decision.js";
 
 export { readPodaDelegations } from "./delegations.js";
+export {
+	hashOf,
+	isFullRevision,
+	isTestName,
+	MAX_TEST_FILES,
+	normFile,
+	revisionCoversFiles,
+	sawFiles,
+	TEST_SCRIPT_RE,
+	testHashProves,
+	testScopeCovers,
+	testScopeIncludes,
+};
 
 /** A run that spent this many times what its kind usually spends is pinched. */
 export const OVERCONSUMED_RATIO = 3;
@@ -331,11 +363,11 @@ export function auditedRun(history: readonly PodaDelegationRecord[], parent: str
 	return candidates.length === 1 ? answered(candidates[0]!) : null;
 }
 
-export const changesCited = (changed: readonly string[], cited: string): boolean =>
-	changed.some((path) => {
-		const have = pathKey(path);
-		return have === cited || have.endsWith(`/${cited}`) || cited.endsWith(`/${have}`);
-	});
+/** B16: Exact normalized path match only — never suffix matching. */
+export const changesCited = (changed: readonly string[], cited: string): boolean => {
+	const target = pathKey(cited);
+	return changed.some((path) => pathKey(path) === target);
+};
 
 export interface PodaAuditAttribution {
 	/** Problems attributed to each run that changed a cited file. */
@@ -391,7 +423,34 @@ export function attributeDefects(history: readonly PodaDelegationRecord[], paren
 		const cited = [...citedIds][0]!;
 		const match = history.filter((record) => record.kind === "run" && record.runId?.toLowerCase() === cited);
 		if (match.length !== 1 || !candidates.includes(match[0]!)) return onlyUnattributed();
-		const runId = match[0]!.runId!;
+		const targetRun = match[0]!;
+		const runId = targetRun.runId!;
+		// Simultaneous writers: NO defect is attributed to an agent when another writer overlapped (#872).
+		if (targetRun.exclusive === false) return onlyUnattributed();
+		// Finding #12: With fileEvidence, NEVER attribute defects without confirmed structured attribution, even when runId is cited.
+		const fe = targetRun.fileEvidence;
+		if (fe) {
+			const confirmed = fe.attributed ?? [];
+			if (confirmed.length === 0) return onlyUnattributed();
+			const attributedKeys: string[] = [];
+			let unattr = 0;
+			for (const entry of entries) {
+				const ok =
+					entry.files.length > 0
+						? entry.files.every((file) => changesCited(confirmed, file))
+						: (fe.unattributedCount ?? 0) === 0;
+				if (ok) attributedKeys.push(entry.key);
+				else unattr += 1;
+			}
+			return {
+				attributed: attributedKeys.length > 0 ? { [runId]: attributedKeys.length } : {},
+				attributedDefectKeys: attributedKeys.length > 0 ? { [runId]: attributedKeys } : {},
+				defectKeys: entries.map((entry) => entry.key),
+				orchestrator: 0,
+				unattributed: unattr,
+				slots: unattr > 0 ? slotsOf([targetRun]) : [],
+			};
+		}
 		return { attributed: { [runId]: entries.length }, attributedDefectKeys: { [runId]: entries.map((entry) => entry.key) }, defectKeys: entries.map((entry) => entry.key), orchestrator: 0, unattributed: 0, slots: [] };
 	}
 	const directFiles = !screen
@@ -416,7 +475,18 @@ export function attributeDefects(history: readonly PodaDelegationRecord[], paren
 	};
 	const slots = new Set<string>();
 	for (const entry of entries) {
-		const matches = entry.files.map((file) => tracked.filter((record) => changesCited(record.changed ?? [], file)));
+		const matches = entry.files.map((file) =>
+			tracked.filter((record) => {
+				if (record.exclusive === false) return false;
+				if (!changesCited(record.changed ?? [], file)) return false;
+				// Finding #12: With fileEvidence, ONLY confirmed structured edits can ever attribute defects to a run.
+				const fe = record.fileEvidence;
+				if (fe) {
+					return changesCited(fe.attributed ?? [], file);
+				}
+				return true;
+			}),
+		);
 		const possible = matches.flat();
 		const directHit = entry.files.length > 0 && entry.files.some((file) => directFiles.some((path) => changesCited([path], file)));
 		if (directHit) {
@@ -575,10 +645,22 @@ export const judgedByAudit = (record: PodaDelegationRecord): string[] => [...(re
 export interface EvidenceStageOptions {
 	/** Content hashes now, by project-relative path, to tell whether evidence is still current. */
 	readonly currentHashes?: Readonly<Record<string, string>>;
+	/** Current full tree digest of a COMPLETE project snapshot (#872 Finding #1). Required to grant «verificado» NOW. */
+	readonly currentTreeDigest?: string;
+	/** Current class (a) path-set digest, for cheap zero-open revocation of verification when files are added/deleted. */
+	readonly currentPathsDigest?: string;
+	/** True when an async full snapshot failed or did not complete. */
+	readonly snapshotIncomplete?: boolean;
+	/** True when ANY task / PODA instance in this project has an open writer on disk (#872 Finding #8). */
+	readonly hasOpenProjectWriters?: boolean;
+	/** True when open writers across the project could not be read reliably (#872 Finding #8). */
+	readonly openWritersUnknown?: boolean;
 	/** The project those hashes belong to: they say nothing of records of another project. */
 	readonly project?: string;
 	/** Task events, for test events with scope and revision saved by `idu_do`. */
 	readonly events?: readonly { readonly type: string; readonly at: string; readonly data: Readonly<Record<string, unknown>> }[];
+	/** Pre-built observation input for `decideVerification` (from `evidenceNowOptions` / `evidenceNowOptionsAsync`). */
+	readonly observation?: VerificationObservationInput;
 }
 
 export type RunEvidenceStage = "finished" | "tested" | "audited" | "verified";
@@ -586,53 +668,27 @@ export type RunEvidenceStage = "finished" | "tested" | "audited" | "verified";
 export interface RunStageInfo {
 	readonly runId: string;
 	readonly outcome: PodaRunOutcome;
-	/** Highest stage reached; `finished` means only that the execution ended. */
+	/** Authoritative opaque verdict from `decideVerification` (#872). */
+	readonly verdict: VerificationVerdict;
+	/** Highest stage reached; projected strictly from `verdict`. */
 	readonly stage: RunEvidenceStage | "none";
 	readonly label: string;
-	/** Files of this run currently covered by passing tests, conclusive audits, or both. */
 	readonly covered: readonly string[];
 	readonly missing: readonly string[];
-	/** Covered files whose stored fingerprint no longer matches. */
 	readonly expired: readonly string[];
 	readonly tested: { readonly covered: number; readonly total: number; readonly partial: boolean; readonly current: boolean } | null;
 	readonly audited: { readonly covered: number; readonly total: number; readonly current: boolean; readonly groups: number } | null;
 	readonly verified: boolean;
-}
-
-const OUTCOME_WORD: Readonly<Record<PodaRunOutcome, string>> = { finished: "terminado", incomplete: "a medias", failed: "falló", stopped: "detenido", not_started: "no arrancó", unknown: "sin saberse" };
-/** The scripts of a project that run its tests: `test`, `test:unit`, `unit-tests`. */
-export const TEST_SCRIPT_RE = /(?:^|[:_.-])tests?(?:$|[:_.-])/i;
-/** The one rule of what counts as a test: its recorded script name, never the free request text. */
-export const isTestName = (name: unknown): name is string => typeof name === "string" && TEST_SCRIPT_RE.test(name);
-const testMissing = (all: readonly string[], covered: ReadonlySet<string>): string[] => all.filter((file) => !covered.has(file));
-/** Files named in a test scope or evidence list, normalized for comparison. */
-export const normFile = (path: string): string => fileKey(path);
-
-export function hashOf(map: Readonly<Record<string, string>> | undefined, file: string): string | undefined {
-	if (!map) return undefined;
-	const wanted = normFile(file);
-	for (const [path, hash] of Object.entries(map)) if (normFile(path) === wanted) return hash;
-	return undefined;
-}
-
-/** A text scope that was not understood: a passing test covers nothing and a failure is as broad as the whole project. */
-const UNKNOWN_SCOPE = "\u0000unknown-scope";
-
-function parseScopeFiles(scope: unknown, script = ""): string[] {
-	if (Array.isArray(scope)) return scope.filter((item): item is string => typeof item === "string").map(normFile).filter(Boolean);
-	if (typeof scope !== "string") return [];
-	const tokens = scope.trim().split(/\s+/).filter(Boolean);
-	// The name of the script comes first, and may have a dot: `test.unit`; alone it is the whole project.
-	const rest = tokens.filter((token, index) => index > 0 || token !== script);
-	if (rest.length === 0) return [];
-	const files: string[] = [];
-	let unknown = false;
-	for (const token of rest) {
-		const cleaned = token.replace(/[:#]\d+(?:-\d+)?$/, "").replace(/\\/g, "/").replace(/^\.\//, "");
-		if (/[./]/.test(cleaned) && /\.\w{1,8}$/.test(cleaned)) files.push(normFile(cleaned));
-		else unknown = true;
-	}
-	return unknown ? [UNKNOWN_SCOPE] : files;
+	readonly verifiedAtEnd?: boolean;
+	readonly verifiedBy?: "audit" | "tests";
+	readonly legacyVerified?: boolean;
+	readonly legacyVerifiedBy?: "audit" | "tests";
+	readonly scopeNote?: string;
+	readonly unattributedChanges?: number;
+	readonly generatedChanged?: readonly string[];
+	readonly operative?: readonly string[];
+	readonly operativeChanged?: readonly string[];
+	readonly blocksVerification?: boolean;
 }
 
 /** One orchestrator test, from the ledger or a task event, in the shape every view reads. */
@@ -643,6 +699,12 @@ export interface TestCheck {
 	/** Empty means the whole project's test command. */
 	readonly scope: readonly string[];
 	readonly revision?: Readonly<Record<string, string>>;
+	readonly treeDigest?: string;
+	readonly pathsDigest?: string;
+	readonly evidenceComplete?: boolean;
+	readonly blocksVerification?: boolean;
+	readonly treeUnchangedDuring?: boolean;
+	readonly noWritersDuring?: boolean;
 	readonly project?: string;
 }
 
@@ -651,315 +713,251 @@ export function testChecksOf(records: readonly PodaDelegationRecord[], events: E
 	const checks: TestCheck[] = [];
 	for (const record of records) {
 		if (record.kind !== "direct" || record.direct !== "test" || typeof record.ok !== "boolean" || !isTestName(record.testName)) continue;
-		checks.push({ at: record.at, ok: record.ok, name: record.testName, scope: record.testScope ? record.testScope.map(normFile).filter(Boolean) : [], revision: record.testRevision, ...(record.project ? { project: record.project } : {}) });
+		const fe = record.fileEvidence;
+		const evidenceComplete =
+			record.testEvidenceComplete !== undefined
+				? record.testEvidenceComplete
+				: fe !== undefined
+					? fe.complete && !fe.blocksVerification && fe.state !== "no_evidence"
+					: undefined;
+		checks.push({
+			at: record.at,
+			ok: record.ok,
+			name: record.testName,
+			scope: record.testScope ? record.testScope.map(normFile).filter(Boolean) : [],
+			revision: record.testRevision,
+			...(record.testTreeDigest ? { treeDigest: record.testTreeDigest } : fe?.treeDigest ? { treeDigest: fe.treeDigest } : {}),
+			...(record.testPathsDigest ? { pathsDigest: record.testPathsDigest } : {}),
+			...(evidenceComplete !== undefined ? { evidenceComplete } : {}),
+			...(fe?.blocksVerification ? { blocksVerification: true } : {}),
+			...(record.project ? { project: record.project } : {}),
+		});
 	}
 	for (const event of events) {
 		if (event.type !== "test") continue;
 		const result = (event.data?.result ?? {}) as Record<string, unknown>;
 		if (typeof result.ok !== "boolean" || !isTestName(result.name)) continue;
 		const at = typeof result.at === "string" ? result.at : event.at;
-		checks.push({ at, ok: result.ok, name: result.name, scope: parseScopeFiles(Array.isArray(result.files) && result.files.length > 0 ? result.files : result.scope, result.name), revision: (result.revision ?? result.hashes) as Readonly<Record<string, string>> | undefined, ...(project ? { project } : {}) });
+		checks.push({
+			at,
+			ok: result.ok,
+			name: result.name,
+			scope: parseVerificationScope(Array.isArray(result.files) && result.files.length > 0 ? result.files : result.scope, result.name),
+			revision: (result.revision ?? result.hashes) as Readonly<Record<string, string>> | undefined,
+			...(typeof result.treeDigest === "string" ? { treeDigest: result.treeDigest } : {}),
+			...(typeof result.pathsDigest === "string" ? { pathsDigest: result.pathsDigest } : {}),
+			...(typeof result.evidenceComplete === "boolean" ? { evidenceComplete: result.evidenceComplete } : {}),
+			...(result.blocksVerification === true ? { blocksVerification: true } : {}),
+			...(typeof result.treeUnchangedDuring === "boolean" ? { treeUnchangedDuring: result.treeUnchangedDuring } : {}),
+			...(typeof result.noWritersDuring === "boolean" ? { noWritersDuring: result.noWritersDuring } : {}),
+			...(project ? { project } : {}),
+		});
 	}
 	return checks.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 }
 
-/** Whether a test's scope covers a file: an empty scope is the whole project. */
-export const testScopeCovers = (scope: readonly string[], file: string): boolean =>
-	scope.length === 0 || (!scope.includes(UNKNOWN_SCOPE) && scope.includes(normFile(file)));
-
-/** Whether a passing test's fingerprint proves the content left: "missing" only proves a recorded deliberate deletion. */
-export function testHashProves(testHash: string | undefined, leftHash: string | undefined): boolean {
-	return identifies(testHash) && leftHash === testHash;
-}
-
-/** Whether a fingerprint is of one content alone: not of one that could not be read, nor of a file so big that only its start was. */
-function identifies(hash: string | undefined): boolean {
-	return hash !== undefined && hash !== "unknown" && !hash.endsWith(":truncated64m");
-}
-
-/** Whether a test of the whole project saw these files. One that is not in it may only have found no room, when it holds all it can. */
-export function sawFiles(revision: Readonly<Record<string, string>> | undefined, files: readonly string[]): boolean {
-	return files.every((file) => {
-		const seen = hashOf(revision, file);
-		return seen === undefined ? isFullRevision(revision) : identifies(seen);
-	});
-}
-
-/** Whether a passing scope covers at least the scope of a failure: empty is the whole project. */
-export function testScopeIncludes(passScope: readonly string[], failScope: readonly string[]): boolean {
-	if (passScope.length === 0) return true;
-	if (passScope.includes(UNKNOWN_SCOPE)) return false;
-	if (failScope.length === 0 || failScope.includes(UNKNOWN_SCOPE)) return false;
-	return failScope.every((file) => passScope.includes(file));
-}
-
-/** Files whose content a test keeps, the latest first. */
-export const MAX_TEST_FILES = 100;
-/** A revision that holds all it can: of the whole project, what is missing in it may only have found no room. */
-export const isFullRevision = (revision: Readonly<Record<string, string>> | undefined): boolean => Object.keys(revision ?? {}).length >= MAX_TEST_FILES;
-
-/** Whether a test's revision has a current fingerprint for every file it must prove. */
-export function revisionCoversFiles(
-	revision: Readonly<Record<string, string>> | undefined,
-	files: readonly string[],
-	opts?: { readonly left?: Readonly<Record<string, string>>; readonly current?: Readonly<Record<string, string>> },
-): boolean {
-	return files.every((file) => {
-		const passHash = hashOf(revision, file);
-		if (!identifies(passHash)) return false;
-		if (opts?.left !== undefined && !testHashProves(passHash, hashOf(opts.left, file))) return false;
-		const now = opts?.current ? hashOf(opts.current, file) : undefined;
-		return now === undefined || passHash === now;
-	});
+/** Projects `EvidenceStageOptions` into the observation input expected by `decideVerification`. */
+export function observationFromOptions(options: EvidenceStageOptions = {}): VerificationObservationInput {
+	if (options.observation) return options.observation;
+	const kind: VerificationObservationInput["kind"] =
+		options.snapshotIncomplete === true
+			? "unreadable"
+			: typeof options.currentTreeDigest === "string" && options.currentTreeDigest.length > 0
+				? "complete"
+				: options.currentHashes !== undefined || options.currentPathsDigest !== undefined
+					? "quick"
+					: "none";
+	return {
+		kind,
+		...(options.project ? { project: options.project } : {}),
+		...(options.currentTreeDigest ? { treeDigest: options.currentTreeDigest } : {}),
+		...(options.currentPathsDigest ? { pathsDigest: options.currentPathsDigest } : {}),
+		...(options.currentHashes ? { currentHashes: options.currentHashes } : {}),
+		...(options.hasOpenProjectWriters ? { openWritersBefore: ["proyecto"] } : {}),
+		...(options.openWritersUnknown ? { openWritersUnknown: true } : {}),
+	};
 }
 
 /**
- * The one definition of the evidence chain: terminado → probado → auditado → verificado.
- * Terminado: the run ended. Probado: an orchestrator test passed after it, with scope and revision
- * (partial shows N de M). Auditado: an independent conclusive audit covered its changes. Verificado:
- * evidence covers all its changes and is still current. Blocked, partial, inconclusive or incomplete
- * diffs never count.
+ * Pure projection of every run's verdict via THE single authoritative `decideVerification` (#872).
+ * Contains ZERO independent decision logic and ZERO digest comparisons.
  */
 export function runStages(history: readonly PodaDelegationRecord[], options: EvidenceStageOptions = {}): Map<string, RunStageInfo> {
 	const runs = history.filter((record): record is PodaDelegationRecord & { readonly runId: string } => record.kind === "run" && typeof record.runId === "string" && record.runId.length > 0);
 	const defects = defectsByRun(history);
 	const corrected = new Set([...correctedRuns(history)].map((record) => record.runId));
-	/** Records before `project` existed do not say it: only two that do can be told apart. */
-	const sameProject = (a: { readonly project?: string }, b: { readonly project?: string } | undefined): boolean => !a.project || !b?.project || a.project === b.project;
-	/** `currentHashes` are of one project: they only speak of records of that project or of those that do not say which one. */
-	const appliesNow = (...records: readonly ({ readonly project?: string } | undefined)[]): boolean =>
-		!options.project || records.every((record) => !record?.project || record.project === options.project);
-	const lateChange = (file: string, atMs: number, own?: PodaDelegationRecord): PodaDelegationRecord | null => {
-		const want = normFile(file);
-		for (const record of history) {
-			if (record === own || !sameProject(record, own)) continue;
-			const when = Date.parse(record.at);
-			if (!(when > atMs)) continue;
-			// A direct record is also of a file that was only looked at.
-			const changed = record.kind === "run" || (record.kind === "direct" && (record.direct === "edit" || record.direct === "undo"));
-			if (!changed) continue;
-			const files = [...(record.changed ?? []), ...(record.file ? [record.file] : [])].map(normFile);
-			if (files.includes(want)) return record;
-		}
-		return null;
-	};
-	const current = (file: string, atMs: number, hashes: Readonly<Record<string, string>> | undefined, own?: PodaDelegationRecord, source?: { readonly project?: string }): { readonly ok: boolean; readonly expired: boolean } => {
-		const stored = hashOf(hashes, file);
-		const nowMap = options.currentHashes && appliesNow(own, source) ? options.currentHashes : undefined;
-		const now = nowMap ? hashOf(nowMap, file) : undefined;
-		if (stored !== undefined) {
-			if (nowMap && now !== stored) return { ok: false, expired: true };
-			if (lateChange(file, atMs, own)) return { ok: false, expired: true };
-			return { ok: true, expired: false };
-		}
-		// Without a stored fingerprint only a recorded later change can expire it (older records).
-		if (lateChange(file, atMs, own)) return { ok: false, expired: true };
-		return { ok: true, expired: false };
-	};
-	// The events are of a task of this project: what they say of a file is not said of the one of another.
 	const allTests = testChecksOf(history, options.events, options.project);
+	const observation = observationFromOptions(options);
+	const sameProject = (a: { readonly project?: string }, b: { readonly project?: string } | undefined): boolean => !a.project || !b?.project || a.project === b.project;
+
+	// Pre-collect all later-change records once for factual `laterChanges`.
+	const changeEvents: { readonly record: PodaDelegationRecord; readonly atMs: number; readonly files: readonly string[] }[] = [];
+	for (const record of history) {
+		const isChange = record.kind === "run" || (record.kind === "direct" && (record.direct === "edit" || record.direct === "undo"));
+		if (!isChange) continue;
+		const atMs = Date.parse(record.at);
+		if (!Number.isFinite(atMs)) continue;
+		const files = [...(record.changed ?? []), ...(record.file ? [record.file] : [])];
+		if (files.length > 0) changeEvents.push({ record, atMs, files });
+	}
+
+	// Pre-collect all clean conclusive audit records once.
+	const cleanAuditRecords = history.filter(
+		(audit) =>
+			audit.kind === "run" &&
+			audit.clean === true &&
+			outcomeOf(audit) === "finished" &&
+			audit.verdict !== "partial" &&
+			audit.verdict !== "inconclusive" &&
+			audit.verdict !== "blocked" &&
+			roleOf(ranSlotOf(audit) ?? "") === "audit",
+	);
+
 	const out = new Map<string, RunStageInfo>();
 	for (const run of runs) {
 		const runId = run.runId;
 		const outcome = outcomeOf(run);
-		const changedKnown = Array.isArray(run.changed);
-		const changed = (run.changed ?? []).map(normFile);
-		const total = changed.length;
 		const runAt = Date.parse(run.at);
-		const finished = outcome === "finished";
-		const expired = new Set<string>();
-		let testCovered = new Set<string>();
-		/** Files whose last test ran on another content. A later one that proves them takes them out. */
-		const testStale = new Set<string>();
-		/** Files covered by a test that the run left no own fingerprint for: tested, never verified. */
-		const testUnproved = new Set<string>();
-		let testUsed = false;
-		const activeFailures: TestCheck[] = [];
-		// Orchestrator tests: direct ledger records and task `test` events with scope and revision.
-		const tests = allTests.filter((test) => sameProject(test, run) && Date.parse(test.at) >= runAt);
-		/** A passing test is evidence only for the files it covers, with the content they had when it ran. */
-		const passEffective = (test: TestCheck): boolean => {
-			const scope = test.scope.filter(Boolean);
-			const covered = scope.length > 0 ? changed.filter((file) => scope.includes(file)) : changed;
-			// What the run left may not be known: the test still says of the content that it saw, and `clearFailures` compares that one.
-			if (covered.length > 0) return covered.every((file) => { const [seen, left] = [hashOf(test.revision, file), hashOf(run.fileHashes, file)]; return seen !== undefined && (left === undefined || testHashProves(seen, left)); });
-			if (scope.length > 0) return scope.every((file) => { const hash = hashOf(test.revision, file); return hash !== undefined && hash !== "missing"; });
-			return false;
-		};
-		const clearFailures = (test: TestCheck): void => {
-			const scope = test.scope.filter(Boolean);
-			for (let index = activeFailures.length - 1; index >= 0; index--) {
-				const fail = activeFailures[index]!;
-				// `test:unit` says nothing of what failed in `test:e2e`.
-				if (fail.name !== test.name || !testScopeIncludes(scope, fail.scope)) continue;
-				const read = { left: run.fileHashes, current: appliesNow(run, test) ? options.currentHashes : undefined };
-				// An unintelligible failure scope is as broad as the whole project.
-				const failScope = fail.scope.includes(UNKNOWN_SCOPE) ? [] : fail.scope;
-				// What failed on the whole project failed with these files as they were: the one that passes has to have seen them too.
-				const covers = failScope.length > 0
-					? revisionCoversFiles(test.revision, failScope, read) || (scope.length === 0 && isFullRevision(test.revision) && sawFiles(test.revision, failScope) && revisionCoversFiles(test.revision, failScope.filter((file) => changed.includes(file)), read))
-					: revisionCoversFiles(test.revision, changed, read) && sawFiles(test.revision, Object.keys(fail.revision ?? {}));
-				if (covers) activeFailures.splice(index, 1);
-			}
-		};
-		/** A failure is in force while the content now in place is the one it saw; edits in between do not erase it. */
-		const failureInForce = (test: TestCheck): boolean => {
-			if (!Number.isFinite(Date.parse(test.at))) return false;
-			// What it did not run says nothing of whether it still fails.
-			for (const file of test.scope.length === 0 || test.scope.includes(UNKNOWN_SCOPE) ? changed : changed.filter((one) => test.scope.includes(one))) {
-				const testHash = hashOf(test.revision, file);
-				if (testHash === undefined || testHash === "unknown") continue;
-				const nowMap = options.currentHashes && appliesNow(run, test) ? options.currentHashes : undefined;
-				const now = nowMap ? hashOf(nowMap, file) : undefined;
-				if (now !== undefined && now !== "unknown") {
-					if (testHash !== now) return false;
-					continue;
-				}
-				const left = hashOf(run.fileHashes, file);
-				// Without a fingerprint to compare nothing says that the failure is of another content: it stays.
-				if (left !== undefined && left !== "unknown" && testHash !== left) return false;
-			}
-			return true;
-		};
-		for (const test of tests) {
-			if (!test.ok) {
-				if (failureInForce(test)) activeFailures.push(test);
-				continue;
-			}
-			const scope = test.scope.filter(Boolean);
-			const covered = scope.length > 0 ? changed.filter((file) => scope.includes(file)) : changed;
-			if (covered.length === 0) {
-				if (passEffective(test)) clearFailures(test);
-				continue;
-			}
-			// A test without a revision fingerprint is not proof: every covered file needs its hash when it ran.
-			if (covered.some((file) => hashOf(test.revision, file) === undefined)) continue;
-			const checked = covered.map((file) => {
-				const left = hashOf(run.fileHashes, file);
-				const testHash = hashOf(test.revision, file);
-				// Without the run's own fingerprint the test can prove the file is tested, never that it verified this run's content.
-				// Nor with one that is the same and does not tell two contents apart.
-				if (left === undefined || (left === testHash && !testHashProves(testHash, left))) return { file, ...current(file, Date.parse(test.at), test.revision, run, test), unproved: true };
-				if (!testHashProves(testHash, left)) return { file, ok: false, expired: true, unproved: false };
-				// It ran on another content than the one this run left: it proves that one.
-				return left !== testHash ? { file, ok: false, expired: true, unproved: false } : { file, ...current(file, Date.parse(test.at), test.revision, run, test), unproved: false };
-			});
-			const bad = checked.filter((item) => !item.ok);
-			if (checked.length > 0 && bad.length === checked.length) continue;
-			testUsed = true;
-			if (bad.length > 0) {
-				for (const item of bad) testStale.add(item.file);
-				continue;
-			}
-			for (const file of covered) testStale.delete(file);
-			for (const item of checked) {
-				if (!item.unproved) testUnproved.delete(item.file);
-				else testUnproved.add(item.file);
-			}
-			testCovered = new Set([...testCovered, ...covered]);
-			if (passEffective(test)) clearFailures(test);
+		const changedKnown = Array.isArray(run.changed);
+		const changed = run.changed ?? [];
+		const isLegacyRecord = run.fileEvidence === undefined;
+		const fe = run.fileEvidence;
+
+		const laterChanges: { readonly file: string; readonly atMs: number }[] = [];
+		for (const ev of changeEvents) {
+			if (ev.record === run || !sameProject(ev.record, run) || !(ev.atMs > runAt)) continue;
+			for (const file of ev.files) laterChanges.push({ file, atMs: ev.atMs });
 		}
-		const testFailed = activeFailures.length > 0;
-		const testCurrent = testStale.size === 0;
-		for (const file of testStale) expired.add(file);
-		const testPartial = testUsed && total > 0 && testMissing(changed, testCovered).length > 0;
-		// Conclusive independent audits that covered this run.
-		let auditCovered = new Set<string>();
-		let auditGroups = 0;
-		/** Files whose last audit read another content than the one of now. A later one that read this takes them out. */
-		const auditStale = new Set<string>();
-		/** Files that an audit read with the content that the run left, by the fingerprints of both. */
-		const auditProvedFiles = new Set<string>();
-		for (const audit of history) {
-			if (audit.kind !== "run" || !audit.clean || outcomeOf(audit) !== "finished" || audit.verdict === "partial" || audit.verdict === "inconclusive" || audit.verdict === "blocked") continue;
-			if (defects.has(runId) || corrected.has(runId)) continue;
-			if (roleOf(ranSlotOf(audit) ?? "") !== "audit" || ranSlotOf(audit) === ranSlotOf(run)) continue;
-			if (Date.parse(audit.at) < runAt || !sameProject(audit, run)) continue;
+
+		const runAudits: VerificationAuditInput[] = [];
+		for (const audit of cleanAuditRecords) {
+			if (ranSlotOf(audit) === ranSlotOf(run)) continue;
+			if (!sameProject(audit, run) || Date.parse(audit.at) < runAt) continue;
 			const linked = audit.evidence ? Boolean(audit.reviewed?.includes(runId) || audit.audited === runId) : judgedByAudit(audit).includes(runId);
 			if (!linked) continue;
-			if (audit.evidence && audit.evidence.coverage !== "full") continue;
-			// If the run's files are known, an audit only counts for the files it really received.
-			const files = audit.evidence ? (audit.evidence.files ?? []).map(normFile) : null;
-			const covered = files ? changed.filter((file) => files.includes(file)) : changed;
-			if (changedKnown && total > 0 && covered.length === 0) continue;
-			// It verifies only what it says it read, when that is what the run says it left. Without either fingerprint the work is
-			// audited and no more: what the run left is not what the audit read.
-			const ownHashes = audit.evidence?.hashes;
-			const read = ownHashes ?? run.fileHashes;
-			for (const file of covered) {
-				if (testHashProves(hashOf(ownHashes, file), hashOf(run.fileHashes, file))) auditProvedFiles.add(file);
-			}
-			const since = audit.evidence?.hashes ? Date.parse(audit.at) : runAt;
-			const checked = covered.map((file) => {
-				const left = hashOf(run.fileHashes, file);
-				// It read another content than the one this run left: it proves that one, not this run.
-				return left !== undefined && hashOf(read, file) !== undefined && left !== hashOf(read, file)
-					? { file, ok: false, expired: true }
-					: { file, ...current(file, since, read, run, audit) };
+			const afe = audit.fileEvidence;
+			const treeUnchangedDuring = afe
+				? (audit.changed?.length ?? 0) === 0 &&
+					(afe.sensitiveChanged ?? 0) === 0 &&
+					(afe.gitProtectedChanged?.length ?? 0) === 0 &&
+					(afe.nestedReposChanged?.length ?? 0) === 0
+				: true;
+			const ownEvidenceComplete = Boolean(
+				afe &&
+				afe.complete &&
+				!afe.blocksVerification &&
+				afe.state !== "no_evidence" &&
+				typeof audit.evidence?.treeDigest === "string",
+			);
+			const files = audit.evidence ? (audit.evidence.files ?? []) : changed;
+			runAudits.push({
+				runId: audit.runId ?? `audit-${audit.at}`,
+				atMs: Date.parse(audit.at) || 0,
+				clean: true,
+				conclusive: true,
+				coverage: audit.evidence ? audit.evidence.coverage : "full",
+				files,
+				...(audit.evidence?.hashes ? { hashes: audit.evidence.hashes } : run.fileHashes && !audit.evidence ? { hashes: run.fileHashes } : {}),
+				...(audit.evidence?.treeDigest ? { treeDigest: audit.evidence.treeDigest } : {}),
+				...(audit.evidence?.pathsDigest ? { pathsDigest: audit.evidence.pathsDigest } : {}),
+				ownEvidenceComplete,
+				treeUnchangedDuring,
+				noWritersDuring: audit.exclusive !== false,
+				...(audit.project ? { project: audit.project } : {}),
+				...(isLegacyRecord ? { legacy: true } : {}),
 			});
-			auditGroups += 1;
-			for (const item of checked) {
-				if (item.ok) auditStale.delete(item.file);
-				else auditStale.add(item.file);
-			}
-			auditCovered = new Set([...auditCovered, ...covered]);
 		}
-		const auditCurrent = auditStale.size === 0;
-		const auditExpired = !auditCurrent;
-		const auditProved = total > 0 && changed.every((file) => auditProvedFiles.has(file));
-		for (const file of auditStale) expired.add(file);
-		// A large diff may be split among several audits: their union is what reconciles the coverage.
-		const auditFull = auditGroups > 0 && (!changedKnown || total === 0 || changed.every((file) => auditCovered.has(file)));
-		const covered = new Set([...testCovered, ...auditCovered]);
-		const missing = changed.filter((file) => !covered.has(file));
-		const totalCount = total;
-		const fullTests = testUsed && !testFailed && testCurrent && testMissing(changed, testCovered).length === 0 && !testPartial && testUnproved.size === 0;
-		const fullAudit = auditGroups > 0 && auditFull && auditCurrent && auditProved && missing.length === 0;
-		const verified = finished && totalCount > 0 && !defects.has(runId) && !corrected.has(runId) && !testFailed && (fullTests || fullAudit);
-		const auditedStage = auditFull;
-		let stage: RunEvidenceStage | "none" = "none";
-		let label: string = OUTCOME_WORD[outcome];
-		if (finished) {
-			stage = "finished";
-			label = "terminado";
-			if (verified) {
-				stage = "verified";
-				label = fullAudit ? "verificado (auditado)" : "verificado (probado)";
-			} else if (testFailed) {
-				if (auditGroups > 0 && auditFull) {
-					stage = "audited";
-					label = auditExpired || (!auditCurrent && expired.size > 0) ? "auditado (evidencia caducada; prueba fallida)" : "auditado (prueba fallida)";
-				} else {
-					label = "terminado (prueba fallida)";
-				}
-			} else if (auditedStage || (auditGroups > 0 && auditFull)) {
-				stage = "audited";
-				label = auditExpired || (!auditCurrent && expired.size > 0) ? "auditado (evidencia caducada)" : "auditado";
-			} else if (testUsed && !testPartial && !testCurrent && expired.size > 0) {
-				stage = "tested";
-				label = "probado (evidencia caducada)";
-			} else if (testUsed && testPartial) {
-				stage = "tested";
-				label = `probado (parcial, ${Math.min(testCovered.size, totalCount)} de ${totalCount})${testCurrent ? "" : " (evidencia caducada)"}`;
-			} else if (testUsed) {
-				stage = "tested";
-				label = testCurrent ? "probado" : "probado (evidencia caducada)";
-			} else if (auditGroups > 0 && !auditFull) {
-				const have = Math.min(auditCovered.size, totalCount);
-				label = `terminado (auditoría parcial, ${have} de ${totalCount}${missing.length ? `; falta ${missing.slice(0, 3).join(", ")}` : ""})`;
-			}
-		}
+
+		const runTests: VerificationTestInput[] = allTests
+			.filter((t) => sameProject(t, run) && Date.parse(t.at) >= runAt)
+			.map((t) => ({
+				name: t.name,
+				atMs: Date.parse(t.at) || 0,
+				ok: t.ok,
+				scope: t.scope,
+				...(t.revision ? { revision: t.revision } : {}),
+				...(t.treeDigest ? { treeDigest: t.treeDigest } : {}),
+				...(t.pathsDigest ? { pathsDigest: t.pathsDigest } : {}),
+				...(t.evidenceComplete !== undefined ? { ownEvidenceComplete: t.evidenceComplete && t.blocksVerification !== true } : {}),
+				...(t.treeUnchangedDuring !== undefined ? { treeUnchangedDuring: t.treeUnchangedDuring } : {}),
+				...(t.noWritersDuring !== undefined ? { noWritersDuring: t.noWritersDuring } : {}),
+				...(t.project ? { project: t.project } : {}),
+				...(isLegacyRecord ? { legacy: true } : {}),
+			}));
+
+		const verdict = decideVerification({
+			subject: {
+				kind: "run",
+				id: runId,
+				...(run.project ? { project: run.project } : {}),
+				outcome,
+				atMs: Number.isFinite(runAt) ? runAt : 0,
+				legacy: isLegacyRecord,
+				...(run.wrote !== undefined ? { wrote: run.wrote } : {}),
+			},
+			changes: {
+				files: changed,
+				known: changedKnown,
+				...(run.fileHashes ? { leftHashes: run.fileHashes } : {}),
+				...(laterChanges.length > 0 ? { laterChanges } : {}),
+			},
+			...(fe ? {
+				inventory: {
+					incomplete: !fe.complete || fe.state === "no_evidence",
+					...(fe.reasons ? { captureReasons: fe.reasons } : {}),
+					...(fe.reasonDetails ? { reasonDetails: fe.reasonDetails } : {}),
+					...(fe.sensitiveChanged !== undefined ? { sensitiveChanged: fe.sensitiveChanged } : {}),
+					...(fe.gitProtectedChanged ? { gitProtectedChanged: fe.gitProtectedChanged } : {}),
+					...(fe.nestedReposChanged ? { nestedReposChanged: fe.nestedReposChanged } : {}),
+					...(fe.reasons?.includes("unconfirmed_stop") ? { unconfirmedStop: true } : {}),
+					...(fe.generatedChanged ? { generatedChanged: fe.generatedChanged } : {}),
+					...(fe.operative ? { operative: fe.operative } : {}),
+					...(fe.operativeChanged ? { operativeChanged: fe.operativeChanged } : {}),
+					...(fe.unattributedCount !== undefined ? { unattributedCount: fe.unattributedCount } : {}),
+					...(fe.sensitiveCheckedByMetadata !== undefined ? { sensitiveCheckedByMetadata: fe.sensitiveCheckedByMetadata } : {}),
+					...(run.exclusive !== undefined ? { exclusive: run.exclusive } : {}),
+				},
+			} : {}),
+			audits: runAudits,
+			tests: runTests,
+			defects: {
+				count: defects.get(runId) ?? 0,
+				corrected: corrected.has(runId),
+			},
+			observation,
+		});
+
+		const verified = verdict.state === "verified";
+		const verifiedAtEnd = verdict.state === "unverified_now";
+		const legacyVerified = verdict.state === "legacy";
+		const stage: RunEvidenceStage | "none" =
+			outcome !== "finished" ? "none"
+			: verified ? "verified"
+			: verdict.provedBy === "audit" || (verdict.auditSummary !== null && !verdict.auditSummary.partial) ? "audited"
+			: verdict.provedBy === "tests" || verdict.testSummary !== null ? "tested"
+			: "finished";
+
 		out.set(runId, {
 			runId,
 			outcome,
+			verdict,
 			stage,
-			label,
-			covered: [...covered],
-			missing,
-			expired: [...expired],
-			tested: testUsed && !testFailed ? { covered: Math.min(testCovered.size, totalCount), total: totalCount, partial: testPartial, current: testCurrent } : null,
-			audited: auditGroups > 0 ? { covered: Math.min(auditCovered.size, totalCount), total: totalCount, current: auditCurrent, groups: auditGroups } : null,
+			label: verdict.label,
+			covered: verdict.covered,
+			missing: verdict.uncovered,
+			expired: verdict.staleFiles,
+			tested: verdict.testSummary ? { covered: verdict.testSummary.covered, total: verdict.testSummary.total, partial: verdict.testSummary.partial, current: verdict.testSummary.current } : null,
+			audited: verdict.auditSummary ? { covered: verdict.auditSummary.covered, total: verdict.auditSummary.total, current: verdict.auditSummary.current, groups: verdict.auditSummary.groups } : null,
 			verified,
+			...(verifiedAtEnd ? { verifiedAtEnd: true } : {}),
+			...(verified && verdict.provedBy ? { verifiedBy: verdict.provedBy } : {}),
+			...(legacyVerified ? { legacyVerified: true, ...(verdict.legacyProvedBy ? { legacyVerifiedBy: verdict.legacyProvedBy } : {}) } : {}),
+			...(verdict.scope.note ? { scopeNote: verdict.scope.note } : {}),
+			...(verdict.scope.unattributedChanges > 0 ? { unattributedChanges: verdict.scope.unattributedChanges } : {}),
+			...(verdict.scope.generatedChanged.length > 0 ? { generatedChanged: verdict.scope.generatedChanged } : {}),
+			...(verdict.scope.operative.length > 0 ? { operative: verdict.scope.operative } : {}),
+			...(verdict.scope.operativeChanged.length > 0 ? { operativeChanged: verdict.scope.operativeChanged } : {}),
+			...(verdict.state === "blocked" ? { blocksVerification: true } : {}),
 		});
 	}
 	return out;
@@ -970,9 +968,9 @@ export function runStage(history: readonly PodaDelegationRecord[], runId: string
 	return runStages(history, options).get(runId) ?? null;
 }
 
-/** The runs that reached verified: evidence covers all their changes and is still current. */
+/** The runs that reached verified: strictly `verdict.state === "verified"` from `decideVerification`. */
 export function verifiedRuns(history: readonly PodaDelegationRecord[], options: EvidenceStageOptions = {}): Set<string> {
-	return new Set([...runStages(history, options).values()].filter((info) => info.verified).map((info) => info.runId));
+	return new Set([...runStages(history, options).values()].filter((info) => info.verdict.state === "verified").map((info) => info.runId));
 }
 
 /** Where the true share of good runs is, nine times of ten, when `good` of `runs` went well: few runs say little (Wilson). */
@@ -1230,6 +1228,16 @@ export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: 
 		if (record.labels.includes("overconsumed")) entry.overconsumed += 1;
 		if (outcome === "incomplete") entry.incomplete += 1;
 		if (!judgedOf(record, evidence)) continue;
+		// Simultaneous writers + Finding #12: ZERO reputation effect (neither positive nor negative)
+		// when another writer overlapped OR without confirmed structured attribution, even when an audit cited this runId!
+		const fe = record.fileEvidence;
+		const unattributedOnly = Boolean(
+			record.exclusive === false ||
+			(fe && (fe.attributed?.length ?? 0) === 0 && ((fe.unattributedCount ?? 0) > 0 || (record.changed?.length ?? 0) > 0)),
+		);
+		if (unattributedOnly) {
+			continue;
+		}
 		const good = wentWell(record, evidence);
 		const weight = 0.5 ** (age / HALF_LIFE_DAYS);
 		entry.runs += 1;
@@ -1238,7 +1246,7 @@ export function agentStandings(history: readonly PodaDelegationRecord[], nowMs: 
 		else entry.b += weight;
 		entry.quality.push({ good, weight, profile: profileOf(record) });
 		const stage = record.runId ? stages.get(record.runId) : undefined;
-		if (outcome === "finished" && stage?.verified) entry.verified += 1;
+		if (outcome === "finished" && stage?.verified && !unattributedOnly) entry.verified += 1;
 		if (outcome === "finished" && stage?.tested) {
 			entry.tested += 1;
 			if (stage.tested.partial) entry.testedPartial += 1;
@@ -1734,8 +1742,11 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 	const ended = (outcome: PodaRunOutcome): number => sent.filter((record) => outcomeOf(record) === outcome).length;
 	const runs = sent.filter((record) => outcomeOf(record) !== "not_started");
 	const [notStarted, stopped, unknown] = [ended("not_started"), ended("stopped"), ended("unknown")];
-	const checked = verifiedRuns(history, stageOptions);
+	const stagesMap = runStages(history, stageOptions);
+	const checked = new Set([...stagesMap.values()].filter((info) => info.verdict.state === "verified").map((info) => info.runId));
 	const verified = sent.filter((record) => record.runId && checked.has(record.runId)).length;
+	const operativeAll = [...new Set(sent.flatMap((record) => (record.runId ? (stagesMap.get(record.runId)?.verdict.scope.operative ?? []) : [])))].sort();
+	const operativeChg = [...new Set(sent.flatMap((record) => (record.runId ? (stagesMap.get(record.runId)?.verdict.scope.operativeChanged ?? []) : [])))].sort();
 	// An audit PODA did not start because it had no changes to give was not answered by PODA either.
 	const held = lately.filter((record) => record.kind === "held" && !record.verdict);
 	const unproven = lately.filter((record) => record.verdict && UNPROVEN.has(record.verdict));
@@ -1763,6 +1774,7 @@ export function learningSummary(history: readonly PodaDelegationRecord[], nowMs:
 		`· ${count("rerouted")} pasaron a otro agente porque el elegido no tenía cuota o estaba bloqueado.`,
 		`· ${count("overconsumed")} gastaron ${OVERCONSUMED_RATIO} veces o más de lo usual en su rol (pellizco): se anota, no cuenta contra el agente.`,
 		`· ${audits.length} auditorías revisaron trabajo de agentes y encontraron ${found + unattributedFound + fromOrchestrator} problemas${unattributedFound ? `, ${unattributedFound} sin atribuir` : ""}${fromOrchestrator ? `, ${fromOrchestrator} del orquestador` : ""}; ${verified} trabajos quedaron verificados.`,
+		...(operativeAll.length > 0 ? [`· Operativo fuera del código: ${operativeChg.length > 0 ? `${operativeChg.join(", ")} (cambió)${operativeAll.filter((p) => !operativeChg.includes(p)).length ? `, ${operativeAll.filter((p) => !operativeChg.includes(p)).join(", ")}` : ""}` : operativeAll.join(", ")}.`] : []),
 		...(audits.length ? [`· ${auditsWithEvidence} auditorías con evidencia registrada y ${auditsWithoutEvidence} anteriores sin ella: las segundas no pueden verificarse a posteriori.`] : []),
 		...(unproven.length ? [`· ${unproven.length} auditorías no prueban nada: ${unproven.length - notStartedAudits} bloqueadas, inconclusas o parciales y ${notStartedAudits} que no se lanzaron porque PODA no podía darles los cambios.`] : []),
 		`· ${corrections.size} veces dijiste que el resultado de un turno estaba mal; ${blamed} se pudieron atribuir a un agente.`,

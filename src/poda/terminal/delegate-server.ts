@@ -21,8 +21,8 @@ import { listWorkerMcpOffer, resolveWorkerMcpLaunch, takesExtraMcps, type Worker
 import { MEMORIA_SERVER, memoriaLaunch } from "../memory/memoria-launch.js";
 import { filePodaProjectMemory } from "./project-memory.js";
 import { asksAboutConversations, recallText, wantsRecall, type PodaRememberedSession } from "./recall.js";
-import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, podaLearningDir, wordHashes, type PodaAuditEvidence, type PodaAuditVerdict, type PodaCapabilityUse, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaDefectFindings, type PodaRunOutcome, type PodaRunWaitStats, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
-import { agentStandings, attributeDefects, auditedRun, auditVerdict, bestByRole, countDefects, defectsSeen, MAX_TEST_FILES, overconsumption, couldBeEven, reviewedRuns, roleOf, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding } from "./learning.js";
+import { cleanNotes, filePodaDelegationLedger, needHash, needKey, outcomeOf, podaLearningDir, wordHashes, type PodaAuditEvidence, type PodaAuditVerdict, type PodaCapabilityUse, type PodaDelegationLabel, type PodaDelegationLedger, type PodaDelegationRecord, type PodaDefectFindings, type PodaFileEvidence, type PodaRunOutcome, type PodaRunWaitStats, type PodaShadowChoice, type PodaStoppedBy } from "./delegations.js";
+import { agentStandings, attributeDefects, auditedRun, auditVerdict, bestByRole, countDefects, defectsSeen, MAX_TEST_FILES, overconsumption, couldBeEven, reviewedRuns, roleOf, runStages, screenOf, shadowChoice, shortTokens, spentBy, standingNote, usualSpend, type PodaAgentStanding, type RunStageInfo } from "./learning.js";
 import { mayExist, PodaLineBuffer } from "./process-kill.js";
 import { pickForRole, type RolePick } from "./role-pick.js";
 import { idupiAgentPort, logEndedWithError, type PodaAgentCall, type PodaAgentInfo, type PodaAgentPort, type PodaAgentReply, type PodaArmarioTool, type PodaStopOutcome, resolvePodaAgent } from "./agents.js";
@@ -30,24 +30,40 @@ import { within } from "./run-stop.js";
 import { takeUserInbox, type PodaTakenMessages, type PodaUserInbox } from "./user-inbox.js";
 import { armarioLine, attributeUse, chooseArmario, chooseSkills, needWords, observeTools, predictArmario, predictArmarioShadow, predictSkills, predictSkillsShadow, readArmario, recordArmario, type ArmarioPrediction, type ArmarioRecord, type ArmarioShadow } from "./armario.js";
 import { ARMARIO_FAILED, ArmarioBroker, readArmarioRequests, textOfResult, type ArmarioBrokerSpec, type ArmarioRequest } from "./armario-broker.js";
-import { logToolUsage, runActivity } from "./activity.js";
+import { logToolUsage, runActivity, structuredEditPathsOfLog } from "./activity.js";
 import { recursiveDeleteWarnings } from "./delete-warning.js";
 import { processKillWarnings } from "./kill-warning.js";
-import { namesInText, removalWarning, topLevelDeclarationName, type SnapshotNames } from "./removal-warning.js";
+import { namesInText, removalWarning, topLevelDeclarationName, type SnapshotFile, type SnapshotNames } from "./removal-warning.js";
+import {
+	captureFileSnapshot,
+	defaultGitRunner,
+	diffAgainstBaseline,
+	diffFileSnapshots,
+	formatEvidenceStateLabel,
+	formatVerificationScope,
+	missingDirectorySnapshot,
+	serializeBaseline,
+	type CaptureOptions,
+	type FileEvidenceDiff,
+	type FileSnapshot,
+	type SerializedBaseline,
+} from "./file-evidence.js";
 import { agentRun, describeRun, idleNotice, IDLE_WARNING_MS, runSigns, shortDuration, WaitClock, type AgentRun } from "./agent-runs.js";
 import { restoreParentEnv } from "./parent-env.js";
 import { accountWork, formatTokenAccount, type TokenAccount } from "./token-accounting.js";
 import { accountOfAgent, checkAccountLimit, freshQuotaReading, measureDelegation, orchestratorAccountFromEnv, quotaAccountLines, quotaGroup, QUOTA_LIST_TIMEOUT_MS, readAccountQuota, turnStartOf, type PodaLimitRefusal, type PodaQuotaReading, type QuotaReaderDeps } from "./limits.js";
 import { pricedLedger } from "./costs.js";
 import type { QuotaSnapshot } from "../../types.js";
-import { accountReadingOf, freeToRead, readSpendQuota, spendSource, type PodaAccountReading } from "./spend.js";
+import { accountReadingOf, freeToRead, readSpendQuota, spendSource, tasksOf, type PodaAccountReading } from "./spend.js";
 import { KEY_FILE, MANOS_ACTIONS, containedPath, manosEnabled, runManosAction, testInProgress, testingState, type ManosBeforeEffect, type ManosReply } from "./manos.js";
-import { auditEvidence, unionOfAudits, type AuditEvidence, type AuditUnionEntry } from "./audit-evidence.js";
-import { evidenceNowOptions, projectKey } from "./evidence-now.js";
+import { auditContainedPath, isSensitivePath, safeInspectEntrySync, safeReadProjectFileSync } from "./safe-read.js";
+import { auditContextFiles, auditEvidence, type AuditEvidence } from "./audit-evidence.js";
+import { evidenceNowOptions, evidenceNowOptionsAsync, projectKey } from "./evidence-now.js";
 import { fileKey } from "./file-key.js";
 import { predictFiles, type PredictedFile } from "./need-prediction.js";
 import { addMochilaItem, mochilaServerLaunch, readMochila, removeMochilaItem } from "./mochila.js";
-import { classifyOperationSafety, filePodaTaskStore, hashTaskFiles, openWriters, type OperationState, type PodaTaskStore, type TaskAuthorization, type TaskCheckpoint, type TaskOperation } from "./task-recovery.js";
+import { classifyOperationSafety, evaluateTaskVerification, filePodaTaskStore, hashTaskFiles, openWriters, projectOpenWriters, taskBaselineFacts, writersOpenedInWindow, type OperationState, type PodaTaskStore, type TaskAuthorization, type TaskCheckpoint, type TaskOperation } from "./task-recovery.js";
+import type { VerificationObservationInput } from "./verification-decision.js";
 import { adviseCapability, capabilityRequest, evaluateQuotaAdvisory, githubCall, githubTarget, givesDocs, knownRepositories, missingFromSource, readsRepositories, REPOSITORY_KINDS, resolveCapabilityRoute, type CapabilityAdvice, type CapabilityFacts, type CapabilityKind, type CapabilityRequest, type GithubTarget, type QuotaAgentState } from "./routing-policy.js";
 import { GithubMemory, publicFetch, readGithub, type GithubTally, type PublicFetch } from "./github-public.js";
 import { filePodaReadSizes, type PodaReadMeasure, type PodaReadShape, type PodaReadSize } from "./read-sizes.js";
@@ -59,7 +75,7 @@ export { containedPath };
 export const PODA_DO_TOOL = Object.freeze({
 	name: "idu_do",
 	description:
-		"`look`: PODA shows a file or folder of the project at once, no agent. `need` with `agent`: an agent of the fleet does the whole task (it sees nothing else) and answers. `need` alone: files, tools and memory that will help; send it again for more. `agent`: a role (work, audit, explore, design, arch, consult), a slot (work-1) or a CLI. With neither: the project, the agents and the quota left, yours too. A clean agent can ask PODA's armario for servers, skills and instructions; `armario` reads its tools, skills or instructions yourself. `action` `edit`, `undo` or `test`: you change a file or run a check of the project yourself.",
+		"`look`: PODA shows a file or folder of the project at once, no agent. `need` with `agent`: an agent of the fleet does the whole task (it sees nothing else) and answers. `need` alone: files, tools and memory that will help; send it again for more. `agent`: a role (work, audit, explore, design, arch, consult), a slot (work-1) or a CLI. With neither: the project, the agents and the quota left, yours too. A clean agent can ask PODA's armario for servers, skills and instructions; `armario` reads its tools, skills or instructions yourself. `action` `edit`, `undo` or `test`: you change a file or run a project check.",
 	inputSchema: {
 		type: "object",
 		properties: {
@@ -71,7 +87,7 @@ export const PODA_DO_TOOL = Object.freeze({
 			skills: { type: "array", items: { type: "string" }, description: "Skills from PODA's armario to pass to the agent." },
 			context: { type: "string", description: "Optional short handoff context (repo state, prior decisions, constraints) sent separately from `need`." },
 			maxSeconds: { type: "number", description: "Optional time budget in seconds; cancels the delegation if exceeded." },
-			action: { type: "string", enum: ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"], description: "Without it, waits for the answer. `start`: sends `need`, returns run id. `list`: runs. `check`/`stop`: one `run`. `wait`: one `run`, or omit `run` for any. `test`: `run` (+ `files`). `add`/`remove`: mochila item." },
+			action: { type: "string", enum: ["start", "list", "check", "wait", "stop", "edit", "undo", "test", "add", "remove"], description: "Without it, waits for the answer. `start`: sends `need`, returns run id. `list`: runs, ended. `check`/`stop`: one `run` (check: any of task). `wait`: one `run`, or omit `run` for any. `test`: `run` (+ `files`). `add`/`remove`: mochila item." },
 			run: { type: "string", description: "Run id; script name for `test`." },
 			edit: { type: "object", properties: { file: { type: "string" }, old: { type: "string" }, new: { type: "string" } }, required: ["file", "old", "new"] },
 			armario: {
@@ -181,12 +197,18 @@ function readLogTail(path: string): string {
 	}
 }
 
-/** Keeping the record never decides what happens to an answer: one that cannot be written is lost, and only that. */
-function recordQuietly(ledger: PodaDelegationLedger | undefined, entry: PodaDelegationRecord): void {
+/** Server run id -> ledger metadata + whether the write actually reached disk (#872). */
+const TURN_RUN_REFS = new WeakMap<object, Map<string, { readonly runId: string | null; readonly startedAt: string; readonly slot: string; readonly persisted: boolean }>>();
+
+/** Keeping the record never decides what happens to an answer. Returns true ONLY when the ledger accepted it. */
+function recordQuietly(ledger: PodaDelegationLedger | undefined, entry: PodaDelegationRecord): boolean {
+	if (!ledger) return false;
 	try {
-		ledger?.record(redactSecretsDeep(entry));
+		const res = ledger.record(redactSecretsDeep(entry));
+		return res !== false;
 	} catch {
 		// Learning nothing from it is better than losing the answer.
+		return false;
 	}
 }
 
@@ -291,6 +313,8 @@ export interface DelegateToolOptions {
 	readonly predictionHits?: Set<string>;
 	/** The armario broker the orchestrator uses itself, created on first use and closed with the turn. */
 	readonly armarioTurn?: ArmarioTurnState;
+	/** File-evidence inventory options (budgets, cache, test seams) (#872). */
+	readonly fileEvidence?: CaptureOptions;
 }
 
 export interface ArmarioTurnState {
@@ -609,21 +633,21 @@ function finishAccountRun(
 	return concurrent;
 }
 
-/** What the fleet can take now, as PODA knows it. Never throws and never waits long. */
+/** What the fleet can take now, as PODA knows it. Never throws, never launches a full disk snapshot (#872). */
 async function statusOf(options: DelegateToolOptions, agents: readonly PodaAgentInfo[] = []): Promise<TableStatus> {
 	const orchestratorAccount = options.orchestratorAccount ?? orchestratorAccountFromEnv();
+	const past = pastOf(options);
+	const events = options.taskStore && options.taskId ? options.taskStore.readEvents(options.taskId) : [];
 	const [readProblems, accountLines] = await Promise.all([
 		Promise.resolve(options.port.availability?.(options.workingDir, floorOf(options))).catch(() => new Map<string, { readonly reason: string; readonly blocks: boolean }>()),
 		quotaAccountLines(agents, { orchestratorAccount, ...(options.limits ? { deps: options.limits } : {}) }).catch(() => [] as string[]),
 	]);
 	const problems: ReadonlyMap<string, { readonly reason: string; readonly blocks: boolean }> = readProblems ?? new Map();
-	const past = pastOf(options);
-	const events = options.taskStore && options.taskId ? options.taskStore.readEvents(options.taskId) : [];
 	return {
 		problems,
 		...(options.busy ? { busy: options.busy } : {}),
 		left: Math.max(0, MAX_PER_TURN - (options.started?.count ?? 0)),
-		...(past.length ? { standings: agentStandings(past, Date.now(), evidenceNowOptions(past, options.workingDir, events)) } : {}),
+		...(past.length ? { standings: agentStandings(past, Date.now(), evidenceNowOptions(past, options.workingDir, events, { store: options.taskStore })) } : {}),
 		...(accountLines.length ? { accountLines } : {}),
 	};
 }
@@ -1282,48 +1306,33 @@ export function sourcesFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
 	}
 }
 
-/** Cheap git status map of path -> porcelain line, or null when git cannot answer. */
-function gitStatusSnapshot(dir: string): Map<string, string> | null {
+/** Async lightweight git dirty path set solely for marking files that already had uncommitted changes before a run (`dirty` field). Never blocks the event loop (#872 Finding #17). */
+async function gitDirtyPathsAsync(dir: string): Promise<Set<string> | null> {
 	try {
-		const result = spawnSync("git", ["-C", dir, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty"], {
-			env: safeGitEnv(dir),
-			encoding: "utf8",
-			timeout: GIT_TIMEOUT_MS,
-			maxBuffer: 10 * 1024 * 1024,
-			windowsHide: true,
+		const result = await defaultGitRunner(dir, ["status", "--porcelain=v1", "-uall", "--ignore-submodules=dirty"], {
+			timeoutMs: GIT_TIMEOUT_MS,
 		});
-		if (result.status !== 0) return null;
-		const map = new Map<string, string>();
-		for (const line of (result.stdout ?? "").split(/\r?\n/)) {
+		if (result.timedOut || result.status !== 0) return null;
+		const set = new Set<string>();
+		for (const line of result.stdout.split(/\r?\n/)) {
 			if (!line.trim()) continue;
 			let path = line.slice(3).trim();
 			if (path.includes(" -> ")) path = path.split(" -> ").at(-1)!.trim();
 			if (path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1);
-			map.set(path.replace(/\\/g, "/"), line);
+			set.add(path.replace(/\\/g, "/"));
 		}
-		return map;
+		return set;
 	} catch {
 		return null;
 	}
 }
 
-interface WorkFile {
-	readonly status: string;
-	readonly hash: string | null;
-	readonly names?: SnapshotNames;
-	readonly exists?: boolean;
-}
-type WorkSnapshot = Map<string, WorkFile>;
-/** Content is hashed for at most this many files, and only their first bytes: cheap and bounded. */
-const SNAPSHOT_MAX_FILES = 100;
-const SNAPSHOT_MAX_BYTES = 1_000_000;
-const SNAPSHOT_HEADS = new WeakMap<WorkSnapshot, string | null>();
-
 interface RunTaskContext {
 	readonly store: PodaTaskStore;
 	readonly taskId: string;
 	readonly workingDir: string;
-	readonly workBefore: WorkSnapshot | null;
+	readonly workBefore: FileSnapshot | null;
+	readonly fileEvidenceOpts?: CaptureOptions;
 	readonly writes: boolean;
 	readonly label: string;
 	readonly safety: ReturnType<typeof classifyOperationSafety>;
@@ -1336,74 +1345,82 @@ interface RunTaskContext {
 /** What is needed to close a writing run's operation in the task when its stop is confirmed later. */
 const RUN_TASK = new WeakMap<DelegatedRun, RunTaskContext>();
 
-function gitHead(dir: string): string | null {
-	try {
-		const result = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], {
-			env: safeGitEnv(dir),
-			encoding: "utf8",
-			timeout: GIT_TIMEOUT_MS,
-			windowsHide: true,
+const REMOVAL_NAMES_MAX_BYTES = 1_000_000;
+
+function readNamesForRemoval(workingDir: string, rel: string): SnapshotNames | undefined {
+	if (!isCodeFile(rel) || isSensitivePath(rel)) return undefined;
+	const res = safeReadProjectFileSync(workingDir, rel, {
+		maxBytes: REMOVAL_NAMES_MAX_BYTES,
+		isSensitive: isSensitivePath,
+	});
+	return res.ok ? namesInText(rel, res.buffer.toString("utf8")) : undefined;
+}
+
+/**
+ * Converts a `FileSnapshot` into the map shape `removalWarning` expects.
+ * For `before`, NEVER reads the post-run disk: uses pre-captured `preNames` (for dirty files) and leaves
+ * clean files' `names` unset so `removalWarning` reads their pre-run content from Git `HEAD` (#872 Finding #15).
+ */
+function removalSnapshotMap(
+	workingDir: string,
+	snapshot: FileSnapshot,
+	paths: readonly string[],
+	opts: { readonly phase: "before" | "after"; readonly preNames?: ReadonlyMap<string, SnapshotNames> },
+): Map<string, SnapshotFile> {
+	const map = new Map<string, SnapshotFile>();
+	for (const path of paths) {
+		if (isSensitivePath(path)) continue;
+		const entry = snapshot.code.get(path);
+		if (!entry) continue;
+		const names =
+			opts.phase === "before"
+				? opts.preNames?.get(path)
+				: entry.kind === "file"
+					? readNamesForRemoval(workingDir, path)
+					: undefined;
+		map.set(path, {
+			status: "M",
+			hash: entry.hash,
+			exists: true,
+			...(names ? { names } : {}),
 		});
-		if (result.status !== 0) return null;
-		const head = (result.stdout ?? "").trim();
-		return /^[0-9a-f]{7,64}$/i.test(head) ? head : null;
-	} catch {
-		return null;
 	}
+	return map;
 }
 
-function fileExists(path: string): boolean {
-	try {
-		return statSync(path).isFile();
-	} catch {
-		return false;
-	}
-}
-
-function contentFingerprint(path: string, rel: string): { readonly hash: string; readonly names?: SnapshotNames } | null {
-	try {
-		const fd = openSync(path, "r");
-		try {
-			const info = fstatSync(fd);
-			if (!info.isFile()) return null;
-			const length = Math.min(info.size, SNAPSHOT_MAX_BYTES);
-			const buffer = Buffer.alloc(length);
-			const read = readSync(fd, buffer, 0, length, 0);
-			const hash = `${info.size}:${createHash("sha256").update(buffer.subarray(0, read)).digest("hex")}`;
-			if (!isCodeFile(rel)) return { hash };
-			return { hash, names: namesInText(rel, buffer.subarray(0, read).toString("utf8")) };
-		} finally {
-			closeSync(fd);
-		}
-	} catch {
-		return null;
-	}
-}
-
-function workSnapshot(dir: string): WorkSnapshot | null {
-	const status = gitStatusSnapshot(dir);
-	if (!status) return null;
-	const snapshot: WorkSnapshot = new Map();
-	SNAPSHOT_HEADS.set(snapshot, gitHead(dir));
-	let hashed = 0;
-	for (const path of [...status.keys()].sort()) {
-		const content = hashed < SNAPSHOT_MAX_FILES ? contentFingerprint(join(dir, path), path) : null;
-		const hash = content?.hash ?? null;
-		if (hash !== null) hashed += 1;
-		snapshot.set(path, { status: status.get(path)!, hash, exists: fileExists(join(dir, path)), ...(content?.names ? { names: content.names } : {}) });
-	}
-	return snapshot;
-}
-
-function changedPaths(before: WorkSnapshot, after: WorkSnapshot): string[] {
-	const paths = new Set([...before.keys(), ...after.keys()]);
-	return [...paths]
-		.filter((path) => {
-			const from = before.get(path);
-			const to = after.get(path);
-			return !from || !to || from.status !== to.status || from.hash !== to.hash;
-		})
-		.sort();
+/** Compact serializable `PodaFileEvidence` from a snapshot diff. Never includes sensitive paths or `.git/config` contents. */
+function toPodaFileEvidence(diff: FileEvidenceDiff, after: FileSnapshot | null): PodaFileEvidence {
+	return {
+		state: diff.state,
+		complete: diff.complete,
+		...(diff.reasons.length ? { reasons: diff.reasons } : {}),
+		...(diff.reasonDetails.length ? { reasonDetails: diff.reasonDetails } : {}),
+		...(diff.attributedPaths.length ? { attributed: diff.attributedPaths } : {}),
+		...(diff.observedPaths.length ? { observed: diff.observedPaths } : {}),
+		...(diff.unattributedCount > 0 ? { unattributedCount: diff.unattributedCount } : {}),
+		...(diff.renames.length ? { renames: diff.renames.map(({ from, to }) => ({ from, to })) } : {}),
+		...(diff.hardLinks.length ? { hardLinks: diff.hardLinks } : {}),
+		...(diff.generatedChanged.length ? { generatedChanged: diff.generatedChanged } : {}),
+		...(diff.operative.length ? { operative: diff.operative } : {}),
+		...(diff.operativeChanged.length ? { operativeChanged: diff.operativeChanged } : {}),
+		...(diff.sensitiveCheckedByMetadata > 0 ? { sensitiveCheckedByMetadata: diff.sensitiveCheckedByMetadata } : {}),
+		...(diff.sensitiveChanged > 0 ? { sensitiveChanged: diff.sensitiveChanged } : {}),
+		...(diff.gitProtectedChanged.length ? { gitProtectedChanged: diff.gitProtectedChanged } : {}),
+		...(diff.nestedRepos.length ? { nestedRepos: diff.nestedRepos } : {}),
+		...(diff.nestedReposChanged.length ? { nestedReposChanged: diff.nestedReposChanged } : {}),
+		...(diff.commits ? {
+			commits: {
+				from: diff.commits.from,
+				to: diff.commits.to,
+				branchFrom: diff.commits.branchFrom,
+				branchTo: diff.commits.branchTo,
+				...(diff.commits.branchesChanged.length ? { branchesChanged: diff.commits.branchesChanged } : {}),
+				headMoved: diff.commits.headMoved,
+			},
+		} : {}),
+		blocksVerification: diff.blocksVerification,
+		...(after?.complete ? { treeDigest: after.treeDigest } : {}),
+	};
 }
 
 /** Whether another run that writes, in this screen, overlapped [startedMs, endedMs]. */
@@ -1524,8 +1541,10 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 	if (!target) return text(`${path} is not inside the project.`, true);
 	try {
 		if (!existsSync(target)) return text(`${shownPath} does not exist in the project.`, true);
-		const stat = statSync(target);
-		if (stat.isDirectory()) {
+		const lookRel = relative(resolve(workingDir), target).replace(/\\/g, "/");
+		const inspected = safeInspectEntrySync(workingDir, lookRel, isSensitivePath);
+		if (inspected.status === "missing") return text(`${shownPath} does not exist in the project.`, true);
+		if (inspected.status === "dir") {
 			const found = sortedEntries(target);
 			// Hidden and credential-like names stay out of listings and searches; an explicit look at one still works.
 			const visible = found.entries.filter((entry) => !entry.name.startsWith(".") && !KEY_FILE.test(entry.name) && !/^(?:credentials?|secrets?)(?:\.[a-z0-9]+)?$/i.test(entry.name));
@@ -1598,22 +1617,19 @@ export function lookAt(workingDir: string, path: string): DelegateToolResult {
 			SHOWN.set(listed, { shape: "folder", bytes: 0 });
 			return listed;
 		}
-		// A pipe or a device would block the read, and is not something to show. Opened without blocking, and checked again
-		// once open: what is there now may not be what was looked at.
-		if (!stat.isFile()) return text(`${shownPath} is not a regular file: not shown.`, true);
-		const fd = openSync(target, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
-		let body: Buffer;
-		let size: number;
-		try {
-			const opened = fstatSync(fd);
-			if (!opened.isFile()) return text(`${shownPath} is not a regular file: not shown.`, true);
-			size = opened.size;
-			body = Buffer.alloc(Math.min(size, LOOK_MAX_BYTES));
-			body = body.subarray(0, readSync(fd, body, 0, body.length, 0));
-		} finally {
-			closeSync(fd);
+		// A pipe or a device would block the read, and is not something to show. The single safe reader
+		// enforces containment, sensitivity, lstat/fstat identity and stability before showing anything.
+		if (inspected.status !== "file") return text(`${shownPath} is not a regular file: not shown.`, true);
+		const read = safeReadProjectFileSync(workingDir, lookRel, {
+			maxBytes: LOOK_MAX_BYTES,
+			isSensitive: isSensitivePath,
+			verifyStable: true,
+		});
+		if (!read.ok) {
+			if (read.reason === "sensitive") return text(`${shownPath} is private or sensitive: not shown.`, true);
+			return text(`${shownPath} is not a regular file: not shown.`, true);
 		}
-		return presentText(shownPath, body, size, mode);
+		return presentText(shownPath, read.buffer, Number(read.stats.size), mode);
 	} catch (err) {
 		return text(`Could not read ${path}: ${err instanceof Error ? err.message : String(err)}`, true);
 	}
@@ -2400,10 +2416,149 @@ async function waitAny(options: DelegateToolOptions, control: DelegateCallContro
 	return text(`Still working. \`wait\` again, or \`stop\` it.${why}\n${lines.join("\n")}`);
 }
 
-/** The runs that still matter: those not ended for sure, those whose answer nobody took and those that the user stopped, not to be repeated. */
+const MAX_LIST_FINISHED_RUNS = 12;
+const MAX_NAMED_FILES = 5;
+function namedFiles(files: readonly string[]): string {
+	return files.length <= MAX_NAMED_FILES ? files.join(", ") : `${files.slice(0, MAX_NAMED_FILES).join(", ")} (+${files.length - MAX_NAMED_FILES})`;
+}
+
+/** Finds the persisted ledger record of a run of this turn (strictly from persisted history, never invented). */
+function ledgerRecordOfRun(run: DelegatedRun, options: DelegateToolOptions, past: readonly PodaDelegationRecord[]): PodaDelegationRecord | null {
+	const ref = TURN_RUN_REFS.get(options)?.get(run.id);
+	if (ref && !ref.persisted) return null;
+	const slot = ref?.slot ?? run.slot;
+	const currentProject = projectKey(options.workingDir);
+	for (let index = past.length - 1; index >= 0; index--) {
+		const record = past[index]!;
+		if (record.kind !== "run" || record.parent !== options.parent) continue;
+		if (record.project && record.project !== currentProject) continue;
+		if (ref?.runId && record.runId === ref.runId) return record;
+		if (!ref?.runId && ref && record.startedAt === ref.startedAt && (record.ranSlot ?? record.slot) === slot) return record;
+	}
+	return null;
+}
+
+/**
+ * Formats one consolidated status line directly from the authoritative `decideVerification` verdict (#872).
+ * - Defect #2: If the record did NOT reach disk (`!record` or `persisted === false`), NEVER claims a state — says so!
+ * - Defect #4: A run with error (`run?.finished?.isError === true`) is NEVER announced as "terminado".
+ */
+function standingLine(
+	id: string,
+	slot: string,
+	stage: RunStageInfo | undefined,
+	record: PodaDelegationRecord | null,
+	run?: DelegatedRun,
+	persisted = true,
+): string {
+	if (!persisted || !record || !stage) {
+		const errNote = run?.finished?.isError === true ? "falló · " : "";
+		return `${id} · ${slot} · ${errNote}sin registro en disco (no se afirma estado)`;
+	}
+	const v = stage.verdict;
+	const total = v.totalFiles;
+	const covered = v.covered.length;
+	const missing = v.uncovered;
+	const expired = v.staleFiles;
+	const scopeSuffix = v.scope.note && !v.label.includes(v.scope.note) ? ` · ${v.scope.note}` : "";
+	return `${id} · ${slot} · ${v.label} · archivos cubiertos: ${covered} de ${total}${missing.length ? ` · falta: ${namedFiles(missing)}` : " · falta: ninguno"}${expired.length ? ` · caducados: ${namedFiles(expired)}` : ""}${scopeSuffix}`;
+}
+
+/**
+ * Whether a historical run belongs to THIS project, screen, AND task (#872 Defect #1).
+ * Enforces project AND task membership EVEN WHEN `record.parent === options.parent`.
+ */
+function sameTaskAndScreen(options: DelegateToolOptions, past: readonly PodaDelegationRecord[], record: PodaDelegationRecord): boolean {
+	const screen = screenOf(options.parent);
+	if (!screen || screenOf(record.parent) !== screen) return false;
+	const currentProject = projectKey(options.workingDir);
+	// Defect #1: ALWAYS enforce project match, even when parent strings coincide!
+	if (record.project !== currentProject) return false;
+	const task = options.taskId && options.taskStore ? options.taskStore.getTask(options.taskId) : null;
+	if (task) {
+		if (record.runId && task.operations.some((op) => op.kind === "agent" && op.runId && op.runId.toLowerCase() === record.runId!.toLowerCase())) {
+			return true;
+		}
+		if (record.runId && options.taskStore) {
+			const ownedByOtherTask = options.taskStore
+				.listTasks()
+				.some((t) => t.id !== options.taskId && t.operations.some((op) => op.kind === "agent" && op.runId && op.runId.toLowerCase() === record.runId!.toLowerCase()));
+			if (ownedByOtherTask) return false;
+		}
+	}
+	const tasks = tasksOf(past);
+	const currentTask = [...past].reverse().find((one) => one.kind === "turn" && one.parent === options.parent)?.task ?? tasks.get(options.parent ?? "");
+	const recordTask = tasks.get(record.parent ?? "");
+	if (currentTask && recordTask) return recordTask === currentTask;
+	if (task) return false;
+	return record.parent === options.parent;
+}
+
+/** A run of this turn or an earlier turn of this task, screen, and project. */
+function historicalRunRecord(options: DelegateToolOptions, id: string, past: readonly PodaDelegationRecord[]): PodaDelegationRecord | null {
+	const lower = id.toLowerCase();
+	let wanted = lower;
+	const task = options.taskId && options.taskStore ? options.taskStore.getTask(options.taskId) : null;
+	if (task) {
+		for (const op of task.operations) {
+			if (op.kind === "agent" && op.id.toLowerCase() === lower && op.runId) {
+				wanted = op.runId.toLowerCase();
+				break;
+			}
+		}
+	}
+	let found: PodaDelegationRecord | null = null;
+	for (let index = past.length - 1; index >= 0; index--) {
+		const record = past[index]!;
+		if (record.kind === "run" && record.runId && record.runId.toLowerCase() === wanted) {
+			found = record;
+			break;
+		}
+	}
+	return found && sameTaskAndScreen(options, past, found) ? found : null;
+}
+
+/** Synchronous active-only list for error messages. */
 function runList(options: DelegateToolOptions): string {
 	const runs = [...(options.runs?.values() ?? [])].filter((run) => !run.finished || !run.collected || run.outcome === "unconfirmed" || run.stoppedByUser);
 	return runs.length ? runs.map((run) => describeRun(run, Date.now(), false)).join("\n") : "No agent of this turn is working and no answer is waiting.";
+}
+
+/**
+ * Full consolidated run list for `action: "list"` (#872):
+ * - Defect #3: ALWAYS shows finished runs (`Acabadas en este turno:`) EVEN WHEN active/pending runs exist.
+ * - Uses `evidenceNowOptionsAsync` + `decideVerification` so labels match `/resultados` and `check`.
+ */
+async function runListAsync(options: DelegateToolOptions): Promise<string> {
+	const all = [...(options.runs?.values() ?? [])];
+	const active = all.filter((run) => !run.finished || !run.collected || run.outcome === "unconfirmed" || run.stoppedByUser);
+	const top = active.length > 0
+		? active.map((run) => describeRun(run, Date.now(), false)).join("\n")
+		: "No agent of this turn is working and no answer is waiting.";
+	const finished = all
+		.filter((run) => run.finished !== null)
+		.sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt));
+	if (finished.length === 0) return top;
+	const past = pastOf(options);
+	const events = options.taskStore && options.taskId ? options.taskStore.readEvents(options.taskId) : [];
+	const stageOpts = await evidenceNowOptionsAsync(past, options.workingDir, events, options.fileEvidence, { store: options.taskStore });
+	const stages = runStages(past, stageOpts);
+	const shown = finished.slice(0, MAX_LIST_FINISHED_RUNS);
+	const refs = TURN_RUN_REFS.get(options);
+	const lines = shown.map((run) => {
+		const ref = refs?.get(run.id);
+		const persisted = ref ? ref.persisted : true;
+		const record = ledgerRecordOfRun(run, options, past);
+		const stage = record?.runId ? stages.get(record.runId) : undefined;
+		if (!persisted || !record || !stage) {
+			const errNote = run.finished?.isError === true ? "falló · " : "";
+			return `${run.id} · ${run.slot} · ${errNote}sin registro en disco (no se afirma estado)`;
+		}
+		const scopeSuffix = stage.verdict.scope.note && !stage.verdict.label.includes(stage.verdict.scope.note) ? ` · ${stage.verdict.scope.note}` : "";
+		return `${run.id} · ${run.slot} · ${stage.verdict.label}${scopeSuffix}`;
+	});
+	const more = finished.length > shown.length ? `\n… y ${finished.length - shown.length} más` : "";
+	return `${top}\nAcabadas en este turno:\n${lines.join("\n")}${more}`;
 }
 
 /**
@@ -2420,8 +2575,9 @@ async function stopAgain(run: DelegatedRun): Promise<void> {
 		run.finished = run.explain?.(again.outcome, again.reply) ?? run.finished;
 		const context = RUN_TASK.get(run);
 		if (context) {
-			const workAfter = context.writes ? workSnapshot(context.workingDir) : null;
-			const changed = context.workBefore && workAfter ? changedPaths(context.workBefore, workAfter) : undefined;
+			const workAfter = await captureFileSnapshot(context.workingDir, { ...(context.fileEvidenceOpts ?? {}) });
+			const diff = diffFileSnapshots(context.workBefore, workAfter, { exclusive: false });
+			const changed = diff.complete ? [...diff.changedPaths] : undefined;
 			const state: OperationState = again.outcome === "stopped" ? "cancelled" : again.reply && again.reply.ok === false ? "failed" : "completed";
 			context.store.appendEvent(context.taskId, "op_update", {
 				op: {
@@ -2436,6 +2592,18 @@ async function stopAgain(run: DelegatedRun): Promise<void> {
 					model: context.model,
 					writes: context.writes,
 					...(changed !== undefined ? { files: changed } : {}),
+					...(!diff.complete ? { filesUncertain: true as const } : {}),
+					evidenceState: diff.state,
+					...(diff.reasonDetails.length ? { evidenceReasons: diff.reasonDetails } : {}),
+					...(diff.sensitiveChanged > 0 ? { sensitiveChanged: diff.sensitiveChanged } : {}),
+					...(diff.gitProtectedChanged.length ? { gitProtectedChanged: diff.gitProtectedChanged } : {}),
+					...(diff.generatedChanged.length ? { generatedChanged: diff.generatedChanged } : {}),
+					...(diff.operative.length ? { operative: diff.operative } : {}),
+					...(diff.operativeChanged.length ? { operativeChanged: diff.operativeChanged } : {}),
+					...(diff.reasons.length ? { captureReasons: diff.reasons } : {}),
+					...(diff.unattributedCount > 0 ? { unattributedCount: diff.unattributedCount } : {}),
+					...(diff.commits ? { commits: { from: diff.commits.from, to: diff.commits.to } } : {}),
+					...(diff.blocksVerification ? { blocksVerification: true } : {}),
 					startedAt: context.startedAt,
 					updatedAt: new Date().toISOString(),
 				},
@@ -2861,14 +3029,42 @@ async function controlRuns(action: string, input: Record<string, unknown>, optio
 	if (extra.length > 0) return text(`\`${action}\` takes ${action === "list" ? "nothing else" : "only `run`"}: ${extra.join(", ")} not expected.`, true);
 	const id = typeof input.run === "string" ? input.run.trim().toLowerCase() : "";
 	if (testRun) return controlTest(action, options, control);
-	if (action === "list") return text(runList(options));
+	if (action === "list") return text(await runListAsync(options));
 	if (action === "wait" && isEmpty(input.run)) return waitAny(options, control);
 	const run = options.runs?.get(id);
-	if (!run) return text(`${id ? `There is no run ${id} in this turn` : `\`${action}\` needs \`run\``}. An agent ends with the turn that started it.\n${runList(options)}`, true);
+	if (!run) {
+		if (action === "check" && id) {
+			const past = pastOf(options);
+			const record = historicalRunRecord(options, id, past);
+			if (record) {
+				const events = options.taskStore && options.taskId ? options.taskStore.readEvents(options.taskId) : [];
+				const stageOpts = await evidenceNowOptionsAsync(past, options.workingDir, events, options.fileEvidence, { store: options.taskStore });
+				const stages = runStages(past, stageOpts);
+				const stage = record.runId ? stages.get(record.runId) : undefined;
+				return text(standingLine(record.runId ?? id, record.ranSlot ?? record.slot ?? "?", stage, record));
+			}
+		}
+		return text(`${id ? `There is no run ${id} in this turn or task` : `\`${action}\` needs \`run\``}. An agent ends with the turn that started it.\n${runList(options)}`, true);
+	}
 	// One that the user stopped is told whole, whatever the orchestrator asks of it.
-	if (action === "check" && !(run.finished && run.stoppedByUser)) {
-		if (run.finished !== null) return answeredResult(run.finished, run);
-		return text(describeRun(run, Date.now(), true));
+	if (action === "check") {
+		if (run.finished === null) return text(describeRun(run, Date.now(), true));
+		const past = pastOf(options);
+		const events = options.taskStore && options.taskId ? options.taskStore.readEvents(options.taskId) : [];
+		const stageOpts = await evidenceNowOptionsAsync(past, options.workingDir, events, options.fileEvidence, { store: options.taskStore });
+		const stages = runStages(past, stageOpts);
+		const ref = TURN_RUN_REFS.get(options)?.get(run.id);
+		const persisted = ref ? ref.persisted : true;
+		const record = ledgerRecordOfRun(run, options, past);
+		const stage = record?.runId ? stages.get(record.runId) : undefined;
+		const line = standingLine(run.id, run.slot, stage, record, run, persisted);
+		const first = run.finished.content[0];
+		const wrapped: DelegateToolResult = {
+			...run.finished,
+			content: [{ type: "text", text: `${line}\n\n${first?.text ?? ""}` }, ...run.finished.content.slice(1)],
+		};
+		// Defect #5: Preserve delivery reservation (`reserve = true`)!
+		return answeredResult(wrapped, run, true);
 	}
 	if (action === "stop") return stopRun(run, options, control.signal);
 	const step = stepOf(options);
@@ -2969,10 +3165,13 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		let operation: TaskOperation | null = null;
 		const currentOperation = (): TaskOperation | null => operation;
 		const shortNote = (value: string): string => redactSecretsInText((value.split("\n")[0] ?? "").trim()).slice(0, 200);
-		const appendOp = (op: TaskOperation): { readonly ok: boolean; readonly logged: boolean; readonly skipped: boolean; readonly error?: string } => {
+		const appendOp = (
+			op: TaskOperation,
+			extra?: Record<string, unknown>,
+		): { readonly ok: boolean; readonly logged: boolean; readonly skipped: boolean; readonly error?: string } => {
 			if (!taskStore || !taskId) return { ok: true, logged: false, skipped: true };
 			try {
-				const written = taskStore.appendEvent(taskId, "op_update", { op });
+				const written = taskStore.appendEvent(taskId, "op_update", { op, ...(extra ?? {}) });
 				const ok = written?.ok === true;
 				const skipped = written?.skipped === true;
 				return { ok, logged: written?.logged === true || (ok && !skipped), skipped, ...(typeof written?.error === "string" ? { error: written.error } : {}) };
@@ -2980,6 +3179,14 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 				return { ok: false, logged: false, skipped: false, error: err instanceof Error ? err.message : String(err) };
 			}
 		};
+		// B2: Capture initial baseline BEFORE the first `/manos` edit/undo if the task has no baseline yet.
+		let manosBeforeSnap: FileSnapshot | null = null;
+		if (tracked && (action === "edit" || action === "undo")) {
+			const existingBase = taskBaselineFacts(taskStore!.readEvents(taskId!));
+			if (!existingBase.initialBaseline && !existingBase.anchor) {
+				manosBeforeSnap = await captureFileSnapshot(options.workingDir, { ...(options.fileEvidence ?? {}) });
+			}
+		}
 		// Memory is on and the task of this turn could not be saved: there is nowhere to record that it starts.
 		const unsaved = taskStore?.enabled === true && !taskId;
 		const beforeEffect: ManosBeforeEffect | undefined = unsaved
@@ -2998,7 +3205,14 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 					updatedAt: new Date().toISOString(),
 					...(effect ? { files: [effect.file], effect: { file: effect.file, before: effect.before, after: effect.after } } : {}),
 				};
-				const written = appendOp(operation);
+				const baselineExtra =
+					(action === "edit" || action === "undo") && manosBeforeSnap?.complete
+						? {
+								baselineBefore: serializeBaseline(manosBeforeSnap),
+								baselineId: `base-${manosBeforeSnap.takenAtMs}-${manosBeforeSnap.treeDigest.slice(0, 8)}`,
+							}
+						: undefined;
+				const written = appendOp(operation, baselineExtra);
 				if (written.logged) {
 					startLogged = true;
 					return null;
@@ -3032,18 +3246,88 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 			}
 			return { testScope: scope, files: [...files].slice(0, MAX_TEST_FILES), project };
 		})();
-		const testRevisionAtStart = action === "test" ? hashTaskFiles(options.workingDir, testAtStart.files) : {};
-		let testEvidenceFinal: { readonly testScope: readonly string[]; readonly testRevision: Readonly<Record<string, string>>; readonly project: string } | null = null;
-		const finalTestEvidence = (): { readonly testScope: readonly string[]; readonly testRevision: Readonly<Record<string, string>>; readonly project: string } => {
+		const testWritersBefore = action === "test" ? projectOpenWriters(options.workingDir, options.taskStore) : null;
+		const testStartMs = Date.now();
+		const testBeforeSnap = action === "test" ? await captureFileSnapshot(options.workingDir, { ...(options.fileEvidence ?? {}) }) : null;
+		const testRevisionAtStart = action === "test"
+			? testBeforeSnap?.complete
+				? Object.fromEntries(testAtStart.files.map((f) => [f, testBeforeSnap.code.get(f)?.hash ?? "missing"]))
+				: hashTaskFiles(options.workingDir, testAtStart.files)
+			: {};
+		let testAfterSnap: FileSnapshot | null = null;
+		interface FinalTestEvidenceMeta {
+			readonly testScope: readonly string[];
+			readonly testRevision: Readonly<Record<string, string>>;
+			readonly project: string;
+			readonly testTreeDigest?: string;
+			readonly testPathsDigest?: string;
+			readonly testEvidenceComplete?: boolean;
+			readonly treeUnchangedDuring?: boolean;
+			readonly noWritersDuring?: boolean;
+			readonly fileEvidence?: PodaFileEvidence;
+		}
+		let testEvidenceFinal: FinalTestEvidenceMeta | null = null;
+		const finalTestEvidence = (): FinalTestEvidenceMeta => {
 			if (testEvidenceFinal) return testEvidenceFinal;
 			const revision: Record<string, string> = {};
+			let testTreeDigest: string | undefined;
+			let testPathsDigest: string | undefined;
+			let testEvidenceComplete: boolean | undefined;
+			let treeUnchangedDuring: boolean | undefined;
+			let noWritersDuring: boolean | undefined;
+			let testFileEvidence: PodaFileEvidence | undefined;
 			if (action === "test") {
-				const atEnd = hashTaskFiles(options.workingDir, testAtStart.files);
+				const atEnd = testAfterSnap?.complete
+					? Object.fromEntries(testAtStart.files.map((f) => [f, testAfterSnap!.code.get(f)?.hash ?? "missing"]))
+					: hashTaskFiles(options.workingDir, testAtStart.files);
 				// Only what stayed the same during the test is proved by it.
 				for (const [file, hash] of Object.entries(testRevisionAtStart)) if (atEnd[file] === hash) revision[file] = hash;
+				const diff = diffFileSnapshots(testBeforeSnap, testAfterSnap);
+				testFileEvidence = toPodaFileEvidence(diff, testAfterSnap);
+				const testWritersAfter = projectOpenWriters(options.workingDir, options.taskStore);
+				const testWritersDuring = writersOpenedInWindow(options.workingDir, testStartMs, Date.now(), options.taskStore);
+				noWritersDuring =
+					!testWritersBefore?.unknown &&
+					!testWritersAfter.unknown &&
+					!testWritersDuring.unknown &&
+					(testWritersBefore?.writers.length ?? 0) === 0 &&
+					testWritersAfter.writers.length === 0 &&
+					testWritersDuring.writers.length === 0;
+				treeUnchangedDuring =
+					diff.changedPaths.length === 0 &&
+					diff.sensitiveChanged === 0 &&
+					diff.gitProtectedChanged.length === 0 &&
+					diff.nestedReposChanged.length === 0;
+				const cleanDuringTest =
+					Boolean(testBeforeSnap?.complete && testAfterSnap?.complete) &&
+					!diff.blocksVerification &&
+					treeUnchangedDuring &&
+					noWritersDuring;
+				testEvidenceComplete = cleanDuringTest;
+				if (cleanDuringTest && testAfterSnap) {
+					testTreeDigest = testAfterSnap.treeDigest;
+					testPathsDigest = testAfterSnap.pathsDigest;
+				}
 			}
-			testEvidenceFinal = { testScope: testAtStart.testScope, testRevision: revision, project: testAtStart.project };
+			testEvidenceFinal = {
+				testScope: testAtStart.testScope,
+				testRevision: revision,
+				project: testAtStart.project,
+				...(testTreeDigest ? { testTreeDigest } : {}),
+				...(testPathsDigest ? { testPathsDigest } : {}),
+				...(testEvidenceComplete !== undefined ? { testEvidenceComplete } : {}),
+				...(treeUnchangedDuring !== undefined ? { treeUnchangedDuring } : {}),
+				...(noWritersDuring !== undefined ? { noWritersDuring } : {}),
+				...(testFileEvidence ? { fileEvidence: testFileEvidence } : {}),
+			};
 			return testEvidenceFinal;
+		};
+		let deferredTestLedgerEntry: PodaDelegationRecord | null = null;
+		const flushTestLedger = (): void => {
+			if (!deferredTestLedgerEntry || !options.ledger) return;
+			const entry = deferredTestLedgerEntry;
+			deferredTestLedgerEntry = null;
+			options.ledger.record({ ...entry, ...finalTestEvidence() });
 		};
 		const manosOptions: DelegateToolOptions =
 			action === "test" && options.ledger
@@ -3053,7 +3337,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 						ledger: {
 							record: (entry) => {
 								const original = options.ledger!;
-								if (entry.kind === "direct" && entry.direct === "test") original.record({ ...entry, ...finalTestEvidence() });
+								if (entry.kind === "direct" && entry.direct === "test") deferredTestLedgerEntry = entry;
 								else original.record(entry);
 							},
 							...(options.ledger.draft ? { draft: (entry: PodaDelegationRecord) => options.ledger!.draft!(entry) } : {}),
@@ -3106,6 +3390,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 			}
 			// A test that ran to its end has its result and evidence kept once, also when nobody collected it. One that was cancelled, or whose
 			// end is not known, proves neither that it passes nor that it fails.
+			flushTestLedger();
 			if (action === "test" && options.taskStore && options.taskId && typeof input.run === "string" && hookCalled && (reply.outcome === "done" || reply.outcome === "failed")) {
 				const meta = finalTestEvidence();
 				options.taskStore.appendEvent(options.taskId, "test", {
@@ -3114,6 +3399,12 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 						scope: [input.run, ...(Array.isArray(input.files) ? input.files.filter(f => typeof f === "string" && projectRelativePath(options.workingDir, f)) : [])].join(" "),
 						files: meta.testScope,
 						revision: meta.testRevision,
+						...(meta.testTreeDigest ? { treeDigest: meta.testTreeDigest } : {}),
+						...(meta.testPathsDigest ? { pathsDigest: meta.testPathsDigest } : {}),
+						...(meta.testEvidenceComplete !== undefined ? { evidenceComplete: meta.testEvidenceComplete } : {}),
+						...(meta.treeUnchangedDuring !== undefined ? { treeUnchangedDuring: meta.treeUnchangedDuring } : {}),
+						...(meta.noWritersDuring !== undefined ? { noWritersDuring: meta.noWritersDuring } : {}),
+						...(meta.fileEvidence?.blocksVerification ? { blocksVerification: true } : {}),
 						ok: reply.outcome === "done",
 						at: new Date().toISOString(),
 						detail: redactSecretsInText(reply.text).slice(0, 180),
@@ -3140,7 +3431,10 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		if (control.signal?.aborted) testAbort.abort();
 		else control.signal?.addEventListener("abort", onCallAbort, { once: true });
 		const settled = runManosAction(action, input, manosOptions, testAbort.signal, beforeEffect).then(
-			(reply) => ({ ok: true as const, reply }),
+			async (reply) => {
+				testAfterSnap = await captureFileSnapshot(options.workingDir, { ...(options.fileEvidence ?? {}) });
+				return { ok: true as const, reply };
+			},
 			(error) => ({ ok: false as const, error }),
 		);
 		let resolveDone!: (result: DelegateToolResult) => void;
@@ -3221,7 +3515,7 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 			[`Project: ${options.workingDir}`, ...projectSnapshot(options.workingDir), ...(options.conversation ? [`This conversation: ${options.conversation}`] : []), ...(recall ? ["", recall] : []), "", agentTable(agents, options.clean ? options.port : undefined, status), ...(manosEnabled(options) ? ["", "You decide: small and clear, do it yourself with edit/test (it spends your account); long, or your account is low, work-*."] : [])].join("\n"),
 		);
 	}
-	const ledger = { record: (entry: PodaDelegationRecord): void => recordQuietly(options.ledger, entry) };
+	const ledger = { record: (entry: PodaDelegationRecord): boolean => recordQuietly(options.ledger, entry) };
 	const base = (slot: string | null, labels: PodaDelegationLabel[]): Omit<PodaDelegationRecord, "kind"> => ({
 		v: 1,
 		at: new Date().toISOString(),
@@ -3260,7 +3554,11 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	if (input.files !== undefined && !Array.isArray(input.files)) return text(`\`files\` must be a list of up to ${MAX_FILES} paths.`, true);
 	const files: unknown[] = Array.isArray(input.files) ? input.files : [];
 	if (files.length > MAX_FILES || files.some((file) => typeof file !== "string" || !file.trim())) return text(`\`files\` must be up to ${MAX_FILES} paths.`, true);
-	const inside = (files as string[]).map((file) => containedPath(options.workingDir, file));
+	const inside = (files as string[]).map((file) =>
+		"agent" in chosen && roleOf(chosen.agent.slot) === "audit"
+			? auditContainedPath(options.workingDir, file)
+			: containedPath(options.workingDir, file),
+	);
 	if (inside.some((path) => path === null)) return text("`files` must be inside the folder of the project.", true);
 	if (input.resources !== undefined && (!Array.isArray(input.resources) || input.resources.length > MAX_RESOURCES || input.resources.some((name) => typeof name !== "string" || !name.trim())))
 		return text(`\`resources\` must be a list of up to ${MAX_RESOURCES} names.`, true);
@@ -3285,8 +3583,19 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	const askedSkills = [...new Set(((input.skills as string[] | undefined) ?? []).map((name) => name.trim()))];
 	const found = chosen;
 	if ("error" in found) return text(`${found.error}\n\n${agentTable(agents)}`, true);
-	// An audit of changes gets them from PODA. When there are none to give, that is said now, before anything is spent.
-	const prepared = roleOf(found.agent.slot) === "audit" ? auditEvidence({ workingDir: options.workingDir, need, files: inside as string[], history: pastOf(options), parent: options.parent, used: need.length + handoffContext.length }) : null;
+	// An audit of changes gets them from PODA (including non-sensitive ignored files and HEAD-before..HEAD-after from inventory).
+	// When there are none to give, that is said now, before anything is spent.
+	const taskObserved = options.taskStore && options.taskId ? taskCurrentChanges(options.taskStore, options.taskId, options.workingDir) : null;
+	const prepared = roleOf(found.agent.slot) === "audit" ? auditEvidence({
+		workingDir: options.workingDir,
+		need,
+		files: inside as string[],
+		history: pastOf(options),
+		parent: options.parent,
+		used: need.length + handoffContext.length,
+		...(taskObserved && taskObserved.files.length > 0 ? { observedFiles: taskObserved.files } : {}),
+		...(taskObserved?.commitRange ? { commitRange: taskObserved.commitRange } : {}),
+	}) : null;
 	if (prepared?.kind === "blocked") {
 		ledger.record({ ...base(found.agent.slot, []), kind: "held", verdict: "blocked" });
 		return text(`Audit not started, and nothing was spent: ${prepared.reason}`, true);
@@ -3473,6 +3782,10 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 	started.count += 1;
 	started.starting = (started.starting ?? 0) + 1;
 	let waiting = true;
+	let markPlaced!: () => void;
+	const placedPromise = new Promise<void>((resolve) => {
+		markPlaced = resolve;
+	});
 	// For a hint to the agent, only the files named in the hint are recorded as predicted.
 	if (hint) recordPredictedPaths(options, hint.state, hint.files);
 	for (const file of inside as string[]) recordPredictionHit(options, file);
@@ -3505,22 +3818,25 @@ async function runDelegateCall(args: unknown, options: DelegateToolOptions, cont
 		record: (fields) => {
 			const retry = retryFor(pendingRetry, fields.run.ranSlot ?? effectiveAgent.slot);
 			const labels = profileChange?.reprofiled && !fields.labels.includes("reprofiled") ? [...fields.labels, "reprofiled" as const] : [...fields.labels];
-			ledger.record({ ...base(effectiveAgent.slot, labels), ...(retry ? { retry } : {}), ...(profileChange ? { requested: profileChange.requested, ...(profileChange.fleet ? { fleet: profileChange.fleet } : {}) } : {}), ...fields.run, kind: "run" });
+			return ledger.record({ ...base(effectiveAgent.slot, labels), ...(retry ? { retry } : {}), ...(profileChange ? { requested: profileChange.requested, ...(profileChange.fleet ? { fleet: profileChange.fleet } : {}) } : {}), ...fields.run, kind: "run" });
 		},
 		// A run that could not start gives back its place in the turn.
 		unstarted: () => {
 			started.count = Math.max(0, started.count - 1);
+			markPlaced();
 		},
 		placed: () => {
 			if (waiting) started.starting = Math.max(0, (started.starting ?? 0) - 1);
 			waiting = false;
+			markPlaced();
 		},
 		...(control.signal ? { signal: control.signal } : {}),
 	});
 	if (!canWrite) options.answered?.set(key, { run, servedAgain: false });
 	if (!inBackground) return answerOf(run, { ...control, ...inboxOf(options), ...(stepOf(options).news ? { ms: 0 } : {}) });
 	run.kept = true;
-	// One that could not even be sent is told now, not when it is asked for.
+	// Wait until the pre-send snapshot completes and the run is actually placed (or rejected before send).
+	await Promise.race([placedPromise, run.result]);
 	await new Promise((resume) => setImmediate(resume));
 	if (run.finished) return answerOf(run, {});
 	const startedHead = profileChange?.head ? `${redactSecretsInText(profileChange.head)}\n` : "";
@@ -3758,82 +4074,280 @@ function shadowStart(params: { readonly options: DelegateToolOptions; readonly a
 	}
 }
 
-/** Files changed by the task's still-relevant operations, from the whole log when it can be read. */
-function taskCurrentChanges(store: PodaTaskStore, taskId: string): { readonly files: readonly string[]; readonly unknown: boolean; readonly openWriters: readonly TaskOperation[] } {
+interface TaskChangesSummary {
+	readonly files: readonly string[];
+	readonly unknown: boolean;
+	readonly openWriters: readonly TaskOperation[];
+	readonly writerNames: readonly string[];
+	readonly writersUnknown: boolean;
+	readonly generatedChanged: readonly string[];
+	readonly unattributedCount: number;
+	readonly commitRange: { readonly from: string | null; readonly to: string } | null;
+	readonly baseline: SerializedBaseline | null;
+	readonly lastEventSeq: number;
+}
+
+/** Files changed by the task's still-relevant operations, from the whole log when it can be read (facts only, zero verification decisions). */
+function taskCurrentChanges(store: PodaTaskStore, taskId: string, workingDir?: string): TaskChangesSummary {
 	const task = store.getTask(taskId);
 	let ops = task?.operations ?? [];
+	let reconciledUpToSeq = 0;
+	let reconciledFiles: readonly string[] = [];
+	let baseline: SerializedBaseline | null = null;
+	let lastEventSeq = 0;
+	const opSeq = new Map<string, number>();
 	try {
+		const events = store.readEvents(taskId);
+		const baseFacts = taskBaselineFacts(events);
+		baseline = baseFacts.anchor?.baseline ?? null;
+		reconciledUpToSeq = baseFacts.reconciledUpToSeq;
+		reconciledFiles = baseFacts.reconciledFiles;
 		const latest = new Map<string, TaskOperation>();
-		for (const event of store.readEvents(taskId)) {
+		for (const event of events) {
+			lastEventSeq = Math.max(lastEventSeq, event.seq);
 			if (event.type !== "op_update") continue;
 			const op = event.data.op as TaskOperation | undefined;
-			if (op?.id) latest.set(op.id, op);
+			if (!op?.id) continue;
+			latest.set(op.id, op);
+			opSeq.set(op.id, event.seq);
 		}
 		if (latest.size > 0) ops = [...latest.values()];
 	} catch {
 		// The checkpoint operations are the best available.
 	}
 	const files = new Map<string, string>();
+	for (const file of reconciledFiles) {
+		if (file.trim()) files.set(fileKey(file), file);
+	}
+	const generatedSet = new Set<string>();
+	let unattributedCount = 0;
+	let commitFrom: string | null | undefined;
+	let commitTo: string | null = null;
 	let unknown = false;
 	for (const op of ops) {
 		if (op.kind === "read" || op.kind === "look" || op.kind === "test") continue;
 		if (op.outcome === "rejected" || op.state === "not_started" || op.state === "pending_approval") continue;
+		const seq = opSeq.get(op.id) ?? Number.MAX_SAFE_INTEGER;
+		const alreadyReconciled = reconciledUpToSeq > 0 && seq <= reconciledUpToSeq;
 		const changed = [...(op.files ?? []), ...(op.effect?.file ? [op.effect.file] : [])].filter((file) => file.trim());
 		for (const file of changed) files.set(fileKey(file), file);
-		// An agent that failed or was stopped may have written before that.
-		if (op.filesUncertain) unknown = true;
+		for (const gen of op.generatedChanged ?? []) generatedSet.add(gen);
+		if (op.unattributedCount && op.unattributedCount > 0) unattributedCount += op.unattributedCount;
+		if (op.commits?.to && op.commits.from !== op.commits.to) {
+			if (commitFrom === undefined) commitFrom = op.commits.from;
+			commitTo = op.commits.to;
+		}
+		if (alreadyReconciled) continue;
+		if (op.filesUncertain || op.blocksVerification || op.evidenceState === "no_evidence") unknown = true;
+		if ((op.sensitiveChanged ?? 0) > 0 || (op.gitProtectedChanged?.length ?? 0) > 0 || (op.nestedReposChanged?.length ?? 0) > 0 || op.ignoreRulesChanged) unknown = true;
 		if (changed.length === 0 && op.files === undefined && op.writes === true && (op.kind === "agent" || (op.state !== "failed" && op.state !== "cancelled"))) unknown = true;
 	}
-	return { files: [...files.values()], unknown, openWriters: openWriters(ops) };
+	const ownOpen = openWriters(ops);
+	const projStatus = workingDir ? projectOpenWriters(workingDir, store) : { writers: [], writerDetails: [], writerNames: [], unknown: false };
+	const mergedWriters = new Map<string, TaskOperation>();
+	for (const w of ownOpen) mergedWriters.set(w.id, w);
+	for (const w of projStatus.writers) mergedWriters.set(w.id, w);
+	const writerNames = [...new Set([...ownOpen.map((o) => `${taskId}:${o.slot || o.label || o.id}`), ...projStatus.writerNames])];
+	return {
+		files: [...files.values()],
+		unknown: unknown || projStatus.unknown,
+		openWriters: [...mergedWriters.values()],
+		writerNames,
+		writersUnknown: projStatus.unknown,
+		generatedChanged: [...generatedSet].sort(),
+		unattributedCount,
+		commitRange: commitTo ? { from: commitFrom ?? null, to: commitTo } : null,
+		baseline,
+		lastEventSeq,
+	};
+}
+
+export interface ReconcileTaskEvidenceResult {
+	readonly reconciled: boolean;
+	readonly verified: boolean;
+	readonly reason?: string;
+	readonly changedFiles?: readonly string[];
+	readonly missing?: readonly string[];
+	readonly scopeText?: string;
 }
 
 /**
- * The earlier clean audits of this task, each with the files it received whole. A file leaves an audit when a later one found problems
- * in a review of that same content: what was said clean before is then in doubt. An audit that did not reach all it was asked counts for nothing.
+ * Point 9 + B2, B8, B9, B10: Appends a factual `evidence_reconciled` event without rewriting history
+ * and without storing `verified: true` on disk. Delegates verification strictly to `decideVerification`
+ * (via `evaluateTaskVerification`).
  */
-function earlierCleanAudits(store: PodaTaskStore, taskId: string): AuditUnionEntry[] {
-	const hashesOf = (value: unknown): Record<string, string> =>
-		Object.fromEntries(Object.entries(value && typeof value === "object" ? value : {}).flatMap(([file, hash]) => (typeof hash === "string" ? [[fileKey(file), hash]] : [])));
-	const audits = store.readEvents(taskId).filter((event) => event.type === "audit" || event.type === "verified");
-	const doubted = audits.filter((event) => event.data.problems === true).map((event) => ({ seq: event.seq, hashes: hashesOf(event.data.hashes) }));
-	return audits.flatMap((event): AuditUnionEntry[] => {
-		const { runId, files, hashes: kept, auditCoverage } = event.data;
-		if (auditCoverage !== "full" || typeof runId !== "string" || !Array.isArray(files)) return [];
-		const hashes = hashesOf(kept);
-		const sound = files.filter((file): file is string => {
-			if (typeof file !== "string") return false;
-			const key = fileKey(file);
-			return !doubted.some((audit) => audit.seq > event.seq && audit.hashes[key] !== undefined && audit.hashes[key] === hashes[key]);
-		});
-		return sound.length > 0 ? [{ files: sound, hashes, at: event.at, runId }] : [];
-	});
-}
+export async function reconcileTaskEvidence(params: {
+	readonly workingDir: string;
+	readonly store: PodaTaskStore;
+	readonly taskId: string;
+	readonly fileEvidence?: CaptureOptions;
+	readonly currentSnapshot?: FileSnapshot | null;
+}): Promise<ReconcileTaskEvidenceResult> {
+	const { workingDir, store, taskId } = params;
+	const events = store.readEvents(taskId);
+	if (events.length === 0) return { reconciled: false, verified: false, reason: "la tarea no tiene eventos" };
 
-/** Whether this clean audit, with the earlier clean ones of the task, covers all its current changes and still matches their content. */
-function auditCoversTask(
-	workingDir: string,
-	evidence: Extract<AuditEvidence, { kind: "ready" }> | undefined,
-	store: PodaTaskStore,
-	taskId: string,
-	runId: string,
-): { readonly covers: boolean; readonly files: readonly string[]; readonly missing: readonly string[]; readonly unknown: boolean; readonly openWriters: readonly TaskOperation[]; readonly union: readonly string[] } {
-	const changes = taskCurrentChanges(store, taskId);
-	const named = new Set((evidence?.named ?? []).map((file) => fileKey(file)));
-	const files = (evidence?.files ?? []).filter((file) => !named.has(fileKey(file)));
-	const full = evidence?.coverage === "full";
-	const current = changes.files.length > 0 ? hashTaskFiles(workingDir, changes.files) : {};
-	const own: AuditUnionEntry[] = evidence ? [{ files, hashes: evidence.hashes ?? {}, at: new Date().toISOString(), runId }] : [];
-	const alone = unionOfAudits(own, current, changes.files);
-	const whole = alone.covers || !full ? alone : unionOfAudits([...own, ...earlierCleanAudits(store, taskId)], current, changes.files);
+	const baseFacts = taskBaselineFacts(events);
+	const anchor = baseFacts.anchor;
+	if (!anchor) {
+		return { reconciled: false, verified: false, reason: "sin base fiable anterior a la operación dudosa: la tarea sigue en duda" };
+	}
+	// B2: Baseline must precede the first write (including /manos). Sequence order is authoritative when known.
+	const initialSeq = baseFacts.initialBaseline?.seq ?? anchor.seq;
+	const initialAtMs = baseFacts.initialBaseline?.takenAtMs ?? anchor.takenAtMs;
+	const hasSeq = baseFacts.firstWriteSeq !== undefined;
+	if (
+		(hasSeq && initialSeq > baseFacts.firstWriteSeq!) ||
+		(!hasSeq && baseFacts.firstWriteAtMs !== undefined && initialAtMs !== undefined && initialAtMs > baseFacts.firstWriteAtMs)
+	) {
+		return { reconciled: false, verified: false, reason: "sin base fiable anterior a la primera escritura: la tarea sigue en duda" };
+	}
+
+	const maxSeq = events.reduce((max, ev) => Math.max(max, ev.seq), 0);
+	const writersBefore = projectOpenWriters(workingDir, store);
+	const snapStartMs = Date.now();
+	const current = params.currentSnapshot ?? (await captureFileSnapshot(workingDir, { ...(params.fileEvidence ?? {}) }));
+	const snapEndMs = Date.now();
+	const writersAfter = projectOpenWriters(workingDir, store);
+	const writersDuring = writersOpenedInWindow(workingDir, snapStartMs, snapEndMs, store);
+
+	if (writersBefore.unknown || writersAfter.unknown || writersDuring.unknown) {
+		return {
+			reconciled: false,
+			verified: false,
+			reason: `no se puede comprobar si hay escritores abiertos en el proyecto (${writersBefore.detail ?? writersAfter.detail ?? writersDuring.detail ?? "lectura fallida"})`,
+		};
+	}
+	const allWriterNames = [...new Set([...writersBefore.writerNames, ...writersAfter.writerNames, ...writersDuring.writers])];
+	if (allWriterNames.length > 0) {
+		return {
+			reconciled: false,
+			verified: false,
+			reason: `hay escritores abiertos (${allWriterNames.join(", ")})`,
+		};
+	}
+
+	if (!current.complete) {
+		return {
+			reconciled: false,
+			verified: false,
+			reason: `foto actual incompleta: ${current.reasonDetails.join("; ") || "sin evidencia"}`,
+		};
+	}
+
+	const diff = diffAgainstBaseline(anchor.baseline, current);
+	if (diff.ignoreRulesChanged) {
+		return { reconciled: false, verified: false, reason: diff.reasons[0] ?? "cambiaron las reglas de exclusión" };
+	}
+	if (diff.sensitiveChanged > 0) {
+		return { reconciled: false, verified: false, reason: `cambió un archivo sensible (${diff.sensitiveChanged})` };
+	}
+	if (diff.gitProtectedChanged.length > 0) {
+		return { reconciled: false, verified: false, reason: `cambió configuración o hooks de git (${diff.gitProtectedChanged.join(", ")})` };
+	}
+	if (diff.nestedReposChanged.length > 0) {
+		return { reconciled: false, verified: false, reason: `cambió repositorio anidado fuera de alcance (${diff.nestedReposChanged.join(", ")})` };
+	}
+	if (diff.changedPaths.length === 0) {
+		return {
+			reconciled: false,
+			verified: false,
+			changedFiles: [],
+			missing: [],
+			reason: "no hay cambios respecto a la base para cubrir por auditoría",
+		};
+	}
+
+	// Simulate the reconciled event stream (clearing pre-reconciliation uncertain ops ONLY if the anchored diff is covered)
+	// and ask THE single authoritative `decideVerification`!
+	const currentCodeHashes = Object.fromEntries([...current.code.entries()].map(([p, e]) => [p, e.hash]));
+	const observation: VerificationObservationInput = {
+		kind: "complete",
+		project: projectKey(workingDir),
+		treeDigest: current.treeDigest,
+		pathsDigest: current.pathsDigest,
+		currentHashes: diff.fileHashes,
+		currentCodeHashes,
+		currentSensitiveChanged: diff.sensitiveChanged,
+		currentGitProtectedChanged: diff.gitProtectedChanged,
+		currentNestedReposChanged: diff.nestedReposChanged,
+		currentIgnoreRulesChanged: diff.ignoreRulesChanged,
+		currentGeneratedChanged: diff.generatedChanged,
+		...(diff.operative.length ? { currentOperative: diff.operative } : {}),
+		...(diff.operativeChanged.length ? { currentOperativeChanged: diff.operativeChanged } : {}),
+		currentSensitiveCheckedByMetadata: current.sensitive.size,
+	};
+	const candidateEvents = [
+		...events,
+		{
+			seq: maxSeq + 1,
+			at: new Date().toISOString(),
+			taskId,
+			type: "evidence_reconciled" as const,
+			data: {
+				reconciledUpToSeq: maxSeq,
+				baselineId: anchor.id,
+				baselineSeq: anchor.seq,
+				files: diff.changedPaths,
+			},
+		},
+	];
+	const verdict = evaluateTaskVerification({
+		taskId,
+		events: candidateEvents,
+		project: projectKey(workingDir),
+		observation,
+		extraChangedFiles: diff.changedPaths,
+		extraFileHashes: diff.fileHashes,
+	});
+
+	if (verdict.state !== "verified") {
+		return {
+			reconciled: false,
+			verified: false,
+			changedFiles: diff.changedPaths,
+			missing: verdict.uncovered.length > 0 ? verdict.uncovered : verdict.staleFiles,
+			reason:
+				verdict.uncovered.length > 0
+					? `faltan auditorías limpias vigentes para: ${verdict.uncovered.join(", ")}`
+					: verdict.label,
+		};
+	}
+
+	const scopeText = formatVerificationScope({
+		generatedChanged: diff.generatedChanged,
+		operative: diff.operative,
+		operativeChanged: diff.operativeChanged,
+		sensitiveCheckedByMetadata: current.sensitive.size,
+	});
+	const nextBaselineId = `base-${maxSeq + 1}-${current.treeDigest.slice(0, 8)}`;
+	// Store ONLY facts on disk (NEVER `verified: true`)!
+	const appended = store.appendEvent(taskId, "evidence_reconciled", {
+		reconciledUpToSeq: maxSeq,
+		baselineId: anchor.id,
+		baselineSeq: anchor.seq,
+		nextBaselineId,
+		files: diff.changedPaths,
+		hashes: diff.fileHashes,
+		withAudits: verdict.usedAudits,
+		generatedChanged: diff.generatedChanged,
+		treeDigest: current.treeDigest,
+		baseline: serializeBaseline(current),
+		text: `reconciliado: ${scopeText}`,
+	});
+	const confirmed = appended?.ok === true && (appended.logged === true || (!appended.skipped && !appended.error));
+	if (!confirmed) {
+		return {
+			reconciled: false,
+			verified: false,
+			reason: `no se pudo guardar la reconciliación en el historial de la tarea (${appended?.error ?? "escritura no confirmada"})`,
+		};
+	}
 	return {
-		// Of a task that changed nothing there is nothing to verify, whatever the audit read.
-		covers: full && !changes.unknown && changes.openWriters.length === 0 && whole.covers,
-		// Those only named are not told as covered.
-		files,
-		missing: whole.missing,
-		unknown: changes.unknown,
-		openWriters: changes.openWriters,
-		union: whole.used.filter((id) => id !== runId),
+		reconciled: true,
+		verified: true,
+		changedFiles: diff.changedPaths,
+		scopeText,
 	};
 }
 
@@ -3867,7 +4381,7 @@ async function runAgent(params: {
 	readonly guessSuffix?: string;
 	/** For an audit of changes: what PODA read of them, sent after the request. */
 	readonly evidence?: Extract<AuditEvidence, { kind: "ready" }>;
-	readonly record: (fields: { readonly labels: PodaDelegationLabel[]; readonly run: Partial<PodaDelegationRecord> }) => void;
+	readonly record: (fields: { readonly labels: PodaDelegationLabel[]; readonly run: Partial<PodaDelegationRecord> }) => boolean | void;
 	readonly unstarted: () => void;
 	/** It is among the active ones, or will never be: the place kept for it while it waited is free. */
 	readonly placed: () => void;
@@ -3888,13 +4402,23 @@ async function runAgent(params: {
 	let startedRunId: string | null = null;
 	let confirmedServers: readonly string[] | undefined;
 	let writerBlockNote = "";
+	let verificationScopeNote = "";
+	let pendingCleanAuditReconcile = false;
+	let workBefore: FileSnapshot | null = null;
+	let workAfter: FileSnapshot | null = null;
+	let dirtyBefore: Set<string> | null = null;
+	let beforeRemovalNames: Map<string, SnapshotNames> | undefined;
 	const closingNote = (): string =>
 		endNotRecorded ? "\nPODA: no pude guardar el cierre de esta operación en el historial de la tarea; queda incierta y no se repetirá sola." : "";
 	const record: typeof params.record = (fields) => {
 		if (recorded) return;
 		recorded = true;
 		const waitStats = waitStatsOf(run);
-		params.record({ ...fields, run: { startedAt: new Date(startedMs).toISOString(), waited: run.clock.of(run), ...(waitStats ? { waitStats } : {}), ...fields.run } });
+		const startedAt = new Date(startedMs).toISOString();
+		const persisted = params.record({ ...fields, run: { startedAt, waited: run.clock.of(run), ...(waitStats ? { waitStats } : {}), ...fields.run } }) !== false;
+		const refs = TURN_RUN_REFS.get(options) ?? new Map<string, { readonly runId: string | null; readonly startedAt: string; readonly slot: string; readonly persisted: boolean }>();
+		refs.set(run.id, { runId: fields.run.runId ?? startedRunId ?? null, startedAt, slot: fields.run.ranSlot ?? fields.run.slot ?? agent.slot, persisted });
+		TURN_RUN_REFS.set(options, refs);
 		if (options.taskStore && options.taskId) {
 			const r = fields.run;
 			const context = RUN_TASK.get(run);
@@ -3904,6 +4428,8 @@ async function runAgent(params: {
 				: r.outcome === "stopped" ? "cancelled"
 				: r.outcome === "failed" || r.outcome === "not_started" ? "failed"
 				: "unknown";
+			const fe = r.fileEvidence;
+			const opUncertain = Boolean(params.writes && fe && !fe.complete);
 			const closed = options.taskStore.appendEvent(options.taskId, "op_update", {
 				op: {
 					id: run.id,
@@ -3917,6 +4443,22 @@ async function runAgent(params: {
 					model: r.model ?? agent.model,
 					writes: params.writes,
 					...(params.writes && r.outcome === "unknown" ? { endUnconfirmed: true as const } : {}),
+					...(opUncertain ? { filesUncertain: true as const } : {}),
+					...(fe ? {
+						evidenceState: fe.state,
+						...(fe.reasons?.length ? { captureReasons: fe.reasons } : {}),
+						...(fe.reasonDetails?.length ? { evidenceReasons: fe.reasonDetails } : {}),
+						...(fe.sensitiveChanged ? { sensitiveChanged: fe.sensitiveChanged } : {}),
+						...(fe.gitProtectedChanged?.length ? { gitProtectedChanged: fe.gitProtectedChanged } : {}),
+						...(fe.nestedReposChanged?.length ? { nestedReposChanged: fe.nestedReposChanged } : {}),
+						...(fe.reasonDetails?.some((d) => /reglas de exclusión/i.test(d)) ? { ignoreRulesChanged: true } : {}),
+						...(fe.generatedChanged?.length ? { generatedChanged: fe.generatedChanged } : {}),
+						...(fe.operative?.length ? { operative: fe.operative } : {}),
+						...(fe.operativeChanged?.length ? { operativeChanged: fe.operativeChanged } : {}),
+						...(fe.unattributedCount ? { unattributedCount: fe.unattributedCount } : {}),
+						...(fe.commits ? { commits: { from: fe.commits.from, to: fe.commits.to } } : {}),
+						...(fe.blocksVerification ? { blocksVerification: true } : {}),
+					} : {}),
 					...(r.outcome === "not_started" ? { outcome: "rejected" as const, note: "the agent did not start" } : {}),
 					...(r.changed !== undefined ? { files: r.changed } : {}),
 					...(r.outcome !== "not_started" && choice.delivered.length ? { deliveredServers: [...choice.delivered] } : {}),
@@ -3944,48 +4486,121 @@ async function runAgent(params: {
 				// Kept with the task, whose log is whole: the record of all of them forgets, and what was said clean before is in doubt while nobody looks again.
 				options.taskStore.appendEvent(options.taskId, "audit", { runId: r.runId, text: `audit with problems: ${r.runId}`, files: params.evidence.files ?? [], hashes: params.evidence.hashes, problems: true });
 			}
-			// Whose work it was may not be known: what it read, whole and clean, is what counts for the task.
+			// Record ONLY audit facts on disk (NEVER `type: "verified"`); ask `decideVerification` for the verdict (#872).
 			if (r.runId && !problems && (r.clean === true || (r.verdict === "clean" && r.outcome === "finished"))) {
-				const coverage = auditCoversTask(options.workingDir, params.evidence, options.taskStore, options.taskId, r.runId);
-				const writers = [...new Set(coverage.openWriters.map((op) => op.slot || op.label || op.id))];
-				const details = {
+				const named = new Set((params.evidence?.named ?? []).map((f) => fileKey(f)));
+				const shownFiles = (params.evidence?.files ?? []).filter((f) => !named.has(fileKey(f)));
+				const duringDiff = workBefore && workAfter ? diffFileSnapshots(workBefore, workAfter) : null;
+				const treeUnchangedDuring = Boolean(
+					workBefore?.complete &&
+					workAfter?.complete &&
+					duringDiff &&
+					duringDiff.changedPaths.length === 0 &&
+					duringDiff.sensitiveChanged === 0 &&
+					duringDiff.gitProtectedChanged.length === 0 &&
+					duringDiff.nestedReposChanged.length === 0 &&
+					!duringDiff.blocksVerification,
+				);
+				const projWriters = projectOpenWriters(options.workingDir, options.taskStore);
+				const noWritersDuring =
+					!params.writerBusy &&
+					!projWriters.unknown &&
+					projWriters.writers.length === 0;
+				const ownEvidenceComplete = Boolean(
+					workBefore?.complete &&
+					workAfter?.complete &&
+					r.evidence?.treeDigest,
+				);
+				const changesBefore = taskCurrentChanges(options.taskStore, options.taskId, options.workingDir);
+				const sinceBase = changesBefore.baseline && workAfter?.complete ? diffAgainstBaseline(changesBefore.baseline, workAfter) : null;
+				const extraChangedFiles = sinceBase?.complete ? sinceBase.changedPaths : [];
+				const baseDetails: Record<string, unknown> = {
 					runId: r.runId,
+					clean: true,
 					text: `audit clean: ${r.runId}`,
-					files: coverage.files,
+					files: shownFiles,
 					hashes: params.evidence?.hashes ?? {},
 					auditCoverage: params.evidence?.coverage ?? "none",
-					...(coverage.union.length ? { withAudits: coverage.union } : {}),
-					...(coverage.missing.length ? { missing: coverage.missing } : {}),
-					...(coverage.unknown ? { unknownChanges: true } : {}),
-					...(writers.length ? { openWriters: writers } : {}),
+					ownEvidenceComplete,
+					treeUnchangedDuring,
+					noWritersDuring,
+					...(r.evidence?.treeDigest ? { treeDigest: r.evidence.treeDigest } : {}),
+					...(r.evidence?.pathsDigest ? { pathsDigest: r.evidence.pathsDigest } : {}),
+					...(r.evidence?.generatedRoots ? { generatedRoots: r.evidence.generatedRoots } : {}),
+					...(projWriters.writerNames.length ? { openWriters: projWriters.writerNames } : {}),
+					...(duringDiff && duringDiff.changedPaths.length > 0 ? { postAuditDrift: duringDiff.changedPaths } : {}),
 				};
-				options.taskStore.appendEvent(options.taskId, coverage.covers ? "verified" : "audit", details);
-				if (writers.length) writerBlockNote = `an agent may still be writing: ${writers.join(", ")}; the audit is recorded, but the task is not verified while it can still change files.`;
+				const currentCodeHashes = workAfter?.complete
+					? Object.fromEntries([...workAfter.code.entries()].map(([p, e]) => [p, e.hash]))
+					: undefined;
+				const observation: VerificationObservationInput = {
+					kind: workAfter?.complete ? "complete" : "unreadable",
+					project: projectKey(options.workingDir),
+					...(workAfter?.complete ? { treeDigest: workAfter.treeDigest, pathsDigest: workAfter.pathsDigest } : {}),
+					...(!workAfter?.complete && workAfter?.reasons.length ? { unreadableReasons: workAfter.reasons } : {}),
+					...(!workAfter?.complete && workAfter?.reasonDetails.length ? { unreadableDetails: workAfter.reasonDetails } : {}),
+					...(currentCodeHashes ? { currentCodeHashes, currentHashes: currentCodeHashes } : {}),
+					...(projWriters.writerNames.length ? { openWritersAfter: projWriters.writerNames } : {}),
+					...(projWriters.unknown ? { openWritersUnknown: true, ...(projWriters.detail ? { openWritersDetail: projWriters.detail } : {}) } : {}),
+					...(sinceBase ? {
+						currentSensitiveChanged: sinceBase.sensitiveChanged,
+						currentGitProtectedChanged: sinceBase.gitProtectedChanged,
+						currentNestedReposChanged: sinceBase.nestedReposChanged,
+						currentIgnoreRulesChanged: sinceBase.ignoreRulesChanged,
+						currentGeneratedChanged: sinceBase.generatedChanged,
+						...(sinceBase.operative.length ? { currentOperative: sinceBase.operative } : {}),
+						...(sinceBase.operativeChanged.length ? { currentOperativeChanged: sinceBase.operativeChanged } : {}),
+					} : workAfter?.complete && workAfter.operative.size > 0 ? {
+						currentOperative: [...workAfter.operative.keys()].sort(),
+					} : {}),
+					...(workAfter?.complete ? { currentSensitiveCheckedByMetadata: workAfter.sensitive.size } : {}),
+				};
+				const existingEvents = options.taskStore.readEvents(options.taskId);
+				const previewSeq = existingEvents.reduce((m, e) => Math.max(m, e.seq), 0) + 1;
+				const previewVerdict = evaluateTaskVerification({
+					taskId: options.taskId,
+					events: [...existingEvents, { seq: previewSeq, at: new Date().toISOString(), taskId: options.taskId, type: "audit", data: baseDetails }],
+					project: projectKey(options.workingDir),
+					observation,
+					...(extraChangedFiles.length > 0 ? { extraChangedFiles } : {}),
+				});
+				const otherAudits = previewVerdict.usedAudits.filter((id) => id !== r.runId);
+				const details: Record<string, unknown> = {
+					...baseDetails,
+					...(otherAudits.length > 0 ? { withAudits: otherAudits } : {}),
+					...(previewVerdict.uncovered.length > 0 ? { missing: previewVerdict.uncovered } : {}),
+					...(previewVerdict.staleFiles.length > 0 ? { staleFiles: previewVerdict.staleFiles } : {}),
+					...(previewVerdict.state === "verified" && workAfter?.complete ? { baseline: serializeBaseline(workAfter), baselineId: `base-${Date.now()}-${workAfter.treeDigest.slice(0, 8)}` } : {}),
+				};
+				const appended = options.taskStore.appendEvent(options.taskId, "audit", details);
+				const appendConfirmed = appended?.ok === true && (appended.logged === true || (!appended.skipped && !appended.error));
+				const verdict = previewVerdict;
+				if (!appendConfirmed) {
+					writerBlockNote = `no pude guardar el evento de auditoría en el historial de la tarea (${appended?.error ?? "escritura no confirmada"}); la tarea no queda verificada.`;
+				} else if (verdict.blockingWriters.length > 0) {
+					writerBlockNote = `an agent may still be writing: ${verdict.blockingWriters.join(", ")}; the audit is recorded, but the task is not verified while it can still change files.`;
+				} else if (duringDiff && duringDiff.changedPaths.length > 0) {
+					writerBlockNote = `el proyecto cambió después de preparar la auditoría (${duringDiff.changedPaths.slice(0, 5).join(", ")}): no queda verificado.`;
+				} else if (verdict.state === "verified" && verdict.scope.note) {
+					verificationScopeNote = verdict.scope.note;
+				} else if (
+					verdict.state === "blocked" &&
+					(verdict.reasons.includes("files_uncertain") || verdict.reasons.includes("inventory_incomplete")) &&
+					verdict.blockingWriters.length === 0 &&
+					workAfter?.complete &&
+					appendConfirmed
+				) {
+					// Connect reconcileTaskEvidence to clean audit completion when earlier doubtful ops blocked direct verification (#872 Finding #7).
+					pendingCleanAuditReconcile = true;
+				}
 			}
 		}
 	};
 	// As idu-pi resolved it: where the run may write and the slot's own profile may not, no agent of the list is like it.
 	const shadow = shadowStart({ options, agents: params.agents, agent: { slot: agent.slot, canWrite: params.writes }, byRole: params.byRole });
-	const workBefore = params.writes ? workSnapshot(options.workingDir) : null;
-	if (options.taskStore && options.taskId) {
-		RUN_TASK.set(run, {
-			store: options.taskStore,
-			taskId: options.taskId,
-			workingDir: options.workingDir,
-			workBefore,
-			writes: params.writes,
-			label: opLabel,
-			safety: classifyOperationSafety({ kind: "agent", writes: params.writes }),
-			slot: agent.slot,
-			harness: agent.harness,
-			model: agent.model,
-			startedAt: new Date(startedMs).toISOString(),
-			runId: startedRunId,
-		});
-	}
 	/** Of the files a run changed, those that already had uncommitted changes when it started. */
 	const dirtyOf = (changed: readonly string[]): { dirty?: string[] } => {
-		const dirty = changed.filter((path) => workBefore?.has(path));
+		const dirty = changed.filter((path) => dirtyBefore?.has(path));
 		return dirty.length > 0 ? { dirty } : {};
 	};
 	const writerAtStart = (options.writing?.count ?? 0) > 0;
@@ -4115,10 +4730,69 @@ async function runAgent(params: {
 		moved = staysAs(sendText);
 	}
 	if (moved) return beforeStartFail(moved);
+	// Photo "before" right before sending the request (after waiting for quota & profile resolution), for BOTH writing and read-only agents (#872).
+	workBefore = existsSync(options.workingDir)
+		? await captureFileSnapshot(options.workingDir, { ...(options.fileEvidence ?? {}) })
+		: missingDirectorySnapshot(options.workingDir);
+	// B17: Complete ALL async pre-send work (`gitDirtyPathsAsync`) BEFORE the final synchronous revalidation so ZERO awaits sit between revalidation and `port.send`.
+	if (params.writes && workBefore.complete && workBefore.git.isRepo) {
+		dirtyBefore = await gitDirtyPathsAsync(options.workingDir);
+		if (dirtyBefore && dirtyBefore.size > 0) {
+			beforeRemovalNames = new Map<string, SnapshotNames>();
+			for (const rel of [...dirtyBefore].slice(0, 100)) {
+				const names = readNamesForRemoval(options.workingDir, rel);
+				if (names) beforeRemovalNames.set(rel, names);
+			}
+		}
+	}
+	// Final synchronous revalidation RIGHT BEFORE logAgentStart + port.send (ZERO awaits after this point, #872 B17).
+	if (params.signal?.aborted || options.closed?.value) {
+		return beforeStartFail(params.signal?.aborted ? "Cancelled before it started." : "The orchestrator is gone: nothing was started.");
+	}
+	if (params.writes && testInProgress(options)) return beforeStartFail("A test is running right now: start the agent when it finishes.");
+	const sourcesAfterSnap = currentSources(options);
+	const lateAfterSnap = choice.delivered.filter((name) => {
+		const decision = decideServer(sourcesAfterSnap, launchForServer(agent.harness, name, options.workingDir), options.workingDir);
+		return decision.use === "suspend" || decision.confine !== undefined;
+	});
+	if (sourcesAfterSnap === null || lateAfterSnap.length > 0) {
+		return beforeStartFail(`No agent was started: ${sourcesAfterSnap === null ? "PODA cannot read this task now, so it does not know which sources the user withdrew" : `the user withdrew a source while it was being prepared, and it would have got ${lateAfterSnap.join(", ")}`}. Send it again.`);
+	}
+	const movedAfterSnap = staysAs(sendText);
+	if (movedAfterSnap) return beforeStartFail(movedAfterSnap);
+	// Audit material and the pre-run snapshot must describe the exact same on-disk content (#872 Finding #9).
+	if (params.evidence?.hashes && Object.keys(params.evidence.hashes).length > 0) {
+		if (!workBefore.complete) {
+			return beforeStartFail("No se inició la auditoría: la foto inicial del proyecto quedó incompleta y no puede confirmar que el material coincida con el disco.");
+		}
+		for (const [rel, expected] of Object.entries(params.evidence.hashes)) {
+			const actual = workBefore.code.get(rel)?.hash ?? "missing";
+			if (actual !== expected) {
+				return beforeStartFail(`No se inició la auditoría: ${rel} cambió mientras se preparaba la auditoría (el material no coincide con el estado en disco). Vuelve a pedirla.`);
+			}
+		}
+	}
+	if (options.taskStore && options.taskId) {
+		RUN_TASK.set(run, {
+			store: options.taskStore,
+			taskId: options.taskId,
+			workingDir: options.workingDir,
+			workBefore,
+			...(options.fileEvidence ? { fileEvidenceOpts: options.fileEvidence } : {}),
+			writes: params.writes,
+			label: opLabel,
+			safety: classifyOperationSafety({ kind: "agent", writes: params.writes }),
+			slot: agent.slot,
+			harness: agent.harness,
+			model: agent.model,
+			startedAt: new Date(startedMs).toISOString(),
+			runId: startedRunId,
+		});
+	}
 	const taskStore = options.taskStore;
 	const taskId = options.taskId;
 	const tracked = Boolean(taskStore && taskId);
-	const logAgentStart = (runId: string | null): { readonly ok: boolean; readonly logged: boolean; readonly skipped: boolean; readonly error?: string } => {
+	const logAgentStart = (runId: string | null, includeBaseline = false): { readonly ok: boolean; readonly logged: boolean; readonly skipped: boolean; readonly error?: string } => {
 		if (!taskStore || !taskId) return { ok: true, logged: false, skipped: true };
 		try {
 			const written = taskStore.appendEvent(taskId, "op_update", {
@@ -4137,6 +4811,7 @@ async function runAgent(params: {
 					startedAt: new Date(startedMs).toISOString(),
 					updatedAt: new Date().toISOString(),
 				},
+				...(includeBaseline && workBefore?.complete ? { baselineBefore: serializeBaseline(workBefore), baselineId: `base-${workBefore.takenAtMs}-${workBefore.treeDigest.slice(0, 8)}` } : {}),
 			});
 			const ok = written?.ok === true;
 			const skipped = written?.skipped === true;
@@ -4154,7 +4829,7 @@ async function runAgent(params: {
 	}
 	// A writer is recorded before it starts; if the log does not take it, nothing starts.
 	if (tracked) {
-		const began = logAgentStart(null);
+		const began = logAgentStart(null, params.writes);
 		if (began.logged) startLogged = true;
 		if (params.writes && !began.logged && !began.skipped) {
 			return beforeStartFail(`No inicié el agente ${agent.slot}: no pude registrar que empieza a escribir en el historial de la tarea (${began.error || "el registro no aceptó el evento"}). No se ejecutó nada; el hueco y la cuenta quedan libres.`);
@@ -4169,7 +4844,7 @@ async function runAgent(params: {
 		sessionId: null,
 		clean: options.clean,
 		workingDir: options.workingDir,
-		contextFiles: inside as string[],
+		contextFiles: (roleOf(agent.slot) === "audit" ? auditContextFiles(options.workingDir, inside as string[]) : inside) as string[],
 		...(choice.delivered.length ? { resources: choice.delivered } : {}),
 		...(tool ? { armario: tool } : {}),
 		onProgress: ({ bytes }) => {
@@ -4269,9 +4944,6 @@ async function runAgent(params: {
 			...(rawReply.partial !== undefined ? { partial: redactSecretsInText(rawReply.partial) } : {}),
 			notes: cleanNotes(rawReply.notes),
 		};
-		const workAfter = params.writes ? workSnapshot(options.workingDir) : null;
-		const changed = workBefore && workAfter ? changedPaths(workBefore, workAfter) : undefined;
-		const exclusive = !(writerAtStart || (options.writing?.count ?? 0) > 1 || overlapsWriting(options, startedMs, Date.now(), reply.runId));
 		const ranSlot = reply.ranSlot ?? reply.slot ?? agent.slot;
 		const actualAgent = params.agents.find((candidate) => candidate.slot.toLowerCase() === ranSlot.toLowerCase());
 		const reportedHarness = reply.harness || actualAgent?.harness || agent.harness;
@@ -4357,6 +5029,26 @@ async function runAgent(params: {
 			...(ranSource ? { source: billing ? { ...ranSource, billing } : ranSource } : {}),
 			...(worked && (beforeRead?.reading || afterReading) ? { quota: { before: beforeRead?.reading ?? null, after: afterReading, ...(concurrent || withOrchestrator ? { concurrent: true as const } : {}) } } : {}),
 		};
+		// Photo "after": ALWAYS taken AFTER auxiliary waits so late edits during quota/spend waits cannot slip past (#872 Finding #9).
+		workAfter = existsSync(options.workingDir)
+			? await captureFileSnapshot(options.workingDir, { ...(options.fileEvidence ?? {}) })
+			: missingDirectorySnapshot(options.workingDir);
+		const projWritersNow = options.taskStore ? projectOpenWriters(options.workingDir, options.taskStore) : { writers: [], unknown: false };
+		const otherProjWriterOpen = projWritersNow.unknown || projWritersNow.writers.some((w) => w.id !== run.id);
+		const exclusive = !(writerAtStart || (options.writing?.count ?? 0) > 1 || overlapsWriting(options, startedMs, Date.now(), reply.runId) || otherProjWriterOpen);
+		const warningLog = reply.logPath && existsSync(reply.logPath) ? (() => {
+			try {
+				return readLogTail(reply.logPath);
+			} catch {
+				return "";
+			}
+		})() : "";
+		const structuredEdits = warningLog ? structuredEditPathsOfLog(warningLog, options.workingDir) : new Set<string>();
+		const diff = diffFileSnapshots(workBefore, workAfter, { structuredEdits, exclusive, unconfirmedStop: outcome === "unconfirmed" });
+		const snapshotsComplete = Boolean(workBefore?.complete && workAfter?.complete);
+		const changed = snapshotsComplete
+			? (params.writes || diff.changedPaths.length > 0 ? [...diff.changedPaths] : undefined)
+			: undefined;
 		// A port that does not say how the run ended says at least whether it answered, and whether there was a run.
 		let ended = outcome === "stopped" ? "stopped" : outcome === "unconfirmed" ? "unknown" : (reply.outcome ?? (reply.ok ? "finished" : reply.runId ? "failed" : "not_started"));
 		// An audit or explore that answered without calling any tool, when its CLI log reports tools, did not do its job.
@@ -4400,7 +5092,41 @@ async function runAgent(params: {
 		if (limitNote) head += `
 PODA: ${limitNote}.`;
 		for (const note of notes) head += `\nidu-pi: ${note}`;
-		const learnedHere = learnFromPast({ options, agent, reply, startedMs, need, writerBusy: params.writerBusy, finished: ended === "finished", verdict, shown: params.evidence?.files ?? [], ...(params.evidence ? { evidence: { files: (params.evidence.files ?? []).filter((file) => !params.evidence?.named?.includes(file)), coverage: params.evidence.coverage, ...(params.evidence.hashes ? { hashes: params.evidence.hashes } : {}), ...(params.evidence.digest ? { digest: params.evidence.digest } : {}) } } : {}) });
+		// Validate audit state before attaching treeDigest/pathsDigest (#872 Finding #9):
+		// both snapshots complete, zero drift during audit, no open project writers, and audit hashes still match disk.
+		const auditEvidenceStillMatches = (() => {
+			if (!params.evidence || !workBefore?.complete || !workAfter?.complete) return false;
+			if (diff.changedPaths.length > 0 || diff.sensitiveChanged > 0 || diff.gitProtectedChanged.length > 0 || diff.nestedReposChanged.length > 0) return false;
+			if (otherProjWriterOpen || params.writerBusy) return false;
+			for (const [rel, expected] of Object.entries(params.evidence.hashes ?? {})) {
+				if ((workAfter.code.get(rel)?.hash ?? "missing") !== expected) return false;
+			}
+			return true;
+		})();
+		const learnedHere = learnFromPast({
+			options,
+			agent,
+			reply,
+			startedMs,
+			need,
+			writerBusy: params.writerBusy || otherProjWriterOpen,
+			finished: ended === "finished",
+			verdict,
+			shown: params.evidence?.files ?? [],
+			...(params.evidence ? {
+				evidence: {
+					files: (params.evidence.files ?? []).filter((file) => !params.evidence?.named?.includes(file)),
+					coverage: params.evidence.coverage,
+					...(params.evidence.hashes ? { hashes: params.evidence.hashes } : {}),
+					...(params.evidence.digest ? { digest: params.evidence.digest } : {}),
+					...(auditEvidenceStillMatches && workAfter?.complete ? {
+						treeDigest: workAfter.treeDigest,
+						pathsDigest: workAfter.pathsDigest,
+						...(workAfter.generated.size > 0 ? { generatedRoots: [...workAfter.generated.keys()].sort() } : {}),
+					} : {}),
+				},
+			} : {}),
+		});
 		if (params.evidence) head += `\nPODA: ${params.evidence.note}.`;
 		if (verdict && VERDICT_NOTES[verdict]) head += `\nPODA: ${VERDICT_NOTES[verdict]}`;
 		else if (reply.ok && ended === "incomplete") head += "\nPODA: this run was cut before it finished its work: what follows is not a complete answer.";
@@ -4424,31 +5150,60 @@ PODA: ${limitNote}.`;
 		const auditLine = formatAuditLine(reply.logPath, readLogOnce());
 		if (auditLine) head += `\n${auditLine}`;
 		const warnings: string[] = [];
-		if (changed && roleOf(ranSlot) !== "work") {
+		const evidenceNotes: string[] = [...notes];
+		if (diff.sensitiveCheckedByMetadata > 0 && diff.sensitiveChanged === 0) {
+			evidenceNotes.push(`archivos sensibles (${diff.sensitiveCheckedByMetadata}): comprobado solo por metadatos`);
+		}
+		if (diff.sensitiveChanged > 0) {
+			warnings.push(`Aviso: cambió un archivo sensible (${diff.sensitiveChanged}); impide verificar.`);
+		}
+		if (diff.gitProtectedChanged.length > 0) {
+			warnings.push(`Aviso: cambió ${diff.gitProtectedChanged.join(", ")}; impide verificar.`);
+		}
+		if (diff.nestedReposChanged.length > 0) {
+			warnings.push(`Aviso: cambió repositorio anidado fuera de alcance (${diff.nestedReposChanged.join(", ")}); impide verificar.`);
+		} else if (diff.nestedRepos.length > 0) {
+			evidenceNotes.push(`repositorios anidados fuera de alcance: ${diff.nestedRepos.join(", ")}`);
+		}
+		if (!diff.complete && params.writes && existsSync(options.workingDir)) {
+			warnings.push(`Aviso: ${formatEvidenceStateLabel(diff)}; impide verificar.`);
+		}
+		if (!params.writes && (diff.changedPaths.length > 0 || diff.sensitiveChanged > 0 || diff.gitProtectedChanged.length > 0)) {
+			const shown = diff.changedPaths.slice(0, 5).join(", ") + (diff.changedPaths.length > 5 ? ` (+${diff.changedPaths.length - 5})` : "");
+			warnings.push(`Aviso: ${ranSlot} es de solo lectura pero se observaron cambios (${formatEvidenceStateLabel(diff)})${shown ? `: ${shown}` : ""}`);
+		} else if (changed && roleOf(ranSlot) !== "work") {
 			const code = changed.filter(isCodeFile);
 			if (code.length > 0) {
 				const shown = code.slice(0, 5).join(", ") + (code.length > 5 ? ` (+${code.length - 5})` : "");
 				warnings.push(`Aviso: ${ranSlot} no es work y cambió archivos de código: ${shown}`);
 			}
 		}
-		const warningLog = reply.logPath && existsSync(reply.logPath) ? (() => {
-			try {
-				return readLogTail(reply.logPath);
-			} catch {
-				return "";
-			}
-		})() : "";
+		if (diff.renames.length > 0) {
+			const renamedList = diff.renames.slice(0, 4).map((r) => `${r.from} → ${r.to}`).join(", ");
+			evidenceNotes.push(`renombrado: ${renamedList}${diff.renames.length > 4 ? ` (+${diff.renames.length - 4})` : ""}`);
+		}
+		if (diff.hardLinks.length > 0) {
+			evidenceNotes.push(`enlaces duros (nlink > 1): ${diff.hardLinks.slice(0, 4).join(", ")}${diff.hardLinks.length > 4 ? ` (+${diff.hardLinks.length - 4})` : ""}`);
+		}
+		if (diff.generatedChanged.length > 0) {
+			evidenceNotes.push(`fuera del código cambió: ${diff.generatedChanged.join(", ")}`);
+		}
+		if (diff.operativeChanged.length > 0) {
+			evidenceNotes.push(`operativo fuera del código (cambió): ${diff.operativeChanged.join(", ")}`);
+		} else if (diff.operative.length > 0) {
+			evidenceNotes.push(`operativo fuera del código: ${diff.operative.join(", ")}`);
+		}
 		warnings.push(...recursiveDeleteWarnings(warningLog, options.workingDir, reply.runId ?? undefined));
 		const kills = processKillWarnings(warningLog);
 		warnings.push(...kills.slice(0, 3), ...(kills.length > 3 ? [`Aviso: y ${kills.length - 3} comandos más de ese tipo; están en el registro.`] : []));
-		if (params.writes && changed && workBefore && workAfter) {
+		if (params.writes && changed && changed.length > 0 && workBefore?.complete && workAfter?.complete) {
 			const removed = removalWarning({
 				workingDir: options.workingDir,
 				runSlot: ranSlot,
 				changed,
-				head: SNAPSHOT_HEADS.get(workBefore) ?? null,
-				before: workBefore,
-				after: workAfter,
+				head: workBefore.git.head,
+				before: removalSnapshotMap(options.workingDir, workBefore, changed, { phase: "before", preNames: beforeRemovalNames }),
+				after: removalSnapshotMap(options.workingDir, workAfter, changed, { phase: "after" }),
 				exclusive,
 				isCode: isCodeFile,
 			});
@@ -4458,6 +5213,7 @@ PODA: ${limitNote}.`;
 		// A run idu-pi could not start chose nothing.
 		const shadowPick = ended === "not_started" || (!reply.ok && !reply.runId) ? null : shadow();
 		confirmedServers = reply.delivered;
+		const fileEvidence = toPodaFileEvidence(diff, workAfter);
 		record({
 			labels,
 			run: {
@@ -4478,17 +5234,31 @@ PODA: ${limitNote}.`;
 				...(reply.unreported !== undefined ? { unreported: reply.unreported } : {}),
 				...spending,
 				delivered: reply.delivered ?? [],
-				notes,
+				notes: cleanNotes(evidenceNotes),
 				wrote: params.writes,
 				project: projectKey(options.workingDir),
-				...(changed !== undefined ? { changed, ...(changed.length ? { fileHashes: hashTaskFiles(options.workingDir, changed) } : {}), ...dirtyOf(changed) } : {}),
+				...(changed !== undefined ? { changed, ...(changed.length ? { fileHashes: diff.fileHashes } : {}), ...dirtyOf(changed) } : {}),
 				...(params.writes ? { exclusive } : {}),
+				fileEvidence,
 				...learnedHere.fields,
 				...(verdict ? { verdict } : {}),
 				...(shadowPick ? { shadow: shadowPick } : {}),
 			},
 		});
+		if (pendingCleanAuditReconcile && options.taskStore && options.taskId && workAfter?.complete) {
+			const rec = await reconcileTaskEvidence({
+				workingDir: options.workingDir,
+				store: options.taskStore,
+				taskId: options.taskId,
+				...(options.fileEvidence ? { fileEvidence: options.fileEvidence } : {}),
+				currentSnapshot: workAfter,
+			});
+			if (rec.reconciled && rec.verified) {
+				verificationScopeNote = rec.scopeText ? `reconciliado: ${rec.scopeText}` : "reconciliado y verificado";
+			}
+		}
 		if (writerBlockNote) head += `\nPODA: ${writerBlockNote}`;
+		if (verificationScopeNote) head += `\nPODA: ${verificationScopeNote}`;
 		if (cut) {
 			partial = reply.partial?.trim() ?? "";
 			const explained = run.explain(outcome);
@@ -4500,9 +5270,12 @@ PODA: ${limitNote}.`;
 		if (run.stopping) run.outcome ??= "unconfirmed";
 		// It started and may have written before it failed: a correction of this turn must still see it among the writers.
 		const shadowPick = shadow();
-		const workAfter = params.writes ? workSnapshot(options.workingDir) : null;
-		const changed = workBefore && workAfter ? changedPaths(workBefore, workAfter) : undefined;
+		workAfter = existsSync(options.workingDir)
+			? await captureFileSnapshot(options.workingDir, { ...(options.fileEvidence ?? {}) })
+			: missingDirectorySnapshot(options.workingDir);
 		const exclusive = !(writerAtStart || (options.writing?.count ?? 0) > 1 || overlapsWriting(options, startedMs, Date.now()));
+		const diff = diffFileSnapshots(workBefore, workAfter, { exclusive, unconfirmedStop: run.outcome === "unconfirmed" });
+		const changed = diff.complete ? (params.writes || diff.changedPaths.length > 0 ? [...diff.changedPaths] : undefined) : undefined;
 		record({
 			labels,
 			run: {
@@ -4510,8 +5283,9 @@ PODA: ${limitNote}.`;
 				outcome: "unknown",
 				...(askedSource ? { source: askedSource } : {}),
 				wrote: params.writes,
-				...(changed !== undefined ? { changed, ...dirtyOf(changed) } : {}),
+				...(changed !== undefined ? { changed, ...(changed.length ? { fileHashes: diff.fileHashes } : {}), ...dirtyOf(changed) } : {}),
 				...(params.writes ? { exclusive } : {}),
+				fileEvidence: toPodaFileEvidence(diff, workAfter),
 				...(shadowPick ? { shadow: shadowPick } : {}),
 			},
 		});

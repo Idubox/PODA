@@ -8,7 +8,7 @@
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { getIduHome } from "../../config-defaults.js";
 import { safeGitEnv } from "../../git-safe.js";
@@ -19,7 +19,10 @@ import { cleanupRunTmp, prepareRunTmp } from "../../run-tmp.js";
 import { redactSecretsInText, scanFileContent } from "../../security-scan.js";
 import type { PodaDelegationLedger } from "./delegations.js";
 import { killChildTreeAsync } from "./process-kill.js";
+import { auditContainedPath, isAllowedGitIgnoredForAudit, isSensitivePath, KEY_FILE, safeInspectEntrySync, safeReadProjectFileSync, sensitiveInParts, sensitivePathReason } from "./safe-read.js";
 import { hashTaskContent } from "./task-recovery.js";
+
+export { auditContainedPath, isAllowedGitIgnoredForAudit, isSensitivePath, KEY_FILE, sensitivePathReason };
 
 export const MANOS_ENV = "PODA_DO_MANOS";
 export const MANOS_TEST_TIMEOUT_MS = 10 * 60 * 1000;
@@ -75,15 +78,23 @@ const isEmpty = (value: unknown): boolean => value === undefined || value === nu
 const fail = (text: string, outcome: "rejected" | "failed" | "cancelled" | "uncertain" = "rejected"): ManosReply => ({ text, isError: true, outcome });
 const okay = (text: string): ManosReply => ({ text, isError: false, outcome: "done" });
 
+function safeReadAt(workingDir: string, target: string, opts: { readonly maxBytes?: number; readonly verifyStable?: boolean } = {}) {
+	const rel = relative(resolve(workingDir), target).replace(/\\/g, "/");
+	return safeReadProjectFileSync(workingDir, rel, { isSensitive: isSensitivePath, ...opts });
+}
+
+function safeInspectAt(workingDir: string, target: string) {
+	const rel = relative(resolve(workingDir), target).replace(/\\/g, "/");
+	return safeInspectEntrySync(workingDir, rel, isSensitivePath);
+}
+
 /** Whether the target matches the expected bytes; null means it could not be read. */
-function targetMatches(target: string, expected: Buffer | null): boolean | null {
-	if (expected === null) return !existsSync(target);
-	try {
-		if (!existsSync(target)) return false;
-		return readFileSync(target).equals(expected);
-	} catch {
-		return null;
-	}
+function targetMatches(workingDir: string, target: string, expected: Buffer | null): boolean | null {
+	const inspected = safeInspectAt(workingDir, target);
+	if (expected === null) return inspected.status === "missing";
+	if (inspected.status !== "file") return false;
+	const read = safeReadAt(workingDir, target);
+	return read.ok ? read.buffer.equals(expected) : null;
 }
 const keyOf = (workingDir: string): string => {
 	let full = resolve(workingDir);
@@ -120,6 +131,7 @@ function atomicJson(path: string, value: unknown): void {
 
 function readJsonFile(path: string): Record<string, unknown> | null {
 	try {
+		// direct-read-exempt: IDU_HOME manos/pruebas state, never a project file
 		const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
 		return isRecord(parsed) ? parsed : null;
 	} catch {
@@ -162,13 +174,19 @@ export function readPackageScripts(workingDir: string): readonly PackageScript[]
 	return readPackageScriptsData(workingDir).list;
 }
 
+function readPackageJson(workingDir: string): unknown {
+	const read = safeReadAt(workingDir, join(workingDir, "package.json"), { maxBytes: 2_000_000 });
+	if (!read.ok) throw new Error(`Could not read package.json (${read.reason})`);
+	return JSON.parse(read.buffer.toString("utf8"));
+}
+
 function readPackageScriptsData(workingDir: string): { readonly list: readonly PackageScript[]; readonly complete: ScriptsObject | null } {
-	const parsed: unknown = JSON.parse(readFileSync(join(workingDir, "package.json"), "utf8"));
+	const parsed: unknown = readPackageJson(workingDir);
 	return { list: scriptsOf(parsed), complete: scriptsObjectOf(parsed) };
 }
 
 function readPackageScriptsObject(workingDir: string): ScriptsObject | null {
-	return scriptsObjectOf(JSON.parse(readFileSync(join(workingDir, "package.json"), "utf8")));
+	return scriptsObjectOf(readPackageJson(workingDir));
 }
 
 function scriptsOf(parsed: unknown): readonly PackageScript[] {
@@ -413,8 +431,6 @@ const LOCKFILES: ReadonlySet<string> = new Set([
 	"pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb",
 	"cargo.lock", "poetry.lock", "pipfile.lock", "composer.lock", "gemfile.lock",
 ]);
-/** Names of files that hold keys or credentials: neither edited, nor read outside the project. */
-export const KEY_FILE = /^(?:id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|crt|cer|der|ppk|kdbx|gpg)|\.npmrc|\.pypirc|\.netrc|\.git-credentials|auth\.json|keys\.json|credentials?(?:\.[a-z0-9]+)?|secrets?(?:\.[a-z0-9]+)?)$/i;
 
 function realTargetPath(target: string): string {
 	const missing: string[] = [];
@@ -455,6 +471,53 @@ function shortNameChanges(base: string, parts: readonly string[]): boolean {
 	return false;
 }
 
+function auditForbiddenInParts(parts: readonly string[]): string | null {
+	const lower = parts.map((part) => part.toLowerCase());
+	if (lower.some((part) => part.includes(":"))) return "paths with ':' are not allowed";
+	if (parts.some((part) => /[. ]$/.test(part))) return "trailing dot or space";
+	if (lower.includes(".git")) return ".git";
+	return sensitiveInParts(parts);
+}
+
+/** Resolves parent realpath without following the final entry if it is a symlink/junction (for read-only auditing). */
+function realAuditEntryPath(target: string): string {
+	const abs = resolve(target);
+	const inspected = safeInspectEntrySync(dirname(abs), basename(abs), isSensitivePath);
+	if (inspected.status === "symlink") {
+		const parent = dirname(abs);
+		return join(realTargetPath(parent), basename(abs));
+	}
+	return realTargetPath(abs);
+}
+
+/**
+ * Why a path may not be read/shown for an audit, or null when it may.
+ * Separate from `forbiddenReason` (which guards direct editing): allows reading lockfiles,
+ * `src/hooks/*`, `.github/workflows`, and external symlinks (audited as link target text, never followed)
+ * while never opening sensitive files or `.git`.
+ */
+export function auditForbiddenReason(workingDir: string, target: string): string | null {
+	const base = resolve(workingDir);
+	const written = pathPartsOf(base, target);
+	if (!written) return "outside the project";
+	const writtenReason = auditForbiddenInParts(written);
+	if (writtenReason) return writtenReason;
+	if (shortNameChanges(base, written)) return "short names that resolve to another name";
+	const realBase = (() => {
+		try {
+			return realpathSync(base);
+		} catch {
+			return base;
+		}
+	})();
+	const real = pathPartsOf(realBase, realAuditEntryPath(target));
+	if (!real) return "outside the project";
+	const realReason = auditForbiddenInParts(real);
+	if (realReason) return realReason;
+	if (shortNameChanges(realBase, real)) return "short names that resolve to another name";
+	return null;
+}
+
 function forbiddenInParts(parts: readonly string[]): string | null {
 	const lower = parts.map((part) => part.toLowerCase());
 	const base = lower[lower.length - 1] ?? "";
@@ -465,7 +528,8 @@ function forbiddenInParts(parts: readonly string[]): string | null {
 	if (has(".idu")) return ".idu";
 	if (has("node_modules")) return "node_modules";
 	if (has("dist")) return "dist";
-	if (lower.some((part) => part.startsWith(".env"))) return ".env files";
+	const sensitive = sensitiveInParts(parts);
+	if (sensitive) return sensitive;
 	if (LOCKFILES.has(base)) return "lockfiles";
 	if (has(".claude")) return ".claude";
 	if (has(".husky")) return ".husky";
@@ -478,9 +542,6 @@ function forbiddenInParts(parts: readonly string[]): string | null {
 		if (index < parts.length - 1) return part;
 	}
 	if (has("hooks") || /^hooks(?:\.[a-z0-9_-]+)?$/i.test(base)) return "hooks";
-	if (lower.some((part) => [".ssh", ".gnupg", ".aws", ".kube"].includes(part))) return "keys or credentials";
-	if (KEY_FILE.test(base)) return "keys or credentials";
-	if (/\.(?:crt|cer|der)$/i.test(base)) return "keys or credentials";
 	return null;
 }
 
@@ -671,12 +732,8 @@ function atomicWrite(target: string, data: Buffer, beforeRename?: (target: strin
 	mkdirSync(dir, { recursive: true });
 	const temp = join(dir, `.${basename(target)}.${process.pid}-${randomBytes(5).toString("hex")}.tmp`);
 	let existingMode: number | null = null;
-	try {
-		const info = statSync(target);
-		if (info.isFile()) existingMode = info.mode & 0o7777;
-	} catch {
-		// A new file uses the normal creation mode.
-	}
+	const inspected = safeInspectEntrySync(dirname(target), basename(target), isSensitivePath);
+	if (inspected.status === "file" && inspected.stats) existingMode = Number(inspected.stats.mode & 0o7777n);
 	try {
 		if (existingMode !== null) {
 			writeFileSync(temp, data, { flag: "wx", mode: existingMode });
@@ -782,17 +839,13 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 		if (existsSync(target)) return fail(`${rel} changed while it was being edited: not written.`);
 	} else {
 		if (!existsSync(target)) return fail(`${rel} does not exist.`);
-		let stat;
-		try {
-			stat = statSync(target);
-		} catch {
-			return fail(`${rel} could not be read.`);
-		}
-		if (!stat.isFile()) return fail(`${rel} is not a regular file.`);
-		try {
-			beforeRaw = readFileSync(target);
-		} catch (err) {
-			return fail(`${rel} could not be read: ${err instanceof Error ? err.message : String(err)}`);
+		const inspected = safeInspectAt(options.workingDir, target);
+		if (inspected.status === "missing") return fail(`${rel} could not be read.`);
+		if (inspected.status !== "file") return fail(`${rel} is not a regular file.`);
+		{
+			const read = safeReadAt(options.workingDir, target);
+			if (!read.ok) return fail(`${rel} could not be read: ${read.detail}`);
+			beforeRaw = read.buffer;
 		}
 		const bom = beforeRaw.length >= 3 && beforeRaw[0] === 0xef && beforeRaw[1] === 0xbb && beforeRaw[2] === 0xbf ? Buffer.from([0xef, 0xbb, 0xbf]) : null;
 		const bodyBytes = beforeRaw.subarray(bom ? 3 : 0);
@@ -811,13 +864,9 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 		// Durable start before the last check, so no slow write sits between the check and the rename.
 		const refusal = beforeEffect?.({ file: rel, before: hashTaskContent(beforeRaw), after: hashTaskContent(afterRaw) });
 		if (refusal !== null && refusal !== undefined) return fail(refusal);
-		let now: Buffer;
-		try {
-			now = readFileSync(target);
-		} catch {
-			return fail(`${rel} changed while it was being edited: not written.`);
-		}
-		if (!now.equals(beforeRaw)) return fail(`${rel} changed while it was being edited: read it again and repeat the edit.`);
+		const nowRead = safeReadAt(options.workingDir, target);
+		if (!nowRead.ok) return fail(`${rel} changed while it was being edited: not written.`);
+		if (!nowRead.buffer.equals(beforeRaw)) return fail(`${rel} changed while it was being edited: read it again and repeat the edit.`);
 	}
 
 	try {
@@ -825,8 +874,8 @@ async function directEdit(input: Record<string, unknown>, options: PodaDirectOpt
 	} catch (err) {
 		const reason = err instanceof Error ? err.message : String(err);
 		const warning = basename(rel).toLowerCase() === "package.json" ? "\nNote: package.json changed; /pruebas approvals of its scripts may need approving again." : "";
-		if (targetMatches(target, beforeRaw) === true) return fail(`Could not write ${rel}: ${reason}`, "failed");
-		if (targetMatches(target, afterRaw) === true) {
+		if (targetMatches(options.workingDir, target, beforeRaw) === true) return fail(`Could not write ${rel}: ${reason}`, "failed");
+		if (targetMatches(options.workingDir, target, afterRaw) === true) {
 			// The write threw after replacing the file: the edit did happen and undo must know it.
 			state.history.push({ target, rel, before: beforeRaw, after: afterRaw });
 			recordDirect(options, { direct: "edit", ok: true, file: rel, ...(state.dirty.get(rel) ? { dirty: true } : {}) });
@@ -850,13 +899,10 @@ function directUndo(options: PodaDirectOptions, beforeEffect?: ManosBeforeEffect
 	if (!target) return fail(`${last.rel} is no longer inside the project: not undone.`);
 	const forbidden = forbiddenReason(options.workingDir, target);
 	if (forbidden) return fail(`Cannot undo ${last.rel}: ${forbidden} paths are not allowed.`);
-	let current: Buffer;
-	try {
-		if (!existsSync(target)) return fail(`Cannot undo ${last.rel}: it is no longer there.`);
-		current = readFileSync(target);
-	} catch {
-		return fail(`Cannot undo ${last.rel}: it could not be read.`);
-	}
+	if (!existsSync(target)) return fail(`Cannot undo ${last.rel}: it is no longer there.`);
+	const currentRead = safeReadAt(options.workingDir, target);
+	if (!currentRead.ok) return fail(`Cannot undo ${last.rel}: it could not be read.`);
+	const current = currentRead.buffer;
 	if (!current.equals(last.after)) return fail(`Cannot undo ${last.rel}: it changed after the direct edit.`);
 	const refusal = beforeEffect?.({
 		file: last.rel,
@@ -865,14 +911,14 @@ function directUndo(options: PodaDirectOptions, beforeEffect?: ManosBeforeEffect
 	});
 	if (refusal !== null && refusal !== undefined) return fail(refusal);
 	// Recording the start may wait for the lock of the task log: whoever wrote meanwhile is not overwritten.
-	if (targetMatches(target, current) !== true) return fail(`Cannot undo ${last.rel}: it changed after the direct edit.`);
+	if (targetMatches(options.workingDir, target, current) !== true) return fail(`Cannot undo ${last.rel}: it changed after the direct edit.`);
 	try {
 		if (last.before === null) unlinkSync(target);
 		else atomicWrite(target, last.before, options.beforeRename);
 	} catch (err) {
 		const reason = err instanceof Error ? err.message : String(err);
-		if (targetMatches(target, current) === true) return fail(`Could not undo ${last.rel}: ${reason}`, "failed");
-		if (targetMatches(target, last.before) === true) {
+		if (targetMatches(options.workingDir, target, current) === true) return fail(`Could not undo ${last.rel}: ${reason}`, "failed");
+		if (targetMatches(options.workingDir, target, last.before) === true) {
 			// The unlink or write threw after changing the file: the undo did happen.
 			state.history.pop();
 			recordDirect(options, { direct: "undo", ok: true, file: last.rel });
@@ -894,7 +940,7 @@ function testFiles(workingDir: string, given: unknown): { readonly files: readon
 		// Written with either slash, also where a backslash separates nothing.
 		const rel = file.trim().replaceAll("\\", "/");
 		const target = containedPath(workingDir, rel);
-		if (!target || !existsSync(target) || !statSync(target).isFile()) return { error: `There is no file ${file} in the project.` };
+		if (!target || safeInspectAt(workingDir, target).status !== "file") return { error: `There is no file ${file} in the project.` };
 		if (!/test|spec/i.test(rel)) return { error: `${file} is not a test file.` };
 		if (!/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(rel)) return { error: `${file} cannot be passed to the script: send it a path relative to the project, without spaces or symbols.` };
 		files.push(rel);
@@ -1033,11 +1079,9 @@ function onlyFilePasses(text: string, workingDir: string, context: { readonly sc
 			}
 		}
 		for (const candidate of new Set(candidates)) {
-			try {
-				if (statSync(candidate).isFile()) return true;
-			} catch {
-				// Try the next folder where the script may have run.
-			}
+			const rel = relative(resolve(workingDir), candidate).replace(/\\/g, "/");
+			if (!rel || rel.startsWith("../") || isAbsolute(rel)) continue;
+			if (safeInspectEntrySync(workingDir, rel, isSensitivePath).status === "file") return true;
 		}
 		return false;
 	};

@@ -4,9 +4,10 @@
  */
 import { costBreakdown, costParts, once, recordsOfTask, sharedPriceBook, type CostBreakdown, type CostFunction, type CostRow, type PriceBook, type RecoveryReason } from "./costs.js";
 import { outcomeOf, type PodaDelegationRecord, type PodaRunOutcome } from "./delegations.js";
-import { DAY_MS, defectsByRun, hashOf, normFile, ranSlotOf, runStages, sawFiles, testChecksOf, testHashProves, testScopeCovers, testScopeIncludes, type TestCheck } from "./learning.js";
+import { DAY_MS, defectsByRun, observationFromOptions, ranSlotOf, roleOf, runStages, testChecksOf, type EvidenceStageOptions, type RunStageInfo } from "./learning.js";
 import { shortDuration, shortTurnTokens, wrapped } from "./results.js";
 import { sourceOf, tasksOf, type AccountUse, type QuotaUse } from "./spend.js";
+import { decideVerification, normVerificationFile, type VerificationAuditInput, type VerificationTestInput, type VerificationVerdict } from "./verification-decision.js";
 
 const WINDOW_DAYS = 7;
 const RECENT = 6;
@@ -37,6 +38,7 @@ export interface TaskSummary {
 	readonly wallMs: number | null;
 	readonly state: TaskState;
 	readonly evidence: TaskEvidence;
+	readonly verdict: VerificationVerdict;
 	readonly problems: number;
 }
 
@@ -45,64 +47,48 @@ const startOf = (record: PodaDelegationRecord): number => {
 	return Number.isFinite(started) ? started : Date.parse(record.at) - (record.turn?.wallMs ?? record.durationMs ?? 0);
 };
 
-/** What verified a run: tests that passed are not an audit, and are not said to be one. */
-function provedBy(stages: ReturnType<typeof runStages>, run: PodaDelegationRecord): "audit" | "tests" | null {
-	const stage = stages.get(run.runId ?? "");
-	return !stage?.verified ? null : stage.label === "verificado (auditado)" ? "audit" : "tests";
-}
-
-function summarize(id: string, records: readonly PodaDelegationRecord[], history: readonly PodaDelegationRecord[]): TaskSummary {
+/**
+ * Pure projection of a task's summary: computes the task verdict ONCE via `decideVerification` (#872),
+ * reusing the precomputed `stages` map instead of recomputing per task or per detail view.
+ */
+function summarize(
+	id: string,
+	records: readonly PodaDelegationRecord[],
+	history: readonly PodaDelegationRecord[],
+	stageOptions: EvidenceStageOptions,
+	stages: ReadonlyMap<string, RunStageInfo>,
+): TaskSummary {
 	const turns = records.filter((record) => record.kind === "turn");
 	const runs = records.filter((record) => record.kind === "run" && outcomeOf(record) !== "not_started");
 	const last = turns[turns.length - 1];
 	const state: TaskState = !last?.turn || last.turn.unfinished === "working" ? "open" : last.turn.cancelled ? "cancelled" : last.turn.ok ? "finished" : "failed";
 
 	const defects = defectsByRun(history);
-	const stages = runStages(history);
 	const wrote = runs.filter((run) => run.wrote === true && (run.changed?.length ?? 0) > 0);
 	const edits = records.filter((record) => record.kind === "direct" && (record.direct === "edit" || record.direct === "undo") && record.ok !== false);
 	const problems = wrote.reduce((sum, run) => sum + (defects.get(run.runId ?? "") ?? 0), 0) + records.reduce((sum, record) => sum + (record.orchestrator ?? 0), 0);
-	// A correction that a later turn of the task took up was dealt with there.
 	const corrected = records.some((record) => record.kind === "correction" && record.parent === last?.parent);
-	const lastChange = Math.max(...[...wrote, ...edits].map((record) => Date.parse(record.at)), Number.NEGATIVE_INFINITY);
-	/** Each file that the task changed, and what the last change left in it when that is known. */
-	const left = new Map(
-		[...wrote, ...edits]
-			.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
-			.flatMap((record) => [...(record.changed ?? []), ...(record.file ? [record.file] : [])].map((file) => [normFile(file), hashOf(record.fileHashes, file)] as const)),
-	);
-	/** As in the stages of a run: a test proves the files it covered, with the content they had when it ran. */
-	const checks = testChecksOf(records).filter((check) => Date.parse(check.at) >= lastChange);
-	const wasRead = (tested: string | undefined): boolean => tested !== undefined && tested !== "missing" && tested !== "unknown";
-	/** The edits of the orchestrator do not say what they left: a test after the last of them read the content that there is. */
-	const proves = (tested: string | undefined, hash: string | undefined): boolean => (hash === undefined ? wasRead(tested) : testHashProves(tested, hash));
-	const provesScope = (check: TestCheck): boolean => {
-		if (check.scope.length === 0) return [...left].every(([file, hash]) => proves(hashOf(check.revision, file), hash));
-		return check.scope.every((file) => proves(hashOf(check.revision, file), left.get(file)));
-	};
-	const coversAll = (check: TestCheck): boolean => [...left].every(([file, hash]) => testScopeCovers(check.scope, file) && proves(hashOf(check.revision, file), hash));
-	const activeFailures: TestCheck[] = [];
-	let latestFullPassAt = Number.NEGATIVE_INFINITY;
-	for (const check of checks) {
-		if (!check.ok) {
-			const stale = [...left].some(([file, hash]) => {
-				if (!testScopeCovers(check.scope, file)) return false;
-				const tested = hashOf(check.revision, file);
-				// Without both fingerprints nothing says that it failed on another content.
-				return tested !== undefined && tested !== "unknown" && hash !== undefined && hash !== "unknown" && tested !== hash;
-			});
-			if (!stale) activeFailures.push(check);
-			continue;
-		}
-		if (!provesScope(check)) continue;
-		if (coversAll(check)) latestFullPassAt = Math.max(latestFullPassAt, Date.parse(check.at));
-		for (let index = activeFailures.length - 1; index >= 0; index--) {
-			const fail = activeFailures[index]!;
-			// As in the stages of a run: another script says nothing of this failure, and what failed with other files has to have seen them.
-			if (fail.name === check.name && testScopeIncludes(check.scope, fail.scope) && (check.scope.length > 0 || sawFiles(check.revision, Object.keys(fail.revision ?? {})))) activeFailures.splice(index, 1);
+
+	const writeRecords = [...wrote, ...edits].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+	const lastChangeMs = Math.max(...writeRecords.map((record) => Date.parse(record.at)), Number.NEGATIVE_INFINITY);
+	const changedByKey = new Map<string, string>();
+	const leftHashes: Record<string, string> = {};
+	const laterChanges: { readonly file: string; readonly atMs: number }[] = [];
+	let taskProject: string | undefined;
+	for (const record of writeRecords) {
+		if (!taskProject && record.project) taskProject = record.project;
+		const atMs = Date.parse(record.at);
+		const files = [...(record.changed ?? []), ...(record.file ? [record.file] : [])];
+		for (const file of files) {
+			const k = normVerificationFile(file);
+			changedByKey.set(k, file);
+			const h = record.fileHashes?.[file];
+			if (h !== undefined) leftHashes[file] = h;
+			else delete leftHashes[file];
+			if (Number.isFinite(atMs)) laterChanges.push({ file, atMs });
 		}
 	}
-	const testFailed = activeFailures.length > 0;
+
 	const wroteIds = new Set(wrote.flatMap((run) => (run.runId ? [run.runId] : [])));
 	const problemTimes = history
 		.filter((record) => {
@@ -111,18 +97,159 @@ function summarize(id: string, records: readonly PodaDelegationRecord[], history
 		})
 		.map((record) => Date.parse(record.at));
 	for (const record of records) if ((record.orchestrator ?? 0) > 0) problemTimes.push(Date.parse(record.at));
-	const lastProblemAt = problemTimes.filter(Number.isFinite).reduce((latest, at) => Math.max(latest, at), Number.NEGATIVE_INFINITY);
-	const testAfterProblems = latestFullPassAt > lastProblemAt;
+	const lastProblemAtMs = problemTimes.filter(Number.isFinite).reduce((latest, at) => Math.max(latest, at), Number.NEGATIVE_INFINITY);
+
+	const taskHasNewEvidence = wrote.some((run) => run.fileEvidence !== undefined);
+	const isLegacy = !taskHasNewEvidence;
+
+	// Collect factual inventory blocks from task runs.
+	let incomplete = false;
+	const captureReasons: string[] = [];
+	const reasonDetails: string[] = [];
+	let sensitiveChanged = 0;
+	const gitProtectedChanged: string[] = [];
+	const nestedReposChanged: string[] = [];
+	let unconfirmedStop = false;
+	const generatedChanged: string[] = [];
+	const operative: string[] = [];
+	const operativeChanged: string[] = [];
+	let unattributedCount = 0;
+	let sensitiveCheckedByMetadata = 0;
+	for (const run of runs) {
+		const fe = run.fileEvidence;
+		if (!fe) continue;
+		if (!fe.complete || fe.state === "no_evidence") incomplete = true;
+		if (fe.reasons?.length) captureReasons.push(...fe.reasons);
+		if (fe.reasonDetails?.length) reasonDetails.push(...fe.reasonDetails);
+		if (fe.sensitiveChanged) sensitiveChanged += fe.sensitiveChanged;
+		if (fe.gitProtectedChanged?.length) gitProtectedChanged.push(...fe.gitProtectedChanged);
+		if (fe.nestedReposChanged?.length) nestedReposChanged.push(...fe.nestedReposChanged);
+		if (fe.reasons?.includes("unconfirmed_stop")) unconfirmedStop = true;
+		if (fe.generatedChanged?.length) generatedChanged.push(...fe.generatedChanged);
+		if (fe.operative?.length) operative.push(...fe.operative);
+		if (fe.operativeChanged?.length) operativeChanged.push(...fe.operativeChanged);
+		if (fe.unattributedCount) unattributedCount += fe.unattributedCount;
+		if (fe.sensitiveCheckedByMetadata) sensitiveCheckedByMetadata = Math.max(sensitiveCheckedByMetadata, fe.sensitiveCheckedByMetadata);
+	}
+
+	// Any failed/incomplete/stopped writing run means the task has an unresolved failed write.
+	const hasUnverifiedFailedWrite = wrote.some((run) => {
+		const info = run.runId ? stages.get(run.runId) : undefined;
+		return info !== undefined && info.outcome !== "finished";
+	});
+
+	// Collect clean conclusive audits that reviewed any of this task's runs.
+	const taskAudits: VerificationAuditInput[] = [];
+	for (const audit of history) {
+		if (audit.kind !== "run" || !audit.clean || outcomeOf(audit) !== "finished") continue;
+		if (audit.verdict === "partial" || audit.verdict === "inconclusive" || audit.verdict === "blocked") continue;
+		if (roleOf(ranSlotOf(audit) ?? "") !== "audit") continue;
+		const linked = Boolean(
+			(audit.audited && wroteIds.has(audit.audited)) ||
+			(audit.reviewed && audit.reviewed.some((rid) => wroteIds.has(rid))),
+		);
+		if (!linked) continue;
+		const afe = audit.fileEvidence;
+		const treeUnchangedDuring = afe
+			? (audit.changed?.length ?? 0) === 0 &&
+				(afe.sensitiveChanged ?? 0) === 0 &&
+				(afe.gitProtectedChanged?.length ?? 0) === 0 &&
+				(afe.nestedReposChanged?.length ?? 0) === 0
+			: true;
+		const ownEvidenceComplete = Boolean(
+			afe && afe.complete && !afe.blocksVerification && afe.state !== "no_evidence" && typeof audit.evidence?.treeDigest === "string",
+		);
+		taskAudits.push({
+			runId: audit.runId ?? `audit-${audit.at}`,
+			atMs: Date.parse(audit.at) || 0,
+			clean: true,
+			conclusive: true,
+			coverage: audit.evidence ? audit.evidence.coverage : "none",
+			files: audit.evidence?.files ?? [],
+			...(audit.evidence?.hashes ? { hashes: audit.evidence.hashes } : {}),
+			...(audit.evidence?.treeDigest ? { treeDigest: audit.evidence.treeDigest } : {}),
+			...(audit.evidence?.pathsDigest ? { pathsDigest: audit.evidence.pathsDigest } : {}),
+			ownEvidenceComplete,
+			treeUnchangedDuring,
+			noWritersDuring: audit.exclusive !== false,
+			...(audit.project ? { project: audit.project } : {}),
+			...(isLegacy ? { legacy: true } : {}),
+		});
+	}
+
+	// Tests from this task's records AND later direct tests on the same project in history.
+	const allTestRecords = testChecksOf(history, stageOptions.events, stageOptions.project);
+	const taskTests: VerificationTestInput[] = allTestRecords
+		.filter((t) => Date.parse(t.at) >= lastChangeMs)
+		.map((t) => ({
+			name: t.name,
+			atMs: Date.parse(t.at) || 0,
+			ok: t.ok,
+			scope: t.scope,
+			...(t.revision ? { revision: t.revision } : {}),
+			...(t.treeDigest ? { treeDigest: t.treeDigest } : {}),
+			...(t.pathsDigest ? { pathsDigest: t.pathsDigest } : {}),
+			...(t.evidenceComplete !== undefined ? { ownEvidenceComplete: t.evidenceComplete && t.blocksVerification !== true } : {}),
+			...(t.treeUnchangedDuring !== undefined ? { treeUnchangedDuring: t.treeUnchangedDuring } : {}),
+			...(t.noWritersDuring !== undefined ? { noWritersDuring: t.noWritersDuring } : {}),
+			...(t.project ? { project: t.project } : {}),
+			...(isLegacy ? { legacy: true } : {}),
+		}));
+
+	const fixedAfterProblems = lastProblemAtMs > Number.NEGATIVE_INFINITY && lastChangeMs > lastProblemAtMs;
+
+	const verdict = decideVerification({
+		subject: {
+			kind: "task",
+			id,
+			...(taskProject ? { project: taskProject } : {}),
+			atMs: Number.isFinite(lastChangeMs) ? lastChangeMs : 0,
+			wrote: wrote.length + edits.length > 0,
+			legacy: isLegacy,
+			fixedAfterProblems,
+		},
+		changes: {
+			files: [...changedByKey.values()],
+			known: true,
+			...(Object.keys(leftHashes).length > 0 ? { leftHashes } : {}),
+			...(laterChanges.length > 0 ? { laterChanges } : {}),
+			...(edits.length > 0 ? { allowUnrecordedLeftForTests: true } : {}),
+		},
+		inventory: {
+			incomplete,
+			...(captureReasons.length > 0 ? { captureReasons } : {}),
+			...(reasonDetails.length > 0 ? { reasonDetails } : {}),
+			sensitiveChanged,
+			gitProtectedChanged,
+			nestedReposChanged,
+			unconfirmedStop,
+			generatedChanged,
+			operative,
+			operativeChanged,
+			unattributedCount,
+			sensitiveCheckedByMetadata,
+		},
+		audits: taskAudits,
+		tests: taskTests,
+		defects: {
+			count: problems,
+			corrected,
+			...(lastProblemAtMs > Number.NEGATIVE_INFINITY ? { lastProblemAtMs } : {}),
+		},
+		observation: observationFromOptions(stageOptions),
+	});
+
+	// Project TaskEvidence strictly from the authoritative verdict (zero re-deciding).
 	const evidence: TaskEvidence =
-		corrected ? "problems"
-		: wrote.length + edits.length === 0 ? "nothing_changed"
-		: testFailed ? "tests_failed"
-		: problems > 0 ? (testAfterProblems ? "tested" : "problems")
-		: latestFullPassAt > Number.NEGATIVE_INFINITY ? "tested"
-		: edits.length === 0 && wrote.every((run) => provedBy(stages, run) !== null) ? (wrote.every((run) => provedBy(stages, run) === "audit") ? "audited" : "tested")
+		verdict.state === "unchanged" ? "nothing_changed"
+		: verdict.state === "failed"
+			? verdict.reasons.includes("test_failed") ? "tests_failed" : "problems"
+		: verdict.state === "verified" || verdict.state === "legacy"
+			? hasUnverifiedFailedWrite ? "unverified" : verdict.provedBy === "audit" ? "audited" : "tested"
 		: "unverified";
+
 	return {
-		id, records, state, evidence, problems,
+		id, records, state, evidence, verdict, problems,
 		startedAt: Math.min(...records.map(startOf).filter(Number.isFinite)),
 		turns: turns.length,
 		runs: new Set(runs.map((run) => run.runId ?? run)).size,
@@ -130,8 +257,13 @@ function summarize(id: string, records: readonly PodaDelegationRecord[], history
 	};
 }
 
-/** The last tasks, newest first. A turn that only wrote what PODA predicted is no task yet. */
-export function recentTasks(history: readonly PodaDelegationRecord[], limit = RECENT): TaskSummary[] {
+/** The last tasks, newest first. Computes run verdicts ONCE across all listed tasks (#872). */
+export function recentTasks(
+	history: readonly PodaDelegationRecord[],
+	limit = RECENT,
+	stageOptions: EvidenceStageOptions = {},
+	precomputedStages?: ReadonlyMap<string, RunStageInfo>,
+): TaskSummary[] {
 	const tasks = tasksOf(history);
 	const last = new Map<string, number>();
 	history.forEach((record, index) => {
@@ -139,20 +271,33 @@ export function recentTasks(history: readonly PodaDelegationRecord[], limit = RE
 		const id = tasks.get(record.parent) ?? record.parent;
 		last.set(id, index);
 	});
-	return [...last].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([id]) => summarize(id, recordsOfTask(history, id), history));
+	const stages = precomputedStages ?? runStages(history, stageOptions);
+	return [...last].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([id]) => summarize(id, recordsOfTask(history, id), history, stageOptions, stages));
 }
 
 function resultText(task: TaskSummary): string {
 	const state = { finished: "terminada", failed: "falló", cancelled: "cancelada", open: "sin cierre registrado" }[task.state];
+	const legacySuffix = task.verdict.state === "legacy" ? " (regla anterior)" : "";
 	const evidence = {
-		audited: "auditada sin problemas",
-		tested: "sus pruebas pasan",
+		audited: `auditada sin problemas${legacySuffix}`,
+		tested: `sus pruebas pasan${legacySuffix}`,
 		tests_failed: "sus pruebas fallan",
 		problems: task.problems > 0 ? `con ${task.problems} ${task.problems === 1 ? "problema" : "problemas"}` : "la corregiste",
-		unverified: "sin verificar",
+		unverified: task.verdict.state === "unverified_now"
+			? task.verdict.label
+			: task.verdict.state === "stale"
+				? `sin verificar (${task.verdict.label})`
+				: task.verdict.state === "blocked"
+					? task.verdict.label
+					: "sin verificar",
 		nothing_changed: "sin cambios que verificar",
 	}[task.evidence];
-	return `${state}, ${evidence}`;
+	const opNote = task.verdict.scope.operativeChanged.length > 0
+		? ` · operativo fuera del código: ${task.verdict.scope.operativeChanged.join(", ")} (cambió)`
+		: task.verdict.scope.operative.length > 0
+			? ` · operativo fuera del código: ${task.verdict.scope.operative.join(", ")}`
+			: "";
+	return `${state}, ${evidence}${opNote}`;
 }
 
 // ------------------------------------------------------------ figures
@@ -291,12 +436,12 @@ function when(ms: number): string {
 // ------------------------------------------------------------ the two screens
 
 /** The cost of the last week by function, and the recent tasks to open. */
-export function tasksSummary(history: readonly PodaDelegationRecord[], nowMs: number, book: PriceBook = sharedPriceBook()): string {
+export function tasksSummary(history: readonly PodaDelegationRecord[], nowMs: number, book: PriceBook = sharedPriceBook(), stageOptions: EvidenceStageOptions = {}): string {
 	const week = history.filter((record) => {
 		const age = nowMs - Date.parse(record.at);
 		return age >= 0 && age <= WINDOW_DAYS * DAY_MS;
 	});
-	const tasks = recentTasks(history);
+	const tasks = recentTasks(history, RECENT, stageOptions);
 	if (tasks.length === 0) return "COSTO Y TAREAS · todavía no hay tareas registradas";
 	const cost = costBreakdown(week, history, book);
 	return [
@@ -317,13 +462,13 @@ export function tasksSummary(history: readonly PodaDelegationRecord[], nowMs: nu
 	].join("\n");
 }
 
-/** Everything about one of the recent tasks: `which` is its number in the list. */
-export function taskDetail(history: readonly PodaDelegationRecord[], which: number, book: PriceBook = sharedPriceBook()): string | null {
-	const task = recentTasks(history)[which - 1];
+/** Everything about one of the recent tasks: `which` is its number in the list. Computes verdicts ONCE. */
+export function taskDetail(history: readonly PodaDelegationRecord[], which: number, book: PriceBook = sharedPriceBook(), stageOptions: EvidenceStageOptions = {}): string | null {
+	const stages = runStages(history, stageOptions);
+	const task = recentTasks(history, RECENT, stageOptions, stages)[which - 1];
 	if (!task) return null;
 	const cost = costBreakdown(task.records, history, book);
 	const defects = defectsByRun(history);
-	const stages = runStages(history);
 	const links = task.records.flatMap((record) => (record.kind === "turn" && record.link ? [{ continuation: "continuación", correction: "corrección tuya", retry: "reintento" }[record.link.kind]] : []));
 	const jobs = costParts(task.records, history, book).filter((part) => part.record.kind === "run");
 	const lines = jobs.slice(0, MAX_JOBS).map((part) => {
@@ -332,12 +477,30 @@ export function taskDetail(history: readonly PodaDelegationRecord[], which: numb
 		const audits = record.verdict || record.audited || record.attributed ? (record.verdict === "clean" || record.clean ? "no encontró problemas" : (record.defects ?? 0) > 0 ? `encontró ${record.defects}` : null) : null;
 		const outcome = outcomeOf(record);
 		const relay = record.retry ? (record.retry.relayFrom ? `relevo de ${record.retry.relayFrom}` : "reintento") : null;
+		const stage = record.runId ? stages.get(record.runId) : undefined;
+		const v = stage?.verdict;
+		const evidenceNote =
+			found > 0
+				? `auditado: ${found} ${found === 1 ? "problema" : "problemas"}`
+				: !v || (v.state === "unchanged" && !v.scope.note) || (v.state === "failed" && outcome !== "finished") || (v.state === "insufficient" && v.covered.length === 0 && !v.scope.note)
+					? null
+					: v.state === "verified"
+						? v.provedBy === "audit"
+							? v.scope.note ? `auditado sin problemas (${v.scope.note})` : "auditado sin problemas"
+							: v.scope.note ? `sus pruebas pasan (${v.scope.note})` : "sus pruebas pasan"
+						: v.state === "legacy"
+							? v.provedBy === "audit"
+								? "auditado sin problemas (regla anterior)"
+								: "sus pruebas pasan (regla anterior)"
+							: v.scope.note && !v.label.includes(v.scope.note)
+								? `${v.label} (${v.scope.note})`
+								: v.label;
 		const notes = [
 			OUTCOMES[outcome],
 			relay,
 			outcome === "incomplete" && record.failureOrigin === "provider_or_account" ? "corte del proveedor" : null,
 			audits,
-			found > 0 ? `auditado: ${found} ${found === 1 ? "problema" : "problemas"}` : { audit: "auditado sin problemas", tests: "sus pruebas pasan", none: null }[provedBy(stages, record) ?? "none"],
+			evidenceNote,
 		].filter(Boolean);
 		return wrapped(`  ${(ranSlotOf(record) ?? "?").padEnd(10)} `, `${part.model || "modelo sin dato"} · ${part.ms === null ? "tiempo sin dato" : shortDuration(part.ms)}${record.waited ? ` (bloqueó ${shortDuration(record.waited.ms)})` : ""} · ${money({ usd: part.cost.usd, estimatedUsd: part.cost.kind === "estimated" ? 1 : 0, atLeast: part.cost.atLeast === true, unpriced: 0 })} · ${notes.join(", ")}`);
 	});
