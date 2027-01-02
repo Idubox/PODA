@@ -93,12 +93,77 @@ Vale como prueba de que un proceso es suyo lo que imprimió una herramienta (un 
 
 ## Prototipo de Job Object (Windows)
 
-En `tmp/stage5/job/` hay un ayudante PowerShell + `Add-Type` sin dependencias (`job-helper.ps1`) y un medidor (`run-proto.mjs`), sin integrar.
+En `tmp/stage5/job/` quedó un ayudante PowerShell + `Add-Type` sin dependencias (`job-helper.ps1`) y un medidor (`run-proto.mjs`), sin integrar: añadía ~1,2-1,3 s de arranque, y asignar después de `spawn` no garantizaba asignar antes de que el hijo creara nietos.
 
-- Tiempo añadido: `spawn` directo de Node ~5-7 ms; el ayudante completo (arranque de PowerShell + compilación de `Add-Type` + crear job + `CreateProcess` suspendido + asignar + reanudar) ~1,2-1,3 s; dentro del ayudante, crear job + iniciar suspendido + asignar + reanudar ~16-17 ms.
-- Memoria: pico contabilizado por el job ~19,9 MB para un Node ocioso y ~61,8 MB con worker + hijo separado + servicio simulado.
-- Hijo separado (`detached`) dentro del job: muere al cerrar el job. Servicio simulado (`opencode serve --service`) iniciado dentro del job: también muere. Servicio compartido que ya existía fuera del job: sobrevive.
-- Asignación al hijo de Node: asignar después de `spawn` mediante el ayudante tarda ~525-602 ms de extremo a extremo (arranque de PowerShell). Si el hijo espera antes de crear nietos, todos mueren con el job; si crea un nieto de inmediato, el nieto queda fuera y sobrevive. Es decir, con `spawn` + asignación posterior no se garantiza asignar antes de que empiece a crear hijos; hace falta `CREATE_SUSPENDED` o `PROC_THREAD_ATTRIBUTE_JOB_LIST`, o que el padre ya esté en el job.
-- `tools/poda-sandbox/main_windows.go` ya crea un Job Object con `KILL_ON_JOB_CLOSE`, arranca con `CREATE_SUSPENDED`, asigna con `PROC_THREAD_ATTRIBUTE_JOB_LIST` (antes de ejecutar) y comprueba `IsProcessInJob`; pero siempre crea AppContainer, concede carpetas y restringe red/escritorio, y es un binario Go con spec/report propios. No se puede reutilizar tal cual para una corrida normal; su patrón de job sí. Además un job que mate todo mataría también al servicio compartido si se inicia dentro.
+### Evaluación #882: `tools/poda-job` + `src/poda/terminal/job-group.ts`
 
-Recomendación: no integrar Job Object ahora; si se integra más adelante, hacerlo con un ayudante que solo cree el job (o un modo nuevo de `poda-sandbox`) que arranque suspendido con `PROC_THREAD_ATTRIBUTE_JOB_LIST`, deje fuera/rompa el servicio compartido y mantenga el cierre comprobado por nacimiento como red de seguridad.
+Prototipo medido y probado, **sin conectar a ningún lanzamiento real de PODA**: nada cambia por defecto y no se habilitan escritores fuera del aislamiento.
+
+- **Alcance declarado (P9):** **solo para ejecuciones no interactivas** (`CREATE_NO_WINDOW`, `stdin`/`stdout`/`stderr` por tuberías, `stdin` se cierra tras entregar `input`, sin consola ni TTY ni preguntas interactivas).
+- **Ayudante Go mínimo (`tools/poda-job/main_windows.go`):** solo `golang.org/x/sys`, sin AppContainer, sin permisos extra, sin concesiones de carpetas. Crea un Job Object con `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` y **sin** `BREAKAWAY_OK` ni `SILENT_BREAKAWAY_OK`; exige identidad verificada del padre (`--parent-pid` + `--parent-created-ticks`) y falla cerrado si el padre ya murió o su PID fue reutilizado (P6); rechaza explícitamente scripts `.cmd` y `.bat` tanto en la orden original como tras `exec.LookPath` con motivo claro (P8); crea el archivo de informe solo en una ruta **absoluta, nueva y exclusiva** (`O_CREATE|O_EXCL`) marcada con `runId` y nunca ignora errores de escritura (P4); expone un named pipe de control con `FILE_FLAG_FIRST_PIPE_INSTANCE`, **DACL restringida al SID del usuario actual** (`D:P(A;;GA;;;<SID>)`) y verificación `GetNamedPipeClientProcessId` + ticks de creación del cliente contra el padre esperado, completando la conexión autenticada **antes** de reanudar la raíz (P3); sincroniza un estado de cierre irreversible (`lifecycleMu` + `closing`) con `CreateProcess` y `ResumeThread` (P2); y en un segundo `close()` vuelve a comprobar/devuelve el estado real sin fabricar `confirmed: true` (P7).
+- **Interfaz TypeScript (`src/poda/terminal/job-group.ts`):** `startPodaJob` / `runInPodaJob` (`PodaJobRun`, `PodaJobReport`, `PodaJobList`, `PodaJobStatus`). Devuelve `stdoutBuffer` y `stderrBuffer` (`Buffer` crudo) además de `stdout`/`stderr` en texto (P10). No lee `PODA_JOB_HELPER` del entorno: solo acepta una opción explícita `helperPath` para pruebas (P5). Comprueba que el `runId` del informe coincida con la corrida y expone cualquier fallo en `reportError` (P4). El informe incluye `leftOverProcesses` con `(pid, createdMs, createdTicks)` capturados del propio Job antes de terminarlo (P1). `scripts/build-poda-sandbox.mjs` construye `dist/bin/poda-job.exe` junto a los otros ayudantes.
+
+#### Lo demostrado con pruebas reales en esta máquina (`test/poda-job-object-882.test.ts` + `go test`)
+
+- **Contención de descendientes:** todo lo que cuelga de la raíz queda dentro y muere al cerrar el grupo, confirmando vacío: nieto normal; hijo `detached` (`DETACHED_PROCESS`), `start /b`, `Start-Process`, cadena `npm -> cmd -> node`; padre intermedio que muere y deja un hijo separado vivo.
+- **`CREATE_BREAKAWAY_FROM_JOB`:** no saca al hijo del grupo en esta máquina (en contexto de jobs anidados `CreateProcess` puede devolver éxito, pero el proceso sigue listado dentro y muere al cerrar; si el job no está anidado devuelve `ERROR_ACCESS_DENIED`). El job no habilita `BREAKAWAY_OK`.
+- **Raíz que termina sola dejando un hijo escribiendo:** el ayudante captura la identidad del hijo desde el Job (`leftOverProcesses`), lo detiene, confirma vacío, informa `leftOver` y conserva el código de salida de la raíz. La prueba verifica que el archivo deja de crecer sin consultar `processStartTime` tras el fin (P1).
+- **Muerte del padre (PODA) o del ayudante y cancelación determinista en el arranque:** matar el envoltorio padre mata raíz e hijo; matar el ayudante dispara `KILL_ON_JOB_CLOSE`; cancelar en fases deterministas (`pre_aborted`, `immediate`, `on_connected`, `on_ready`) no deja procesos ni consulta PIDs después de acabar (P1).
+- **Aislamiento y escala:** dos proyectos a la vez (cerrar uno no toca ni raíz ni hijo del otro); 20 grupos simultáneos cierran y confirman vacío.
+- **Jobs anidados en ambos sentidos (P11):** probado que cerrar el grupo **interior** deja vivo al exterior, **y probado explícitamente** que cerrar el grupo **exterior** mata al ayudante interior, a la raíz interior y al hijo `detached` interior, confirmando vacío.
+- **Flujos binarios y código de salida (P10):** `stdoutBuffer` y `stderrBuffer` preservan bytes binarios exactos (`0x00, 0x01, 0x02, 0xff, 0xfe, 0x41`) junto con `stdout`/`stderr` y el código de salida `42`.
+- **Endurecimiento del prototipo (P1–P8):**
+  - P1: `owned()` rechaza matar un PID sin identidad de creación o del informe del Job, avisa y deja intacto el proceso.
+  - P2: `close()` antes de `CreateProcess` (sincronizado de forma determinista sin esperas a ojo) confirma vacío e impide irreversiblemente que la raíz arranque después.
+  - P3: un segundo proceso del mismo usuario que intenta conectarse al pipe de control es rechazado por PID/creación, desconectado y el ayudante falla cerrado sin reanudar la raíz.
+  - P4: ruta de informe relativa o ya existente rechazada (`O_CREATE|O_EXCL` en TS y Go sin tocar el archivo antiguo), `runId` verificado, y error de escritura/ruta imposible notificado en `stderr` y `reportError`.
+  - P5: la variable de entorno `PODA_JOB_HELPER` se ignora por completo; solo funciona `options.helperPath`.
+  - P6: padre muerto o con ticks de creación distintos provoca fallo cerrado (`exitCode: 125`) antes de crear la raíz.
+  - P7: prueba unitaria Go (`TestCloseGroupSecondCloseDoesNotFabricateConfirmed`) demuestra que un segundo `close()` cuando el primero no confirmó vacío re-comprueba y devuelve `confirmed: false` mientras queden procesos, más doble `close()` real en integración.
+  - P8: `.cmd` y `.bat` rechazados en TS y tras `LookPath` en Go con motivo claro.
+- **Límite demostrado (escape por broker externo):** probado con `Win32_Process.Create` por WMI y con una tarea programada de `schtasks` (con identidad tomada al crear, P1): quedan fuera del job y sobreviven a su cierre.
+- **Simulación de servicio compartido:** probado con un programa ficticio propio (`fake-opencode.cjs`), **no** con el binario real de OpenCode: una instancia arrancada fuera del job sobrevive al cierre; una arrancada dentro muere con el grupo.
+
+#### Lo supuesto o no probado en esta máquina
+
+- **Creación de un servicio de Windows (SCM):** se supone el mismo comportamiento de escape que WMI/`schtasks` porque lo crea `services.exe` fuera del job; **no se probó** porque requiere elevación de administrador.
+- **Procesos elevados por UAC u otro principal/broker:** se supone que quedan fuera del job por el mismo principio; **no se probó** para no disparar diálogos UAC reales.
+- **Comportamiento del binario real de OpenCode dentro del Job Object:** solo se simuló con `fake-opencode.cjs`; no se lanzó el binario real de OpenCode ni su ruta `--standalone` dentro de `poda-job.exe`.
+- **Aislamiento entre usuarios distintos del DACL del pipe:** se probó el rechazo de otro proceso del mismo usuario por PID+creación (P3) y se construyó la DACL explícita `D:P(A;;GA;;;<SID>)`, pero no se probó desde una segunda cuenta de usuario de Windows.
+- **Linux (`cgroups v2`) y macOS (`kqueue` / `launchd`):** solo análisis por escrito (ver sección siguiente); no se ejecutó en Linux ni en macOS.
+
+#### Límites de diseño que siguen vigentes
+
+- Por el escape demostrado vía WMI/`schtasks` (y el supuesto vía SCM/UAC), hay que **mantener la sonda de descendientes y el cierre comprobado por nacimiento como red de seguridad** y seguir sin `taskkill /T` ni cierres por nombre.
+- Un Job Object es contención de **vida de procesos**, no de archivos, red ni permisos: no sustituye al aislamiento de escritores ni al AppContainer de `poda-sandbox`. No se integró para no cambiar nada por defecto ni habilitar escritores fuera del aislamiento.
+- Si el ayudante es matado a la fuerza (`SIGKILL`/`TerminateProcess`) no escribe el informe final (aunque el job muere igual por `KILL_ON_JOB_CLOSE`); el llamador debe tratar el cierre como no confirmado por informe y comprobar únicamente los PIDs cuya identidad ya conoce.
+- `conhost.exe` aparece a veces en `list` como proceso del job (es la consola de Windows); no cuenta como trabajo en `leftOver`, pero sí se mata al cerrar.
+
+#### Servicio compartido de OpenCode (`opencode serve --service`)
+
+Opciones evaluadas (con la salvedad anterior de que las pruebas usaron un servicio simulado, no el binario real de OpenCode):
+
+1. **Arrancarlo antes y fuera del job** (por PODA/anfitrión o un broker fuera del job) y no meterlo nunca en el grupo: sobrevive, pero el agente puede seguir intentando arrancar su propia instancia compartida dentro del job si no se le impide.
+2. **`--standalone` para los agentes dentro del job**: evita que usen/arranquen el servicio compartido; ya se pasa en stock/solo lectura/sin escritura de Engram, pero no está activado en la ruta de escritura con Engram escribible.
+3. **No meter en el job a los agentes que necesitan el servicio compartido**: conserva la sonda y el cierre por árbol actuales.
+
+Recomendación: **no meter nunca el servicio compartido dentro del job**. Para la ruta OpenCode que use Job Object, habilitar antes `--standalone` (o arrancar el servicio fuera y comprobar que el agente no crea otro dentro), y dejar el servicio compartido fuera; mientras la ruta de escritura con Engram no tenga `--standalone`, no envolver esas corridas en el job y mantener la red de seguridad actual. Si se integra en el futuro, mantener además la regla de servicios compartidos y la sonda de descendientes para WMI/tareas/servicios.
+
+#### Mediciones (Windows 11, Node 26.15.1, Go 1.25.12; 50 muestras salvo donde se indica)
+
+- Arranque añadido (`node -e process.exit(0)`, de la llamada a `spawn`/`startPodaJob` hasta `close`): directo p50 **45,25 ms** / p95 **52,48 ms**; con `poda-job` p50 **87,32 ms** / p95 **101,41 ms**; añadido p50 **+42,07 ms**, p95 **+48,93 ms**.
+- Memoria del ayudante con raíz + hijo: working set **7,35 MB**, pico **7,35 MB**, privada **13,25 MB**; binario **2,25 MB**.
+- Preguntar quién queda: `list` por el pipe p50 **0,149 ms** / p95 **0,239 ms** (50); `status` p50 **0,071 ms** / p95 **0,089 ms**; `readProcessRows` actual por PowerShell p50 **537,44 ms** / p95 **622,44 ms** (8).
+- Cerrar el grupo: `close` del job p50 **0,239 ms** / p95 **0,384 ms** (50); `killProcessTreeAsync` actual por PowerShell p50 **1.351,15 ms** / p95 **1.628,90 ms** (8).
+
+#### Linux y macOS (solo por escrito, no probado)
+
+- **Linux**: el equivalente más cercano es **cgroups v2** (`pids.max`, `cgroup.procs`, `cgroup.events` con `populated 0`, y `cgroup.kill` desde el núcleo 5.14) moviendo el proceso al cgroup antes de que cree hijos; `PR_SET_CHILD_SUBREAPER` solo hace que los huérfanos se reparenten al supervisor (no contiene ni mata por sí solo), `PR_SET_PDEATHSIG` avisa al hijo cuando muere el padre pero no cubre nietos ni procesos que lo cambian, y los grupos de proceso (`setsid`/`setpgid` + `kill(-pgid)`) se escapan con `setsid`/`daemon` y tienen la carrera de reutilización de PID ya descrita. No se puede garantizar si no hay cgroup v2 delegado y con `cgroup.kill`, ni contra procesos lanzados por `systemd`/`at`/`cron`/un servicio fuera del cgroup o con privilegios para migrarse; un `cgroup.kill` no da el mismo “confirmado vacío” si el supervisor muere antes de leer `cgroup.events`.
+- **macOS**: no hay Job Objects ni cgroups. `kqueue` (`EVFILT_PROC` con `NOTE_EXIT`/`NOTE_FORK` según disponibilidad) solo observa, no contiene ni mata; los grupos/sesiones POSIX (`setpgid`/`kill(-pgid)`) se escapan con `setsid`, no hay `PR_SET_CHILD_SUBREAPER`, y la hora de creación por `proc_pidinfo` tiene resolución de segundos (el límite ya documentado). `launchd` puede gestionar servicios, no un grupo arbitrario de hijos con muerte al cerrar el padre. No se puede garantizar matar a todos los descendientes ni confirmar vacío si muere el supervisor.
+
+#### Qué haría falta para usarlo
+
+1. Mantenerlo **opt-in** y fuera de los lanzamientos por defecto; no tocar cápsulas, AppContainer ni permisos de escritura.
+2. Decidir el alcance: primero ejecuciones no interactivas que no dependen del servicio compartido (o con `--standalone` ya activado); el servicio compartido se arranca fuera o no se envuelve.
+3. Integrarlo en `runner`/`terminal`/`real-executor` detrás de una opción explícita, guardando el PID/instante de la raíz y el informe verificado por `runId`; usar `close()` + confirmación de vacío, y tratar ayudante muerto/informe ausente como no confirmado. Conservar la sonda de descendientes y `killRecordedProcess` como red de seguridad para WMI/tareas/servicios y procesos con más privilegios.
+4. Añadir pruebas con el binario real de OpenCode en `--standalone` y medir de nuevo en la máquina real antes de habilitarlo. Orden sugerido: (a) `--standalone`/servicio fuera y opción de configuración; (b) envoltorio en un solo lanzador piloto (terminal) con informe y red de seguridad; (c) extender a los demás lanzadores solo tras pasar `poda-process-scope-882`, `process-ownership`, `poda-sandbox` y `poda-job-object-882`; (d) nunca habilitar escritores fuera del aislamiento.

@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 // poda-sh is a module of its own: the helper, which changes folder permissions, keeps golang.org/x/sys as its only
 // dependency.
-const programs = ["poda-sandbox", "poda-sh"];
+const programs = ["poda-sandbox", "poda-sh", "poda-job"];
 
 if (process.platform !== "win32") {
 	console.log("poda-sandbox: not built (Windows only).");
