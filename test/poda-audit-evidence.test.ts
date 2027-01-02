@@ -9,6 +9,7 @@ import type { PodaAgentCall, PodaAgentInfo, PodaAgentPort, PodaAgentReply } from
 import { asksForChanges, auditEvidence, chunksOf, type AuditEvidence } from "../src/poda/terminal/audit-evidence.js";
 import { callDelegateTool, type DelegateToolOptions } from "../src/poda/terminal/delegate-server.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
+import { evidenceNowOptionsAsync } from "../src/poda/terminal/evidence-now.js";
 import { agentStandings, AUDIT_COMPLETE, auditVerdict, learningSummary, verifiedRuns } from "../src/poda/terminal/learning.js";
 import { hashTaskContent } from "../src/poda/terminal/task-recovery.js";
 
@@ -69,10 +70,10 @@ test("audit evidence: the diff and the new files are handed over; ignored, forbi
 	const found = ready(evidence(dir));
 	assert.match(found.text, /-const a = 1;\n\+const a = 2;/);
 	assert.match(found.text, /new file src\/nuevo\.ts\n\+export const nuevo = true;/);
-	assert.doesNotMatch(found.text, /ignorado|valor-privado|v: 2/);
+	assert.match(found.text, /\+v: 2/, "lockfiles are readable for audit (#872)");
+	assert.doesNotMatch(found.text, /ignorado|valor-privado|\.env\.local/);
 	assert.ok(!found.text.includes(key), "the secret is taken out");
-	assert.match(found.text, /Not shown: .*pnpm-lock\.yaml \(lockfiles\)/);
-	assert.match(found.text, /\.env\.local \(\.env files\)/);
+	assert.match(found.text, /Not shown: .*cambió un archivo sensible \(1\)/);
 	assert.equal(found.coverage, "partial", "something that changed was not shown");
 	assert.match(found.text, /Who made each change is not known/);
 	// The auditor is told the only line that PODA takes and when not to write it: PODA cannot understand every way of doubting.
@@ -299,19 +300,19 @@ test("audit: a blocked, inconclusive or partial audit never verifies the work, a
 		const own = await audit(reply);
 		assert.deepEqual([own.entry.verdict, own.entry.clean], ["inconclusive", undefined], reply);
 	}
-	write("pnpm-lock.yaml", "2\n");
+	write("asset.bin", "\u0000\u0001\u0002");
 	const part = await audit(AUDIT_COMPLETE);
 	assert.deepEqual([part.entry.verdict, part.entry.clean], ["partial", undefined]);
 	assert.equal(verifiedRuns(f.records).size, 0);
-	write("pnpm-lock.yaml", "1\n");
+	rmSync(join(dir, "asset.bin"));
 	write("a.ts", "d\n");
 	// What it changed is known: without that, an audit leaves the work audited and no more.
 	f.records[0] = { ...f.records[0]!, changed: ["a.ts"] };
 	const clean = await audit(AUDIT_COMPLETE);
 	assert.deepEqual([clean.entry.verdict, clean.entry.clean], ["clean", true]);
-	assert.equal(verifiedRuns(f.records).size, 0, "the run did not say what it left");
+	assert.equal(verifiedRuns(f.records, await evidenceNowOptionsAsync(f.records, dir)).size, 0, "the run did not say what it left");
 	f.records[0] = { ...f.records[0]!, fileHashes: { "a.ts": clean.entry.evidence!.hashes!["a.ts"]! } };
-	assert.deepEqual([...verifiedRuns(f.records)], [work]);
+	assert.deepEqual([...verifiedRuns(f.records, await evidenceNowOptionsAsync(f.records, dir))], [work]);
 });
 
 test("audit: one that PODA gave no changes to is never a clean one, whatever it says", async (t) => {

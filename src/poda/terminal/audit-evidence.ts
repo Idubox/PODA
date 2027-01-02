@@ -6,14 +6,15 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { lstatSync, readlinkSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
 import { safeGitEnv } from "../../git-safe.js";
-import { redactSecretsInText } from "../../security-scan.js";
+import { redactSecretsInText, scanFileContent } from "../../security-scan.js";
 import type { PodaDelegationRecord } from "./delegations.js";
 import { fileKey } from "./file-key.js";
 import { AUDIT_COMPLETE, screenOf } from "./learning.js";
-import { containedPath, forbiddenReason } from "./manos.js";
+import { auditContainedPath, auditForbiddenReason, isAllowedGitIgnoredForAudit, isSensitivePath } from "./manos.js";
+import { safeInspectEntrySync, safeReadProjectFileSync } from "./safe-read.js";
 import { hashTaskContent } from "./task-recovery.js";
 
 /**
@@ -102,20 +103,22 @@ export function asksForChanges(need: string, hasFiles = false): "asked" | "impli
 
 interface Change {
 	readonly path: string;
-	/** Its part of the diff. Null for a file git does not track yet, read only if it is going to be shown. */
+	/** Its part of the diff. Null for a file git does not track yet (or ignored/non-git observed file), read only if it is going to be shown. */
 	readonly chunk: string | null;
 	/** Of a file as it is on disk: its mark before git read it. Git reads it more than once, so its diff alone does not say that nobody wrote it meanwhile. */
 	readonly mark?: string | null;
+	/** True when this file was discovered by file-evidence inventory as deleted on disk (e.g. ignored or non-git file). */
+	readonly observedMissing?: boolean;
+	/** True when this path is ignored by Git (subject to the strict source/docs allowlist + security-scan before sending). */
+	readonly gitIgnored?: boolean;
 }
 
 /** What tells a file from itself written again. */
 function markOf(dir: string, path: string): string | null {
-	try {
-		const info = statSync(resolve(dir, path), { bigint: true });
-		return `${info.ino}:${info.size}:${info.mtimeNs}`;
-	} catch {
-		return null;
-	}
+	const inspected = safeInspectEntrySync(dir, path, isSensitivePath);
+	if (!inspected.stats) return null;
+	const info = inspected.stats;
+	return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 }
 
 interface Source {
@@ -151,6 +154,29 @@ function gitIn(dir: string, timeout: number): Git {
 	return git;
 }
 
+/** Paths Git reports as ignored (empty set when none; null when git fails). */
+function checkIgnoredPaths(dir: string, paths: readonly string[], timeout: number): ReadonlySet<string> | null {
+	if (paths.length === 0) return new Set();
+	try {
+		const ran = spawnSync("git", ["-C", dir, "-c", "core.quotepath=false", "check-ignore", "--stdin", "-z"], {
+			env: safeGitEnv(dir),
+			input: `${paths.join("\0")}\0`,
+			encoding: "utf8",
+			timeout,
+			maxBuffer: GIT_MAX_BYTES,
+			windowsHide: true,
+		});
+		if (ran.error || (ran.status !== 0 && ran.status !== 1)) return null;
+		const out = new Set<string>();
+		for (const item of (ran.stdout ?? "").split("\0")) {
+			if (item) out.add(fileKey(item.replace(/\/+$/, "")));
+		}
+		return out;
+	} catch {
+		return null;
+	}
+}
+
 const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--relative", "--submodule=short", "--ignore-submodules=dirty", "--full-index", "--src-prefix=a/", "--dst-prefix=b/"];
 
 /** The part of a diff of each of these files, or null when it is not certain which is of which. */
@@ -173,9 +199,86 @@ function changesBetween(git: Git, ends: readonly string[], { heading = "", disk 
 	return paths.map((path, index) => ({ path: path.replace(/\\/g, "/"), chunk: `${heading}${chunks[index]!.trimEnd()}`, ...(marks ? { mark: marks[index]! } : {}) }));
 }
 
-/** What the request asks to review: the range or the commits it names, or else what is not committed yet. */
-function sourceOf(git: Git, dir: string, need: string): Source | { readonly error: string } {
-	if (git("rev-parse", "--is-inside-work-tree")?.trim() !== "true") return { error: "this folder is not a git repository, or git did not answer" };
+interface ExtraObservedSource {
+	readonly observedFiles: readonly string[];
+	readonly observedMissing: ReadonlySet<string>;
+	readonly commitRange: { readonly from: string | null; readonly to: string } | null;
+}
+
+/** Extracts non-sensitive observed files (including gitignored/non-git) and any HEAD-before..HEAD-after range from recent screen history. */
+function observedFromHistory(
+	history: readonly PodaDelegationRecord[],
+	parent: string | null | undefined,
+	need: string,
+	explicitObserved: readonly string[] = [],
+	explicitRange?: { readonly from: string | null; readonly to: string } | null,
+): ExtraObservedSource {
+	const screen = screenOf(parent);
+	const files = new Map<string, string>();
+	const missing = new Set<string>();
+	const addFile = (path: string, hash?: string): void => {
+		const clean = path.replace(/\\/g, "/").replace(/^\.\//, "");
+		if (!clean || isSensitivePath(clean)) return;
+		const key = fileKey(clean);
+		if (!files.has(key)) files.set(key, clean);
+		if (hash === "missing") missing.add(key);
+		else if (hash !== undefined) missing.delete(key);
+	};
+	for (const path of explicitObserved) addFile(path);
+
+	const namedRunIds = new Set<string>();
+	for (const match of need.matchAll(/\b(IDU-[A-Za-z0-9_-]+)\b/g)) namedRunIds.add(match[1]!);
+
+	let commitFrom: string | null | undefined;
+	let commitTo: string | null = null;
+	if (explicitRange) {
+		commitFrom = explicitRange.from;
+		commitTo = explicitRange.to;
+	}
+
+	const relevant = history.filter((record) => {
+		if (record.kind !== "run" && !(record.kind === "direct" && (record.direct === "edit" || record.direct === "undo"))) return false;
+		if (namedRunIds.size > 0 && record.runId && namedRunIds.has(record.runId)) return true;
+		return Boolean(screen && screenOf(record.parent) === screen);
+	});
+
+	for (const record of relevant) {
+		for (const path of record.changed ?? []) {
+			addFile(path, record.fileHashes?.[path]);
+		}
+		if (record.file) addFile(record.file, record.fileHashes?.[record.file]);
+		const commits = record.fileEvidence?.commits;
+		if (!explicitRange && commits?.headMoved && commits.to) {
+			if (commitFrom === undefined) commitFrom = commits.from;
+			commitTo = commits.to;
+		}
+	}
+
+	return {
+		observedFiles: [...files.values()],
+		observedMissing: missing,
+		commitRange: commitTo ? { from: commitFrom ?? null, to: commitTo } : null,
+	};
+}
+
+/** What the request asks to review: the range or the commits it names, or else what changed (including observed ignored files and task commit range). */
+function sourceOf(git: Git, dir: string, need: string, extra: ExtraObservedSource): Source | { readonly error: string } {
+	const inside = git("rev-parse", "--is-inside-work-tree")?.trim() === "true";
+	if (!inside) {
+		if (git.late) return { error: "this folder is not a git repository, or git did not answer" };
+		if (extra.observedFiles.length > 0) {
+			return {
+				what: "observed changes in this folder (no git)",
+				committed: false,
+				changes: extra.observedFiles.map((path) => ({
+					path,
+					chunk: null,
+					...(extra.observedMissing.has(fileKey(path)) ? { observedMissing: true } : {}),
+				})),
+			};
+		}
+		return { error: "this folder is not a git repository, or git did not answer" };
+	}
 	const unreadable = { error: "git did not give the changes in a form that can be split by file (a merge with conflicts, or too many changes)" };
 	const commit = (ref: string): string | null => git("rev-parse", "--verify", "--quiet", `${ref}^{commit}`)?.trim() || null;
 	const short = (sha: string): string => sha.slice(0, 9);
@@ -214,10 +317,49 @@ function sourceOf(git: Git, dir: string, need: string): Source | { readonly erro
 		return { what: `commit ${commits.map(short).join(", ")}`, committed: true, changes };
 	}
 	const head = commit("HEAD");
-	const tracked = changesBetween(git, [head ?? EMPTY_TREE], { disk: dir });
+	// If a run in this screen/task advanced HEAD, diff the working tree from HEAD-before so committed + uncommitted changes are both covered!
+	const baseRef = extra.commitRange && (!extra.commitRange.from || commit(extra.commitRange.from))
+		? (extra.commitRange.from ?? EMPTY_TREE)
+		: (head ?? EMPTY_TREE);
+	const tracked = changesBetween(git, [baseRef], { disk: dir });
 	const untracked = git("ls-files", "--others", "--exclude-standard", "-z");
 	if (!tracked || untracked === null) return unreadable;
-	return { what: head ? `uncommitted changes against ${short(head)}` : "everything here, with nothing committed yet", committed: false, changes: [...tracked, ...untracked.split("\0").filter(Boolean).map((path) => ({ path, chunk: null }))] };
+	const seenKeys = new Set<string>();
+	const merged: Change[] = [];
+	for (const change of tracked) {
+		seenKeys.add(fileKey(change.path));
+		merged.push(change);
+	}
+	for (const path of untracked.split("\0").filter(Boolean)) {
+		const clean = path.replace(/\\/g, "/");
+		// A file removed with `git rm --cached` and kept on disk appears in both tracked (deleted) and untracked (new).
+		seenKeys.add(fileKey(clean));
+		merged.push({ path: clean, chunk: null });
+	}
+	// Include observed files discovered by PODA's file inventory (#872). Classify with `ls-files` + `check-ignore`:
+	// a tracked confirmed file is NEVER taken as ignored, and only truly ignored paths carry `gitIgnored` (B14).
+	const trackedAllRaw = git("ls-files", "--cached", "-z");
+	const trackedAll = new Set<string>();
+	if (trackedAllRaw !== null) {
+		for (const item of trackedAllRaw.split("\0")) if (item) trackedAll.add(fileKey(item));
+	}
+	const pendingObserved = extra.observedFiles.filter((path) => !seenKeys.has(fileKey(path)));
+	const untrackedForIgnore = pendingObserved.filter((path) => !trackedAll.has(fileKey(path)));
+	const ignoredObserved = untrackedForIgnore.length > 0 ? checkIgnoredPaths(dir, untrackedForIgnore, GIT_TIMEOUT_MS) : new Set<string>();
+	if (ignoredObserved === null) return unreadable;
+	for (const path of pendingObserved) {
+		const key = fileKey(path);
+		if (seenKeys.has(key)) continue;
+		seenKeys.add(key);
+		const gitIgnored = !trackedAll.has(key) && ignoredObserved.has(key);
+		merged.push({ path, chunk: null, gitIgnored, ...(extra.observedMissing.has(key) ? { observedMissing: true } : {}) });
+	}
+	const what = extra.commitRange
+		? `changes since ${extra.commitRange.from ? short(extra.commitRange.from) : "empty tree"}..${short(extra.commitRange.to)}`
+		: head
+			? `uncommitted changes against ${short(head)}`
+			: "everything here, with nothing committed yet";
+	return { what, committed: false, changes: merged };
 }
 
 /** Whose changes each file has. `mixed`: this task and what was there before it. `earlier`: this task did not touch it. */
@@ -297,6 +439,10 @@ export function auditEvidence(params: {
 	readonly room?: number;
 	/** How long git may take to answer each question. */
 	readonly gitTimeoutMs?: number;
+	/** Additional non-sensitive files observed by PODA's file inventory (e.g. gitignored or non-git). */
+	readonly observedFiles?: readonly string[];
+	/** HEAD-before..HEAD-after commit range observed in this task. */
+	readonly commitRange?: { readonly from: string | null; readonly to: string } | null;
 }): AuditEvidence {
 	const { workingDir } = params;
 	const relPath = (path: string): string => relative(resolve(workingDir), path).replace(/\\/g, "/");
@@ -309,21 +455,63 @@ export function auditEvidence(params: {
 		if (files.length === 0) return { kind: "blocked", reason: `${reason}. ${whatToDo}` };
 		return { kind: "ready", text: `[PODA has no changes to show for this request: ${reason}. Review the files named below as they are now.]`, coverage: "none", note: `the auditor got no changes, only the files named: ${reason}` };
 	};
+	const extra = observedFromHistory(params.history, params.parent, params.need, params.observedFiles, params.commitRange);
 	const git = gitIn(workingDir, params.gitTimeoutMs ?? GIT_TIMEOUT_MS);
-	const source = sourceOf(git, workingDir, params.need);
+	const source = sourceOf(git, workingDir, params.need, extra);
 	// Without one answer a commit seems not to be there, or to be the first one: what was read may be other changes than the ones asked for.
 	if (git.late) return without(`git did not answer within ${(params.gitTimeoutMs ?? GIT_TIMEOUT_MS) / 1000} s, so it is not known which changes these are`, "Ask again when the machine is less busy, or give the files in `files` to review them as they are now.");
 	if ("error" in source) return without(source.error, "Name a commit or a range of this repository, or give the files in `files` to review them as they are now.");
 	if (source.changes.length === 0) return without(source.committed ? `${source.what} changes no file of this folder` : "there are no uncommitted changes", "Name the commit or range to review, or give the files in `files` to review them as they are now.");
 
 	const refused = new Map<string, string>();
-	const allowed = source.changes.filter(({ path }) => {
-		const target = containedPath(workingDir, path);
-		const reason = target ? forbiddenReason(workingDir, target) : "outside the project";
-		if (reason) refused.set(path, reason);
-		return !reason;
+	const allowed = source.changes.filter(({ path, gitIgnored }) => {
+		// Classify BEFORE opening anything (#872 Finding #2).
+		if (isSensitivePath(path)) {
+			refused.set(path, "sensitive");
+			return false;
+		}
+		const target = auditContainedPath(workingDir, path);
+		const reason = target ? auditForbiddenReason(workingDir, target) : "outside the project";
+		if (reason) {
+			refused.set(path, reason);
+			return false;
+		}
+		// Strict allowlist for gitignored files: ONLY known source/doc extensions without config, data, dotfile, or secret names.
+		if (gitIgnored) {
+			const inspected = safeInspectEntrySync(workingDir, path, isSensitivePath);
+			// Symlinks are audited as their link target text, never followed; regular/missing gitignored files must pass allowlist.
+			if (inspected.status !== "symlink" && !isAllowedGitIgnoredForAudit(path)) {
+				refused.set(path, "ignored_not_sent");
+				return false;
+			}
+		}
+		return true;
 	});
-	const saidRefused = (paths: readonly string[]): string[] => paths.map((path) => `${path} (${refused.get(path)})`);
+	// Never leak sensitive or gitignored-refused file names in audit text, notes, or block reasons (#872).
+	const saidRefused = (paths: readonly string[]): string[] => {
+		let sensitiveCount = 0;
+		let ignoredNotSentCount = 0;
+		const visible: string[] = [];
+		for (const path of paths) {
+			const reason = refused.get(path);
+			if (reason === "ignored_not_sent") {
+				ignoredNotSentCount += 1;
+			} else if (isSensitivePath(path) || reason === "sensitive" || reason === ".env files" || reason === "keys or credentials") {
+				sensitiveCount += 1;
+			} else {
+				visible.push(`${path} (${reason})`);
+			}
+		}
+		if (ignoredNotSentCount > 0) {
+			visible.push(
+				ignoredNotSentCount === 1
+					? "no cubierto: ignorado por Git, no se envía"
+					: `no cubierto: ignorado por Git, no se envía (${ignoredNotSentCount})`,
+			);
+		}
+		if (sensitiveCount > 0) visible.push(`cambió un archivo sensible (${sensitiveCount})`);
+		return visible;
+	};
 	if (allowed.length === 0) return without(`the only changes are in files PODA does not hand over: ${names(saidRefused([...refused.keys()]))}`, "Review those yourself.");
 
 	const recorded = source.committed ? null : ownersOf(git, source.changes.map(({ path }) => path), params.history, params.parent);
@@ -367,12 +555,14 @@ export function auditEvidence(params: {
 	// New files come last: one that does not fit can be read whole, and all of it is the change.
 	/** The fingerprint of each one shown, of the same bytes. */
 	const written = new Map<string, string>();
-	for (const { path, chunk } of chosen) {
+	for (const { path, chunk, observedMissing, gitIgnored } of chosen) {
 		if (chunk !== null) continue;
-		const raw = newFileChunk(workingDir, path);
+		const raw = newFileChunk(workingDir, path, observedMissing === true, gitIgnored === true);
 		const text = raw === null || typeof raw === "string" ? raw : redactSecretsInText(raw.text);
-		if (text === "binary") lost.push(`${path} (binary)`);
+		if (text === "ignored_secret") lost.push("no cubierto: ignorado por Git, no se envía");
+		else if (text === "binary") lost.push(`${path} (binary)`);
 		else if (text === null) lost.push(`${path} (unreadable)`);
+		else if (text === "long" && gitIgnored) lost.push("no cubierto: ignorado por Git, no se envía");
 		else if (text === "long" || total + sizeOf(text) + path.length + 12 > room) readWhole.push(path);
 		else {
 			show(path, text);
@@ -410,15 +600,16 @@ export function auditEvidence(params: {
 	// Only of what it was given. That it read the ones only named is its word: they may count as audited, never as verified.
 	// And of the very content it was given: a file that is no longer that (written meanwhile, changed since the commit it reviews, or
 	// written again where that one deleted it) has none.
-	const hashes: Record<string, string> = {};
+	const hashMap = new Map<string, string>();
 	for (const change of chosen) {
 		const { path, chunk } = change;
 		const shownWhole = shown.some((one) => one.path === path) && !trimmed.has(path);
 		const hash = chunk === null ? written.get(path) : shownWhole ? hashOfResult(workingDir, change) : null;
-		if (hash) hashes[path] = hash;
+		if (hash) hashMap.set(path, hash);
 		// Of a file changed more than once, only the last one says what is left.
-		else delete hashes[path];
+		else hashMap.delete(path);
 	}
+	const hashes: Record<string, string> = Object.fromEntries(hashMap);
 	return {
 		kind: "ready",
 		text,
@@ -437,17 +628,23 @@ function hashOfResult(workingDir: string, { path, chunk, mark }: Change): string
 	const header = (chunk ?? "").split("\n@@ ", 1)[0]!;
 	// A deleted file whose diff was shown whole is missing now, and stays verifiable as missing while it does not come back.
 	if (/^deleted file mode /m.test(header)) {
-		try {
-			statSync(resolve(workingDir, path));
-			return null;
-		} catch {
-			return "missing";
-		}
+		const inspected = safeInspectEntrySync(workingDir, path, isSensitivePath);
+		return inspected.status === "missing" ? "missing" : null;
 	}
 	const name = /^index [0-9a-f]+\.\.([0-9a-f]{7,64})(?: |$)/m.exec(header)?.[1];
 	if (!name || mark === null) return null;
 	try {
-		const bytes = readFileSync(resolve(workingDir, path));
+		const inspected = safeInspectEntrySync(workingDir, path, isSensitivePath);
+		if (inspected.status === "symlink" && inspected.fullPath) {
+			const dest = readlinkSync(inspected.fullPath);
+			const buf = Buffer.from(dest, "utf8");
+			const same = createHash("sha1").update(`blob ${buf.length}\0`).update(buf).digest("hex").startsWith(name);
+			return same ? `symlink:${createHash("sha256").update(dest).digest("hex")}` : null;
+		}
+		if (inspected.status !== "file") return null;
+		const read = safeReadProjectFileSync(workingDir, path, { isSensitive: isSensitivePath, verifyStable: true });
+		if (!read.ok) return null;
+		const bytes = read.buffer;
 		if (mark !== undefined && markOf(workingDir, path) !== mark) return null;
 		// Git may keep it with other line endings than the disk.
 		const kept = [bytes, Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1")];
@@ -458,59 +655,83 @@ function hashOfResult(workingDir: string, { path, chunk, mark }: Change): string
 	}
 }
 
-/** A new file as the diff would show it, with the fingerprint of what was read, or why it cannot be shown. */
-function newFileChunk(workingDir: string, path: string): { readonly text: string; readonly hash: string } | "binary" | "long" | null {
+/** A new, ignored, or non-git file as the diff would show it, with the fingerprint of what was read, or why it cannot be shown. */
+function newFileChunk(
+	workingDir: string,
+	path: string,
+	observedMissing = false,
+	gitIgnored = false,
+): { readonly text: string; readonly hash: string } | "binary" | "long" | "ignored_secret" | null {
 	try {
-		const target = resolve(workingDir, path);
-		const info = statSync(target);
-		if (!info.isFile()) return null;
-		if (info.size > MAX_NEW_FILE_BYTES) return "long";
-		const bytes = readFileSync(target);
+		const inspected = safeInspectEntrySync(workingDir, path, isSensitivePath);
+		if (inspected.status === "missing") {
+			return observedMissing ? { text: `deleted file ${path}`, hash: "missing" } : null;
+		}
+		if (inspected.status === "symlink" && inspected.fullPath) {
+			const dest = readlinkSync(inspected.fullPath);
+			return { text: `symlink ${path} -> ${redactSecretsInText(dest)}`, hash: `symlink:${createHash("sha256").update(dest).digest("hex")}` };
+		}
+		if (inspected.status !== "file") return null;
+		const read = safeReadProjectFileSync(workingDir, path, {
+			maxBytes: MAX_NEW_FILE_BYTES,
+			rejectIfLarger: true,
+			isSensitive: isSensitivePath,
+			verifyStable: true,
+		});
+		if (!read.ok) return read.reason === "too_large" ? "long" : null;
+		const bytes = read.buffer;
 		if (bytes.subarray(0, 8_000).includes(0)) return "binary";
-		const lines = bytes.toString("utf8").replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+		const utf8 = bytes.toString("utf8");
+		// For gitignored files, passing security-scan is a mandatory gate (redaction is a second barrier, not the first).
+		if (gitIgnored) {
+			const findings = scanFileContent(path, utf8, { includeTests: true });
+			if (findings.some((f) => f.category === "secret") || redactSecretsInText(utf8) !== utf8) {
+				return "ignored_secret";
+			}
+		}
+		const lines = utf8.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
 		return { text: `new file ${path}\n${lines.map((line) => `+${line}`).join("\n")}`, hash: hashTaskContent(bytes) };
 	} catch {
 		return null;
 	}
 }
-
-/** One audit as it was kept in the history: only what it received counts for a union. */
-export interface AuditUnionEntry {
-	readonly files?: readonly string[];
-	readonly named?: readonly string[];
-	readonly hashes?: Readonly<Record<string, string>>;
-	readonly at: string;
-	readonly runId: string;
-}
-
 /**
- * Whether the audits, together, cover every file with its current fingerprint. A file counts only from an audit that received
- * it (not merely named it) and whose fingerprint is still the one it has now. Pure: reads nothing.
+ * Filters the files named for an auditor before they are sent as contextFiles (B13):
+ * never sensitive/forbidden, never external symlinks, and never gitignored files that are
+ * not on the source/docs allowlist or exceed the bounded new-file size.
  */
-export function unionOfAudits(
-	audits: readonly AuditUnionEntry[],
-	current: Readonly<Record<string, string>>,
-	files: readonly string[],
-): { readonly covers: boolean; readonly missing: readonly string[]; readonly used: readonly string[] } {
-	const keyOf = (path: string): string => fileKey(path);
-	const now = new Map(Object.entries(current).map(([path, hash]) => [keyOf(path), hash]));
-	const wanted = files.map((file) => ({ file, key: keyOf(file) }));
-	const covered = new Set<string>();
-	const used: string[] = [];
-	for (const audit of audits) {
-		const named = new Set((audit.named ?? []).map(keyOf));
-		const received = new Set((audit.files ?? []).map(keyOf).filter((key) => !named.has(key)));
-		const hashes = new Map(Object.entries(audit.hashes ?? {}).map(([path, hash]) => [keyOf(path), hash]));
-		let contributed = false;
-		for (const { key } of wanted) {
-			if (!received.has(key)) continue;
-			const stored = hashes.get(key);
-			if (stored === undefined || now.get(key) === undefined || stored !== now.get(key)) continue;
-			covered.add(key);
-			contributed = true;
+export function auditContextFiles(workingDir: string, files: readonly string[]): string[] {
+	if (files.length === 0) return [];
+	const git = gitIn(workingDir, GIT_TIMEOUT_MS);
+	const rels = files.map((file) => relative(resolve(workingDir), file).replace(/\\/g, "/"));
+	const trackedRaw = git("ls-files", "--cached", "-z");
+	const tracked = new Set<string>();
+	if (trackedRaw !== null) for (const item of trackedRaw.split("\0")) if (item) tracked.add(fileKey(item));
+	const untracked = rels.filter((rel) => rel && !rel.startsWith("../") && !tracked.has(fileKey(rel)));
+	const ignored = checkIgnoredPaths(workingDir, untracked, GIT_TIMEOUT_MS) ?? new Set<string>();
+	const allowed: string[] = [];
+	for (let i = 0; i < files.length; i++) {
+		const abs = files[i]!;
+		const rel = rels[i]!;
+		if (!rel || rel.startsWith("../") || isSensitivePath(rel)) continue;
+		if (auditForbiddenReason(workingDir, abs) !== null) continue;
+		const inspected = safeInspectEntrySync(workingDir, rel, isSensitivePath);
+		if (inspected.status === "symlink") {
+			try {
+				const dest = readlinkSync(abs);
+				const targetAbs = /^[A-Za-z]:[\\/]/.test(dest) || dest.startsWith("/") || dest.startsWith("\\") ? dest : resolve(dirname(abs), dest);
+				if (auditForbiddenReason(workingDir, targetAbs) !== null) continue;
+			} catch {
+				continue;
+			}
+		} else if (inspected.status !== "file" && inspected.status !== "dir") {
+			continue;
 		}
-		if (contributed && audit.runId && !used.includes(audit.runId)) used.push(audit.runId);
+		if (!tracked.has(fileKey(rel)) && ignored.has(fileKey(rel))) {
+			if (!isAllowedGitIgnoredForAudit(rel)) continue;
+			if (inspected.stats && Number(inspected.stats.size) > MAX_NEW_FILE_BYTES) continue;
+		}
+		allowed.push(abs);
 	}
-	const missing = wanted.filter(({ key }) => !covered.has(key)).map(({ file }) => file);
-	return { covers: wanted.length > 0 && missing.length === 0, missing, used };
+	return allowed;
 }

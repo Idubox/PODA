@@ -82,6 +82,8 @@ No puede impedir lo que una CLI haga con sus propias herramientas de red. Si una
 | Saber cuánto queda en cada cuenta | `/limite`, `/cuota` |
 | Saber qué costó y cómo salió | `/resultados` |
 
+El orquestador usa una sola herramienta, `idu_do`: `list` enseña también los agentes acabados del turno (incluso mientras haya otros en marcha) y `check` de una ejecución acabada da en una línea su estado desde el veredicto único (`decideVerification`, el mismo de `/resultados`), los archivos cubiertos y qué falta o caducó, también de turnos anteriores de la misma tarea, pantalla y proyecto.
+
 ## Si algo falla
 
 - **Un agente no arranca:** `/agentes` → **Probar agente** dice por qué. `idu-pi doctor` revisa la instalación.

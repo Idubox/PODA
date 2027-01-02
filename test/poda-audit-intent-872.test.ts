@@ -4,9 +4,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { asksForChanges, auditEvidence, unionOfAudits, type AuditEvidence, type AuditUnionEntry } from "../src/poda/terminal/audit-evidence.js";
 import type { PodaDelegationRecord } from "../src/poda/terminal/delegations.js";
+import { asksForChanges, auditEvidence, type AuditEvidence } from "../src/poda/terminal/audit-evidence.js";
 import { learningSummary, runStages } from "../src/poda/terminal/learning.js";
+import { decideVerification } from "../src/poda/terminal/verification-decision.js";
 import { hashTaskContent } from "../src/poda/terminal/task-recovery.js";
 
 const PARENT = "poda-terminal:t:1";
@@ -105,18 +106,46 @@ test("872 deletion: a deleted file shown whole has the missing fingerprint; if i
 	assert.equal(trimmed.hashes?.["large.ts"], undefined);
 });
 
-test("872 union: only an audit that received the file with its current fingerprint counts", () => {
+test("872 union: only audits with complete own evidence and the same treeDigest union via decideVerification", () => {
 	const current = { "src/a.ts": "ha", "src/b.ts": "hb" };
-	const audits: AuditUnionEntry[] = [
-		{ files: ["src/a.ts"], named: [], hashes: { "src/a.ts": "ha" }, at: at(40), runId: "audit-1" },
-		{ files: ["src/b.ts"], named: [], hashes: { "src/b.ts": "hb" }, at: at(35), runId: "audit-2" },
-		{ files: [], named: ["src/b.ts"], hashes: { "src/b.ts": "hb" }, at: at(30), runId: "audit-named" },
-	];
-	assert.deepEqual(unionOfAudits([audits[0]!], current, ["src/a.ts"]), { covers: true, missing: [], used: ["audit-1"] });
-	assert.deepEqual(unionOfAudits(audits, current, ["src/a.ts", "src/b.ts"]), { covers: true, missing: [], used: ["audit-1", "audit-2"] });
-	assert.deepEqual(unionOfAudits([audits[2]!], current, ["src/b.ts"]), { covers: false, missing: ["src/b.ts"], used: [] });
-	assert.deepEqual(unionOfAudits([audits[0]!], { "src/a.ts": "otro" }, ["src/a.ts"]), { covers: false, missing: ["src/a.ts"], used: [] });
-	assert.deepEqual(unionOfAudits(audits, current, ["src/a.ts", "src/c.ts"]), { covers: false, missing: ["src/c.ts"], used: ["audit-1"] });
+	const makeAudit = (runId: string, files: readonly string[], hashes: Record<string, string>, treeDigest = "tree-1") => ({
+		runId,
+		atMs: Date.parse(at(35)),
+		clean: true,
+		conclusive: true,
+		coverage: "full" as const,
+		files,
+		hashes,
+		treeDigest,
+		ownEvidenceComplete: true,
+		treeUnchangedDuring: true,
+		noWritersDuring: true,
+	});
+	const check = (audits: ReturnType<typeof makeAudit>[], files: readonly string[], nowHashes: Record<string, string> = current, nowDigest = "tree-1") =>
+		decideVerification({
+			subject: { kind: "run", id: "IDU-W", outcome: "finished", atMs: Date.parse(at(60)), wrote: true, legacy: false },
+			changes: { files, known: true, leftHashes: current },
+			audits,
+			tests: [],
+			defects: { count: 0, corrected: false },
+			observation: { kind: "complete", treeDigest: nowDigest, currentHashes: nowHashes },
+		});
+	const a1 = makeAudit("audit-1", ["src/a.ts"], { "src/a.ts": "ha" });
+	const a2 = makeAudit("audit-2", ["src/b.ts"], { "src/b.ts": "hb" });
+	const namedOnly = makeAudit("audit-named", [], { "src/b.ts": "hb" });
+	assert.equal(check([a1], ["src/a.ts"]).state, "verified");
+	assert.deepEqual(check([a1], ["src/a.ts"]).usedAudits, ["audit-1"]);
+	assert.equal(check([a1, a2, namedOnly], ["src/a.ts", "src/b.ts"]).state, "verified");
+	assert.deepEqual(check([a1, a2, namedOnly], ["src/a.ts", "src/b.ts"]).usedAudits, ["audit-1", "audit-2"]);
+	assert.equal(check([namedOnly], ["src/b.ts"]).state, "insufficient");
+	assert.deepEqual(check([namedOnly], ["src/b.ts"]).uncovered, ["src/b.ts"]);
+	assert.equal(check([a1], ["src/a.ts"], { "src/a.ts": "otro" }, "tree-other").state, "stale");
+	assert.deepEqual(check([a1, a2], ["src/a.ts", "src/c.ts"]).uncovered, ["src/c.ts"]);
+	// B1: audits on different treeDigests MUST NOT union.
+	const a2OtherTree = makeAudit("audit-2-other", ["src/b.ts"], { "src/b.ts": "hb" }, "tree-2");
+	const mismatch = check([a1, a2OtherTree], ["src/a.ts", "src/b.ts"], current, "tree-2");
+	assert.equal(mismatch.state, "stale");
+	assert.ok(mismatch.reasons.includes("audit_tree_digest_mismatch"));
 });
 
 const base = { v: 1 as const, words: [], needHash: "h", files: 0, labels: [] };
@@ -131,18 +160,34 @@ function cleanAudit(runId: string, fields: Partial<PodaDelegationRecord> & { rea
 }
 
 test("872 hashes now: with project they only expire records of that project or without one", () => {
-	const runP1 = work("work-1", { at: at(60), runId: "IDU-p1", changed: ["src/a.ts"], fileHashes: { "src/a.ts": "h1" }, project: "p1" });
-	const auditP1 = cleanAudit("IDU-p1", { project: "p1" });
-	const runP2 = work("work-1", { at: at(60), runId: "IDU-p2", changed: ["src/a.ts"], fileHashes: { "src/a.ts": "h1" }, project: "p2" });
-	const auditP2 = cleanAudit("IDU-p2", { project: "p2" });
-	const runNone = work("work-1", { at: at(60), runId: "IDU-none", changed: ["src/a.ts"], fileHashes: { "src/a.ts": "h1" } });
-	const auditNone = cleanAudit("IDU-none");
+	const feWork = { state: "changed_attributed" as const, complete: true, attributed: ["src/a.ts"], blocksVerification: false, treeDigest: "t1" };
+	const feAudit = { state: "unchanged" as const, complete: true, blocksVerification: false, treeDigest: "t1" };
+	const ev = { files: ["src/a.ts"], coverage: "full" as const, hashes: { "src/a.ts": "h1" }, treeDigest: "t1" };
+	const runP1 = work("work-1", { at: at(60), runId: "IDU-p1", changed: ["src/a.ts"], fileHashes: { "src/a.ts": "h1" }, fileEvidence: feWork, project: "p1" });
+	const auditP1 = cleanAudit("IDU-p1", { project: "p1", fileEvidence: feAudit, evidence: ev });
+	const runP2 = work("work-1", { at: at(60), runId: "IDU-p2", changed: ["src/a.ts"], fileHashes: { "src/a.ts": "h1" }, fileEvidence: feWork, project: "p2" });
+	const auditP2 = cleanAudit("IDU-p2", { project: "p2", fileEvidence: feAudit, evidence: ev });
+	const runNone = work("work-1", { at: at(60), runId: "IDU-none", changed: ["src/a.ts"], fileHashes: { "src/a.ts": "h1" }, fileEvidence: feWork });
+	const auditNone = cleanAudit("IDU-none", { fileEvidence: feAudit, evidence: ev });
 	const history = [runP1, auditP1, runP2, auditP2, runNone, auditNone];
-	const stages = runStages(history, { currentHashes: { "src/a.ts": "changed" }, project: "p1" });
+	const stages = runStages(history, { currentHashes: { "src/a.ts": "changed" }, currentTreeDigest: "t-changed", project: "p1" });
 	assert.equal(stages.get("IDU-p1")!.verified, false, "same project: current hashes expire it");
-	assert.equal(stages.get("IDU-p2")!.verified, true, "another project: these hashes say nothing of it");
+	assert.ok(stages.get("IDU-p1")!.expired.includes("src/a.ts"));
+	// Another project: p1's hashes do NOT expire p2, and since p2 was not snapshotted right now it says "verificado al terminar; sin comprobar ahora" (#1).
+	assert.deepEqual(stages.get("IDU-p2")!.expired, [], "another project: these hashes say nothing of it");
+	assert.equal(stages.get("IDU-p2")!.verifiedAtEnd, true);
 	assert.equal(stages.get("IDU-none")!.verified, false, "no project: current hashes still apply");
-	assert.match(learningSummary(history, NOW, [], { currentHashes: { "src/a.ts": "changed" }, project: "p1" }), /; 1 trabajos quedaron verificados/);
+	assert.ok(stages.get("IDU-none")!.expired.includes("src/a.ts"));
+	// When snapshotting p2 with matching treeDigest, p2 IS verified now!
+	const p2Opts = { currentHashes: { "src/a.ts": "h1" }, currentTreeDigest: "t1", project: "p2" };
+	assert.equal(runStages(history, p2Opts).get("IDU-p2")!.verified, true);
+	// Cross-project learningSummary assertions (#872): p1 drifted -> 0 verified; p2 clean -> only p2 (+ unprojected none) verified!
+	const summaryP1Drifted = learningSummary(history, NOW, [], { currentHashes: { "src/a.ts": "changed" }, currentTreeDigest: "t-changed", project: "p1" });
+	assert.match(summaryP1Drifted, /; 0 trabajos quedaron verificados\./, "drifted p1 must report 0 verified in learningSummary");
+	const summaryP2Clean = learningSummary(history, NOW, [], p2Opts);
+	assert.match(summaryP2Clean, /; 2 trabajos quedaron verificados\./, "p2 clean snapshot verifies p2 + unprojected run, NOT p1");
+	const summaryP2Only = learningSummary([runP1, auditP1, runP2, auditP2], NOW, [], p2Opts);
+	assert.match(summaryP2Only, /; 1 trabajos quedaron verificados\./, "p2 snapshot verifies ONLY p2, never p1");
 });
 
 test("872 summary: audits with recorded evidence are separated from older ones that cannot be verified afterwards", () => {

@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import { redactSecretsInText } from "../../security-scan.js";
 
 const MAX_LINE = 200;
@@ -587,4 +588,226 @@ export function runProgress(log: string): string | null {
 		}
 	}
 	return last;
+}
+
+const PATCH_PATH_RE = /^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/gm;
+
+function normalizeEditPath(raw: string, workingDir: string): string | null {
+	const trimmed = raw.trim().replace(/^["']|["']$/g, "");
+	// B16: Reject control chars, glob wildcards, or empty/dot paths — only exact paths confirm attribution.
+	if (!trimmed || /[\x00-\x1f\x7f*?]/.test(trimmed)) return null;
+	const base = resolve(workingDir);
+	const full = isAbsolute(trimmed) ? resolve(trimmed) : resolve(base, trimmed);
+	const rel = relative(base, full).replace(/\\/g, "/");
+	if (!rel || rel === "." || rel.startsWith("../") || rel === ".." || isAbsolute(rel)) return null;
+	return rel.replace(/^\.\//, "");
+}
+
+function patchPaths(text: string): string[] {
+	const out: string[] = [];
+	for (const match of text.matchAll(PATCH_PATH_RE)) {
+		const candidate = (match[1] ?? match[2] ?? "").trim();
+		if (candidate) out.push(candidate);
+	}
+	return out;
+}
+
+function structuredPathsFromTool(name: string, input: unknown): string[] {
+	if (actionKindOf(name, input) !== "edit") return [];
+	const parsed = parsedValue(input);
+	if (!isRecord(parsed)) return [];
+	const out: string[] = [];
+	const push = (value: unknown): void => {
+		if (typeof value === "string" && value.trim()) out.push(value.trim());
+	};
+	if (isRecord(parsed.edit)) push(parsed.edit.file);
+	for (const key of ["file_path", "filePath", "path", "file", "target_file", "targetFile", "notebook_path", "notebookPath", "TargetFile"]) {
+		push(parsed[key]);
+	}
+	if (Array.isArray(parsed.edits)) {
+		for (const item of parsed.edits) {
+			if (isRecord(item)) {
+				push(item.file_path);
+				push(item.filePath);
+				push(item.path);
+				push(item.file);
+			}
+		}
+	}
+	if (Array.isArray(parsed.changes)) {
+		for (const item of parsed.changes) {
+			if (isRecord(item)) push(item.path);
+		}
+	}
+	for (const key of ["patch", "patchText", "input", "diff"]) {
+		if (typeof parsed[key] === "string") out.push(...patchPaths(parsed[key] as string));
+	}
+	return out;
+}
+
+/**
+ * Project-relative paths explicitly edited by structured CLI edit/write/patch tools that CONFIRMED
+ * successful completion (never failed, unconfirmed, or ambiguous tool calls, and never parsed from shell commands)
+ * (#872 Finding #12 & B16).
+ */
+export function structuredEditPathsOfLog(log: string, workingDir: string): Set<string> {
+	const confirmed = new Set<string>();
+	const pendingById = new Map<string, string[] | null>();
+	const pendingNoId: (string[] | null)[] = [];
+
+	const addConfirmed = (rawPaths: readonly string[]): void => {
+		for (const raw of rawPaths) {
+			const rel = normalizeEditPath(raw, workingDir);
+			if (rel) confirmed.add(rel);
+		}
+	};
+
+	const recordStart = (id: string | null, rawPaths: readonly string[]): void => {
+		const entry = rawPaths.length > 0 ? [...rawPaths] : [];
+		if (id) {
+			// B16: Duplicate concurrent call ID is ambiguous -> poison it so it never confirms.
+			if (pendingById.has(id)) pendingById.set(id, null);
+			else pendingById.set(id, entry);
+		} else {
+			// B16: Track ALL un-ID'd tool starts (even non-edit) so an un-ID'd result cannot confirm the wrong call.
+			pendingNoId.push(entry);
+		}
+	};
+
+	const resolveResult = (id: string | null, ok: boolean): void => {
+		if (id) {
+			if (!pendingById.has(id)) return;
+			const paths = pendingById.get(id);
+			pendingById.delete(id);
+			if (ok && paths && paths.length > 0) addConfirmed(paths);
+			return;
+		}
+		// B16: An un-ID'd result is ambiguous if multiple un-ID'd calls or any ID'd calls are pending -> never confirm!
+		if (pendingNoId.length !== 1 || pendingById.size > 0) {
+			pendingNoId.shift();
+			return;
+		}
+		const paths = pendingNoId.shift();
+		if (ok && paths && paths.length > 0) addConfirmed(paths);
+	};
+
+	const isErrorResult = (obj: Record<string, unknown>): boolean => {
+		if (obj.is_error === true || obj.isError === true || obj.error === true) return true;
+		if (typeof obj.error === "string" && obj.error.trim().length > 0) return true;
+		if (isRecord(obj.error)) return true;
+		const status = typeof obj.status === "string" ? obj.status.toLowerCase() : "";
+		if (status === "error" || status === "failed" || status === "cancelled" || status === "rejected") return true;
+		return false;
+	};
+
+	const inspectBlocks = (blocks: unknown[]): void => {
+		for (const block of blocks) {
+			if (!isRecord(block)) continue;
+			if ((block.type === "tool_use" || block.type === "toolCall") && typeof block.name === "string") {
+				const id = typeof block.id === "string" ? block.id : typeof block.toolCallId === "string" ? block.toolCallId : null;
+				recordStart(id, structuredPathsFromTool(block.name, block.input ?? block.arguments));
+			} else if (block.type === "tool_result" || block.type === "toolResult") {
+				const id =
+					typeof block.tool_use_id === "string"
+						? block.tool_use_id
+						: typeof block.toolCallId === "string"
+							? block.toolCallId
+							: typeof block.id === "string"
+								? block.id
+								: null;
+				resolveResult(id, !isErrorResult(block));
+			}
+		}
+	};
+
+	for (const line of log.split(/\r?\n/)) {
+		if (!line.startsWith("{")) continue;
+		let event: unknown;
+		try {
+			event = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (!isRecord(event)) continue;
+
+		// Claude Code / Command Code / Pi message blocks
+		if (event.type === "event" && isRecord(event.event) && event.event.type === "message_end" && Array.isArray(event.event.content)) {
+			inspectBlocks(event.event.content);
+		}
+		if ((event.type === "assistant" || event.type === "user" || event.type === "message_end") && isRecord(event.message) && Array.isArray(event.message.content)) {
+			inspectBlocks(event.message.content);
+		}
+		if (event.type === "tool_result" || event.type === "toolResult") {
+			const id =
+				typeof event.tool_use_id === "string"
+					? event.tool_use_id
+					: typeof event.toolCallId === "string"
+						? event.toolCallId
+						: typeof event.id === "string"
+							? event.id
+							: null;
+			resolveResult(id, !isErrorResult(event));
+		}
+
+		// Pi tool_execution_start / tool_execution_end
+		if (event.type === "tool_execution_start" && typeof event.toolName === "string") {
+			const id = typeof event.toolCallId === "string" ? event.toolCallId : typeof event.id === "string" ? event.id : null;
+			recordStart(id, structuredPathsFromTool(event.toolName, event.args));
+		}
+		if (event.type === "tool_execution_end") {
+			const id = typeof event.toolCallId === "string" ? event.toolCallId : typeof event.id === "string" ? event.id : null;
+			resolveResult(id, !isErrorResult(event));
+		}
+
+		// OpenCode part: only confirmed when state.status === "completed"
+		if (isRecord(event.part) && typeof event.part.tool === "string" && isRecord(event.part.state)) {
+			const status = typeof event.part.state.status === "string" ? event.part.state.status.toLowerCase() : "";
+			if (status === "completed" || status === "done" || status === "success") {
+				addConfirmed(structuredPathsFromTool(event.part.tool, event.part.state.input));
+			}
+		}
+
+		// Codex structured items: only confirmed on item.completed without error/failure
+		if (event.type === "item.completed" && isRecord(event.item)) {
+			const item = event.item;
+			if (!isErrorResult(item)) {
+				if (item.type === "file_change") {
+					const rawPaths: string[] = [];
+					if (Array.isArray(item.changes)) {
+						for (const change of item.changes) {
+							if (isRecord(change) && typeof change.path === "string" && change.path.trim()) rawPaths.push(change.path.trim());
+						}
+					}
+					if (typeof item.path === "string" && item.path.trim()) rawPaths.push(item.path.trim());
+					addConfirmed(rawPaths);
+				}
+				if (item.type === "tool_call" && isRecord(item.toolCall)) {
+					const call = item.toolCall;
+					const fn = isRecord(call.function) ? call.function : null;
+					const name = typeof call.name === "string" ? call.name : typeof fn?.name === "string" ? fn.name : "";
+					if (name) addConfirmed(structuredPathsFromTool(name, call.arguments ?? call.input ?? fn?.arguments));
+				}
+			}
+		}
+
+		// Kimi / OpenAI chat role-based events
+		if (event.role === "assistant") {
+			if (Array.isArray(event.content)) inspectBlocks(event.content);
+			if (Array.isArray(event.tool_calls)) {
+				for (const tc of event.tool_calls) {
+					if (!isRecord(tc)) continue;
+					const fn = isRecord(tc.function) ? tc.function : null;
+					const name = typeof fn?.name === "string" ? fn.name : typeof tc.name === "string" ? tc.name : "";
+					const id = typeof tc.id === "string" ? tc.id : null;
+					if (name) recordStart(id, structuredPathsFromTool(name, fn?.arguments ?? tc.arguments));
+				}
+			}
+		}
+		if (event.role === "tool") {
+			const id = typeof event.tool_call_id === "string" ? event.tool_call_id : typeof event.toolCallId === "string" ? event.toolCallId : null;
+			resolveResult(id, !isErrorResult(event));
+		}
+	}
+
+	return confirmed;
 }

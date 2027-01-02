@@ -35,6 +35,7 @@ Para usar PODA en un proyecto: `guia-de-uso.md`. Para seguir su desarrollo: `cie
 | [process-ownership.md](process-ownership.md) | Qué procesos puede cerrar PODA |
 | [instructions-map.md](instructions-map.md) | Qué instrucciones recibe cada uno |
 | [compact-edits-and-audit-evidence.md](compact-edits-and-audit-evidence.md) | Respuestas cortas al editar y qué recibe un auditor |
+| [file-evidence.md](file-evidence.md) | Observación de archivos por contenido (#872): clases, estados, alcance, límites y costes |
 | [temp-folders.md](temp-folders.md) | Carpetas temporales y su limpieza |
 | [known-test-failures.md](known-test-failures.md) | Fallos de pruebas conocidos |
 

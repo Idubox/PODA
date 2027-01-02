@@ -18,10 +18,12 @@ import {
 	fstatSync,
 	fsyncSync,
 	linkSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	readSync,
 	renameSync,
 	rmSync,
@@ -37,8 +39,26 @@ import { askStartTime, linuxProcessStart, parseStart, sameStart, startText, wind
 import { redactSecretsInText } from "../../security-scan.js";
 import { readPackageVersion } from "../../version.js";
 import { turnLink, type PodaTurnLink } from "./intent.js";
-import { hashOf, isFullRevision, revisionCoversFiles, TEST_SCRIPT_RE } from "./learning.js";
+import type { FileEvidenceState, SerializedBaseline } from "./file-evidence.js";
+import {
+	decideVerification,
+	isFullRevision,
+	isTestName,
+	normVerificationFile,
+	parseVerificationScope,
+	revisionCoversFiles,
+	sawFiles,
+	TEST_SCRIPT_RE,
+	testScopeIncludes,
+	type VerificationAuditInput,
+	type VerificationBaselineInput,
+	type VerificationInput,
+	type VerificationObservationInput,
+	type VerificationTestInput,
+	type VerificationVerdict,
+} from "./verification-decision.js";
 import { podaProjectMemoryFile, podaProjectMemoryRoot } from "./project-memory.js";
+import { isSensitivePath, safeInspectEntrySync, safeReadProjectFileSync } from "./safe-read.js";
 import {
 	allPieces, choosePieces, clip, knownBy, labelsIn, marksOf, PACKET_LIMIT_CHARS, readTaskLog, REPLIES_TOTAL_CHARS, sayMessage, sayNumbers, unanswered, unconfirmed, whyGone,
 	type ModelReply, type OpenRef, type Pieces, type ReplyRef, type TaskLog, type UserMessage,
@@ -166,6 +186,32 @@ export interface TaskOperation {
 	readonly endUnconfirmed?: true;
 	/** It ended without PODA looking at the project again: `files` may not be all that it changed. */
 	readonly filesUncertain?: true;
+	/** Content-based file evidence state for this operation (#872). */
+	readonly evidenceState?: FileEvidenceState;
+	/** Reasons why observation lacked complete evidence, if any. */
+	readonly evidenceReasons?: readonly string[];
+	/** Machine capture reason codes (e.g. `cloud_dehydrated`, `submodule_incomplete`). */
+	readonly captureReasons?: readonly string[];
+	/** Count of sensitive files changed during this operation (never names them). */
+	readonly sensitiveChanged?: number;
+	/** Protected `.git` / `.idu` config files changed. */
+	readonly gitProtectedChanged?: readonly string[];
+	/** Nested git repositories / submodules changed (out of scope; blocks verification, #872 B10). */
+	readonly nestedReposChanged?: readonly string[];
+	/** True when ignore rules (.gitignore, info/exclude, core.excludesFile) drifted with excluded roots (#872 B10). */
+	readonly ignoreRulesChanged?: boolean;
+	/** Gitignored generated roots changed (e.g. `dist/`). */
+	readonly generatedChanged?: readonly string[];
+	/** Declared operative paths observed outside code (`treeDigest`). */
+	readonly operative?: readonly string[];
+	/** Declared operative paths whose digest changed. */
+	readonly operativeChanged?: readonly string[];
+	/** Count of changed code files without structured CLI attribution. */
+	readonly unattributedCount?: number;
+	/** Commit range annotation if HEAD moved during this operation. */
+	readonly commits?: { readonly from: string | null; readonly to: string | null };
+	/** True when incomplete evidence, sensitive change, or protected git change blocks verification. */
+	readonly blocksVerification?: boolean;
 }
 
 export interface TaskTestResult {
@@ -178,6 +224,12 @@ export interface TaskTestResult {
 	readonly detail?: string;
 	/** Content of the files that the task had touched, as the check saw them. */
 	readonly revision?: Readonly<Record<string, string>>;
+	readonly treeDigest?: string;
+	readonly pathsDigest?: string;
+	readonly evidenceComplete?: boolean;
+	readonly blocksVerification?: boolean;
+	readonly treeUnchangedDuring?: boolean;
+	readonly noWritersDuring?: boolean;
 }
 
 export interface TaskDecision {
@@ -298,6 +350,7 @@ export type TaskEventType =
 	| "declared"
 	| "verified"
 	| "audit"
+	| "evidence_reconciled"
 	| "spend"
 	| "transfer"
 	| "error"
@@ -425,6 +478,8 @@ export interface RecoveryPacket {
 	readonly completeness: PacketCompleteness;
 	readonly compatibility: CompatibilityReport;
 	readonly reconciledOps: readonly ReconcileResult[];
+	/** Authoritative verification verdict computed on demand via `decideVerification` (#872). */
+	readonly verdict?: VerificationVerdict;
 }
 
 const NON_DEDUP_EVENTS = new Set<TaskEventType>(["spend", "recovered", "test", "transfer"]);
@@ -692,62 +747,62 @@ export function readLightGitFingerprint(dir: string): {
 	}
 }
 
+/** Legacy suffix from older 64 MB truncated hashes; kept so old records stay recognized as non-proving. */
 const TRUNCATED_HASH = ":truncated64m";
 
-/** Same digest format as hashTaskFiles, for content already in memory. */
+/** Same digest format as hashTaskFiles, for content already in memory. Full SHA-256 without truncation (#872). */
 export function hashTaskContent(content: Buffer | null): string {
 	if (content === null) return "missing";
-	const limit = Math.min(content.length, MAX_HASH_BYTES);
 	const hash = createHash("sha256");
-	for (let offset = 0; offset < limit; offset += HASH_CHUNK_BYTES) {
-		hash.update(content.subarray(offset, Math.min(limit, offset + HASH_CHUNK_BYTES)));
+	for (let offset = 0; offset < content.length; offset += HASH_CHUNK_BYTES) {
+		hash.update(content.subarray(offset, Math.min(content.length, offset + HASH_CHUNK_BYTES)));
 	}
-	const suffix = content.length > MAX_HASH_BYTES ? TRUNCATED_HASH : "";
-	return `${content.length}:${hash.digest("hex").slice(0, 16)}${suffix}`;
+	return `${content.length}:${hash.digest("hex")}`;
 }
 
 /**
- * Computes content digests ONLY for targeted files belonging to a task (never the whole repo).
- * Streams the entire file up to MAX_HASH_BYTES (64 MB) so edits past byte 1 MB are detected even
- * when file size stays identical; larger files carry an explicit `:truncated64m` suffix.
+ * Computes full SHA-256 content digests ONLY for targeted files belonging to a task (never the whole repo),
+ * routed through the single safe reader and bounded in time & bytes so the UI thread never stalls (#872).
  */
-export function hashTaskFiles(workingDir: string, files: readonly string[]): Record<string, string> {
-	const out: Record<string, string> = {};
+export function hashTaskFiles(
+	workingDir: string,
+	files: readonly string[],
+	opts: { readonly maxMs?: number; readonly maxTotalBytes?: number } = {},
+): Record<string, string> {
+	const entries: [string, string][] = [];
+	const deadlineMs = opts.maxMs !== undefined ? Date.now() + opts.maxMs : Date.now() + 2_000;
+	const maxTotalBytes = opts.maxTotalBytes ?? 32 * 1024 * 1024;
+	let totalBytes = 0;
 	for (const rel of files) {
-		const full = resolve(workingDir, rel);
-		const normBase = normProjectDir(workingDir);
-		const normFull = normProjectDir(full);
-		if (normFull !== normBase && !normFull.startsWith(`${normBase}\\`) && !normFull.startsWith(`${normBase}/`)) continue;
-		try {
-			if (!existsSync(full)) {
-				out[rel] = "missing";
-				continue;
-			}
-			const st = statSync(full);
-			if (!st.isFile()) continue;
-			const hash = createHash("sha256");
-			const buf = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
-			let offset = 0;
-			const limit = Math.min(st.size, MAX_HASH_BYTES);
-			const fd = openSync(full, "r");
-			try {
-				while (offset < limit) {
-					const toRead = Math.min(HASH_CHUNK_BYTES, limit - offset);
-					const read = readSync(fd, buf, 0, toRead, offset);
-					if (read <= 0) break;
-					hash.update(buf.subarray(0, read));
-					offset += read;
-				}
-			} finally {
-				closeSync(fd);
-			}
-			const suffix = st.size > MAX_HASH_BYTES ? TRUNCATED_HASH : "";
-			out[rel] = `${st.size}:${hash.digest("hex").slice(0, 16)}${suffix}`;
-		} catch {
-			// Leave unreadable file unhashed.
+		if (Date.now() >= deadlineMs || totalBytes >= maxTotalBytes) break;
+		const inspected = safeInspectEntrySync(workingDir, rel, isSensitivePath);
+		if (inspected.status === "missing") {
+			entries.push([rel, "missing"]);
+			continue;
 		}
+		if (inspected.status === "symlink" && inspected.fullPath) {
+			try {
+				const target = readlinkSync(inspected.fullPath);
+				entries.push([rel, `symlink:${createHash("sha256").update(target).digest("hex")}`]);
+			} catch {
+				// Leave unreadable symlink unhashed.
+			}
+			continue;
+		}
+		if (inspected.status !== "file") continue;
+		const remaining = maxTotalBytes - totalBytes;
+		const read = safeReadProjectFileSync(workingDir, rel, {
+			maxBytes: remaining,
+			rejectIfLarger: true,
+			isSensitive: isSensitivePath,
+			deadlineMs,
+			verifyStable: true,
+		});
+		if (!read.ok) continue;
+		totalBytes += read.bytesRead;
+		entries.push([rel, hashTaskContent(read.buffer)]);
 	}
-	return out;
+	return Object.fromEntries(entries);
 }
 
 const CRITICAL_CONSTRAINT_RE =
@@ -1391,14 +1446,18 @@ function writerClosure(op: TaskOperation, probe: ReconcileProbe): { readonly sta
 	const second = op.runId ? probe.readRun?.(op.runId) ?? null : null;
 	if (op.runId && first && !second) return null;
 	const rec = second ?? first;
-	const finish = (state: OperationState, reason: string): { readonly state: OperationState; readonly outcome?: "failed"; readonly reason: string } | null => {
+	const finish = (state: OperationState, reason: string, pidProvenDead = false): { readonly state: OperationState; readonly outcome?: "failed"; readonly reason: string } | null => {
 		// Closing a writer is about its processes, not its authorization: an empty list must not short-circuit as revoked.
 		const authorizations = op.authorizationId ? [{ id: op.authorizationId, scope: "writer closure", grantedAt: new Date(0).toISOString() }] : [];
 		const reconciled = reconcileOperation(op, authorizations, probe);
+		// B8: When every recorded PID was already proven dead or reused (PID + start time), a missing run file ("nothing confirms") does not keep the abandoned writer open forever.
+		const uncertainRe = pidProvenDead
+			? /(?:appears alive|identity|still active|may still|activity)/i
+			: /(?:appears alive|identity|still active|may still|nothing confirms|activity)/i;
 		const uncertain =
 			reconciled.status === "still_running" ||
 			reconciled.resolvedState === "started" ||
-			(reconciled.status === "needs_decision" && /(?:appears alive|identity|still active|may still|nothing confirms|activity)/i.test(reconciled.reason));
+			(reconciled.status === "needs_decision" && uncertainRe.test(reconciled.reason));
 		if (uncertain) return null;
 		const resolved = reconciled.resolvedState === "completed" || reconciled.resolvedState === "failed" || reconciled.resolvedState === "cancelled" ? reconciled.resolvedState : state;
 		return { state: resolved, ...(resolved === "failed" ? { outcome: "failed" as const } : {}), reason };
@@ -1439,7 +1498,7 @@ function writerClosure(op: TaskOperation, probe: ReconcileProbe): { readonly sta
 	// Read the record again after checking: a PID that appeared meanwhile was not verified and keeps the writer open.
 	const latest = op.runId ? probe.readRun?.(op.runId) ?? null : null;
 	if (latest && [latest.pid, latest.runnerPid].some((pid) => pid && !known.has(pid))) return null;
-	return byRecord ?? finish("unknown", reason);
+	return byRecord ?? finish("unknown", reason, true);
 }
 
 function closedWriterOp(op: TaskOperation, closure: { readonly state: OperationState; readonly outcome?: "failed"; readonly reason: string }): TaskOperation {
@@ -2062,227 +2121,473 @@ function endsInCutLine(path: string): boolean {
 	}
 }
 
-type Evidence = Pick<TaskCheckpoint, "evidence" | "lastVerifiedState" | "tests"> & { readonly pendingFailures?: readonly TaskTestResult[] };
 /** Writing agents whose end is not confirmed: a started one or one that recorded an unconfirmed stop. */
 export function openWriters(operations: readonly TaskOperation[]): TaskOperation[] {
 	return operations.filter((op) => op.kind === "agent" && op.writes === true && (op.state === "started" || op.endUnconfirmed === true));
 }
-const WRITER_NOTE = "; an agent may still be writing: ";
-const writerName = (op: TaskOperation): string => op.slot || op.label || op.id;
-const writerNames = (writers: readonly TaskOperation[]): string => [...new Set(writers.map(writerName))].join(", ");
-const changedFilesOf = (operations: readonly TaskOperation[]): string[] => {
-	const files = new Set<string>();
-	for (const op of operations) {
-		if (op.state === "not_started" || op.state === "started" || op.state === "pending_approval" || op.outcome === "rejected") continue;
-		if (op.kind === "read" || op.kind === "test") continue;
-		if (op.effect) {
-			if (op.state !== "failed" && op.state !== "cancelled") files.add(normEvidencePath(op.effect.file));
-			continue;
-		}
-		// An agent that failed or was stopped left what it had written.
-		for (const file of op.files ?? []) files.add(normEvidencePath(file));
-	}
-	return [...files];
-};
-const TEST_PASSED = "test passed: ";
-const normEvidencePath = (path: string): string => path.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+const normEvidencePath = (path: string): string => normVerificationFile(path);
 
-/** No file is called like this. */
-const UNKNOWN_SCOPE = "\u0000unknown-scope";
-/** Files that a check covered. An empty list is the whole project. */
-function testScopeOf(result: TaskTestResult): string[] {
-	const named = (Array.isArray(result.files) ? result.files : []).filter((file): file is string => typeof file === "string").map(normEvidencePath).filter(Boolean);
-	if (named.length > 0) return named;
-	// An empty list is the whole project only when what was run says nothing else.
-	if (typeof result.scope !== "string") return [];
-	const tokens = result.scope
-		.split(/\s+/)
-		.filter(Boolean)
-		// The name of the script comes first, and may have a dot: `test.unit`.
-		.filter((token, index) => index > 0 || token !== result.name)
-		.map((token) => token.replace(/[:#]\d+(?:-\d+)?$/, "").replace(/\\/g, "/").replace(/^\.\//, ""));
-	const files = tokens.filter((token) => /[./]/.test(token) && /\.\w{1,8}$/.test(token));
-	// `test --filter parser`: nobody knows what it ran. Passed, it covers nothing; failed, it is as broad as the whole project.
-	if (files.length < tokens.length) return result.ok ? [UNKNOWN_SCOPE] : [];
-	return files.map(normEvidencePath).filter(Boolean);
-}
-
-function testRevisionOf(result: TaskTestResult): Record<string, string> {
-	const out: Record<string, string> = {};
-	if (!result.revision) return out;
-	for (const [file, hash] of Object.entries(result.revision)) out[normEvidencePath(file)] = hash;
-	return out;
-}
-
-/** Whether a later passing check covers the scope and revision of a failed one. */
-function coversFailure(pass: TaskTestResult, fail: TaskTestResult, changedFiles: readonly string[] = []): boolean {
-	// `test:unit` says nothing of what failed in `test:e2e`.
-	if (fail.name !== pass.name && fail.name !== LEFT_OUT) return false;
-	const p = testScopeOf(pass);
-	const f = testScopeOf(fail);
-	if (f.length === 0) {
-		if (p.length !== 0) return false;
-	} else if (p.length > 0 && !f.every((file) => p.includes(file))) return false;
-	// What was changed has to be in it. What the failure named or saw too, unless the whole project ran and its list is full.
-	const changed = f.length > 0 ? f.filter((file) => changedFiles.includes(file)) : changedFiles;
-	if (!revisionCoversFiles(pass.revision, changed)) return false;
-	if (p.length === 0 && isFullRevision(pass.revision)) return true;
-	return revisionCoversFiles(pass.revision, [...f, ...Object.keys(testRevisionOf(fail))]);
-}
-
-const pendingBreadth = (result: TaskTestResult): number => {
-	const scope = testScopeOf(result);
-	return scope.length === 0 ? Number.POSITIVE_INFINITY : scope.length;
-};
-
-/** The failures that found no room, as one of the whole project that keeps the files of all of them. */
-const LEFT_OUT = "other pending failures";
-
-/** Keeps wider failures first. Those left out go together: only a test of the whole project that read their files clears them. */
-function boundedPending(pending: readonly TaskTestResult[]): TaskTestResult[] {
-	if (pending.length <= MAX_PENDING_FAILURES) return [...pending];
-	const own = pending.filter((one) => one.name !== LEFT_OUT);
-	const ranked = own.map((result, index) => ({ index, breadth: pendingBreadth(result) }));
-	const keep = new Set(ranked.sort((a, b) => b.breadth - a.breadth || b.index - a.index).slice(0, MAX_PENDING_FAILURES - 1).map((entry) => entry.index));
-	const revision: Record<string, string> = { ...pending.find((one) => one.name === LEFT_OUT)?.revision };
-	let at = "";
-	const names = new Set<string>(pending.some((one) => one.name === LEFT_OUT) ? [LEFT_OUT] : []);
-	for (const [index, one] of own.entries()) {
-		if (keep.has(index)) continue;
-		at = one.at;
-		names.add(one.name);
-		for (const file of testScopeOf(one)) revision[file] ??= "unknown";
-		Object.assign(revision, testRevisionOf(one));
-	}
-	return [...own.filter((_, index) => keep.has(index)), { name: names.size === 1 ? [...names][0]! : LEFT_OUT, ok: false, at, files: [], revision }];
-}
-
-function pendingAfter(pending: readonly TaskTestResult[], result: TaskTestResult, changedFiles: readonly string[] = []): TaskTestResult[] {
-	if (!result.ok) {
-		const scope = testScopeOf(result).join("\0");
-		const next = pending.filter((one) => !(one.name === result.name && testScopeOf(one).join("\0") === scope));
-		next.push(result);
-		return boundedPending(next);
-	}
-	const kept = TEST_SCRIPT_RE.test(result.name)
-		? pending.filter((one) => !coversFailure(result, one, changedFiles))
-		: pending.filter((one) => one.name !== result.name);
-	return kept;
-}
-
-function pendingOfTests(tests: readonly TaskTestResult[], changedFiles: readonly string[] = []): TaskTestResult[] {
-	let pending: TaskTestResult[] = [];
-	for (const result of tests) pending = pendingAfter(pending, result, changedFiles);
-	return pending;
-}
-
-/** Whether an operation that ended may have left the project other than the check saw it. `seen`: the content that it saw, if it said so. */
-function leftChanges(op: TaskOperation, seen: Readonly<Record<string, string>> | undefined): boolean {
-	if (op.state === "not_started" || op.state === "started" || op.state === "pending_approval" || op.outcome === "rejected") return false;
-	if (op.kind === "read" || op.kind === "test") return false;
-	if (op.effect) return op.state !== "failed" && op.state !== "cancelled" && hashOf(seen, op.effect.file) !== op.effect.after;
-	// An agent that may write and did not say what it changed may have changed anything.
-	return op.writes === true || Boolean(op.files?.length);
-}
-
-/** What is proved after an event. Only a test proves: a lint or a build that passes says nothing of a test that failed. */
-function evidenceAfter(current: Evidence, event: TaskEvent, operations: readonly TaskOperation[] = []): Evidence {
-	const { evidence, lastVerifiedState, tests } = current;
-	const changedFiles = changedFilesOf(operations);
-	const pending = current.pendingFailures !== undefined ? [...current.pendingFailures] : pendingOfTests(tests, changedFiles);
-	const pendingField = pending.length > 0 ? pending : undefined;
-	const was: Evidence = { evidence, lastVerifiedState, tests, ...(pendingField ? { pendingFailures: pendingField } : {}) };
-	const text = typeof event.data.text === "string" ? event.data.text : "";
-	const writers = openWriters(operations);
-	const writerBlocked = writers.length > 0;
-	// Said once, with those that are open now.
-	const writerBlockText = (base: string | null): string => `${(base ?? "checked").split(WRITER_NOTE)[0]}${WRITER_NOTE}${writerNames(writers)}`;
+/**
+ * Pure factual checkpoint update (#872): on disk we store ONLY facts (operations, tests, declared notes),
+ * NEVER `"verified"` as a stored evidence state. Verification is always decided on demand by `decideVerification`.
+ */
+function factsAfter(
+	current: Pick<TaskCheckpoint, "evidence" | "lastVerifiedState" | "tests" | "pendingFailures">,
+	event: TaskEvent,
+): Pick<TaskCheckpoint, "evidence" | "lastVerifiedState" | "tests" | "pendingFailures"> {
+	// Never keep or write "verified" on disk; older checkpoints with "verified" degrade to factual "none".
+	const baseEvidence: TaskEvidenceState = current.evidence === "verified" ? "none" : current.evidence;
+	const base = {
+		evidence: baseEvidence,
+		lastVerifiedState: current.evidence === "verified" ? null : current.lastVerifiedState,
+		tests: current.tests,
+		...(current.pendingFailures !== undefined ? { pendingFailures: current.pendingFailures } : {}),
+	};
 	switch (event.type) {
-		case "verified":
-			if (pending.length > 0) return { ...was, evidence: "failed_checks", pendingFailures: pendingField };
-			if (writerBlocked) return { ...was, evidence: evidence === "verified" ? "none" : evidence, lastVerifiedState: writerBlockText(text || lastVerifiedState) };
-			return { ...was, evidence: "verified", lastVerifiedState: text || lastVerifiedState, pendingFailures: undefined };
-		case "audit":
-			if (writerBlocked) return { ...was, evidence: evidence === "verified" ? "none" : evidence, lastVerifiedState: writerBlockText(text || lastVerifiedState || "audit") };
-			return was;
-		case "declared":
-			return text && evidence === "none" ? { ...was, evidence: "declared_only" } : was;
-		case "op_update": {
-			const op = event.data.op as TaskOperation | undefined;
-			if (!op?.id) return was;
-			const seen = lastVerifiedState?.startsWith(TEST_PASSED) ? tests.filter((one) => one.ok && TEST_SCRIPT_RE.test(one.name)).at(-1)?.revision : undefined;
-			if (writerBlocked) {
-				return evidence === "verified" || leftChanges(op, seen)
-					? { ...was, evidence: "none", lastVerifiedState: writerBlockText(lastVerifiedState ?? "checked") }
-					: was;
-			}
-			if (evidence !== "verified") {
-				if (lastVerifiedState?.includes(WRITER_NOTE) && op.kind === "agent" && op.writes === true) {
-					return { ...was, lastVerifiedState: `${lastVerifiedState.split(WRITER_NOTE)[0]}; changed after it, no longer current` };
-				}
-				return was;
-			}
-			return leftChanges(op, seen) ? { ...was, evidence: "none", lastVerifiedState: `${lastVerifiedState ?? "checked"}; changed after it, no longer current` } : was;
+		case "declared": {
+			const text = typeof event.data.text === "string" ? event.data.text : "";
+			return text && base.evidence === "none" ? { ...base, evidence: "declared_only" } : base;
 		}
 		case "test": {
 			const result = event.data.result as TaskTestResult | undefined;
-			if (!result?.name) return was;
-			const all = [...tests, result].slice(-MAX_CHECKPOINT_TESTS);
-			const nextPending = pendingAfter(pending, result, changedFiles);
-			const nextPendingField = nextPending.length > 0 ? nextPending : undefined;
-			if (!result.ok) return { tests: all, evidence: "failed_checks", lastVerifiedState: `test failed: ${result.name}`, pendingFailures: nextPendingField };
-			if (TEST_SCRIPT_RE.test(result.name)) {
-				if (nextPending.length > 0) return { tests: all, evidence: "failed_checks", lastVerifiedState: `test failed: ${nextPending.at(-1)!.name}`, pendingFailures: nextPendingField };
-				// It proves what it ran, with the content it had: a test of other files says nothing of what was changed.
-				const scope = testScopeOf(result);
-				// An agent that wrote and did not say what: only one of the whole project may have run it.
-				const untold = operations.some((op) => op.writes === true && !op.effect && (!op.files?.length || op.filesUncertain === true) && leftChanges(op, undefined));
-				if (scope.includes(UNKNOWN_SCOPE) || !revisionCoversFiles(result.revision, changedFiles) || (scope.length > 0 && (untold || !changedFiles.every((file) => scope.includes(file))))) {
-					return { ...was, tests: all, ...(evidence === "failed_checks" ? { evidence: "none" as const, lastVerifiedState: `${TEST_PASSED}${result.name}; not of all that was changed` } : {}), pendingFailures: undefined };
-				}
-				if (writerBlocked) return { tests: all, evidence: "none", lastVerifiedState: `${TEST_PASSED}${result.name}${WRITER_NOTE}${writerNames(writers)}`, pendingFailures: undefined };
-				return { tests: all, evidence: "verified", lastVerifiedState: TEST_PASSED + result.name, pendingFailures: undefined };
+			if (!result?.name) return base;
+			const all = [...base.tests, result].slice(-MAX_CHECKPOINT_TESTS);
+			if (!result.ok) {
+				const prev = base.pendingFailures ?? [];
+				const nextPending = [...prev.filter((p) => p.name !== result.name || p.scope !== result.scope), result].slice(-MAX_PENDING_FAILURES);
+				return {
+					tests: all,
+					evidence: "failed_checks",
+					lastVerifiedState: `test failed: ${result.name}`,
+					pendingFailures: nextPending,
+				};
 			}
-			if (nextPending.length > 0) return { tests: all, evidence: "failed_checks", lastVerifiedState: `test failed: ${nextPending.at(-1)!.name}`, pendingFailures: nextPendingField };
-			if (writerBlocked) return { ...was, tests: all, ...(evidence === "verified" ? { evidence: "none" as const, lastVerifiedState: writerBlockText(lastVerifiedState) } : {}), pendingFailures: undefined };
-			if (evidence !== "failed_checks") return { ...was, tests: all, pendingFailures: undefined };
-			return { tests: all, evidence: "none", lastVerifiedState: `check passed: ${result.name}; it is not a test`, pendingFailures: undefined };
+			// Passing test recorded as fact; only clear a pending failure when the passing test's scope & revision cover it.
+			const prev = base.pendingFailures ?? [];
+			const passScope = parseVerificationScope(Array.isArray(result.files) && result.files.length > 0 ? result.files : result.scope, result.name);
+			const remaining = prev.filter((fail) => {
+				if (fail.name !== result.name) return true;
+				if (!TEST_SCRIPT_RE.test(result.name)) return false;
+				const failScope = parseVerificationScope(Array.isArray(fail.files) && fail.files.length > 0 ? fail.files : fail.scope, fail.name);
+				if (!testScopeIncludes(passScope, failScope)) return true;
+				const reqFiles = failScope.length > 0 ? failScope : Object.keys(fail.revision ?? {});
+				if (reqFiles.length > 0 && !(revisionCoversFiles(result.revision, reqFiles) || (passScope.length === 0 && isFullRevision(result.revision) && sawFiles(result.revision, reqFiles)))) {
+					return true;
+				}
+				return false;
+			});
+			return {
+				tests: all,
+				evidence: remaining.length > 0 ? "failed_checks" : base.evidence === "failed_checks" ? "none" : base.evidence,
+				lastVerifiedState: remaining.length > 0 ? `test failed: ${remaining.at(-1)!.name}` : `test passed: ${result.name}`,
+				...(remaining.length > 0 ? { pendingFailures: remaining } : {}),
+			};
+		}
+		case "verified":
+		case "audit":
+		case "evidence_reconciled": {
+			// Recorded strictly as historical facts; never sets evidence: "verified" on disk.
+			const text = typeof event.data.text === "string" ? event.data.text : null;
+			return {
+				...base,
+				...(text ? { lastVerifiedState: text } : {}),
+			};
 		}
 		default:
-			if (writerBlocked && evidence === "verified") return { ...was, evidence: "none", lastVerifiedState: writerBlockText(lastVerifiedState) };
-			return was;
+			return base;
 	}
 }
 
+export interface AnchoredTaskBaseline {
+	readonly id: string;
+	readonly seq: number;
+	readonly takenAtMs?: number;
+	readonly baseline: SerializedBaseline;
+	readonly kind: "reconciled" | "audit" | "initial";
+}
+
 /**
- * The evidence of a task as its log proves it now. A checkpoint of an earlier version called verified what only a lint had passed,
- * or what changed later: it is read as it is, and what is said of it comes from here.
+ * Extracts the anchor baseline and first-write metadata from task events (pure, zero decisions).
+ * Anchors on the last reconciled/audit baseline or the initial `baselineBefore` event,
+ * and records `firstWriteSeq` / `firstWriteAtMs` across ALL writes (including `/manos` edit/undo, B2).
  */
-function evidenceNow(task: TaskCheckpoint, log: { readonly log: LogRead; readonly incomplete: boolean }): Pick<Evidence, "evidence" | "lastVerifiedState" | "pendingFailures"> {
-	if (task.evidence !== "verified") return { evidence: task.evidence, lastVerifiedState: task.lastVerifiedState, ...(task.pendingFailures !== undefined ? { pendingFailures: task.pendingFailures } : {}) };
-	if (log.incomplete) {
-		return {
-			evidence: "none",
-			lastVerifiedState: `${task.lastVerifiedState ?? "checked"}; history incomplete, no longer current`,
-			...(task.pendingFailures !== undefined ? { pendingFailures: task.pendingFailures } : {}),
-		};
+export function taskBaselineFacts(events: readonly TaskEvent[]): {
+	readonly anchor: AnchoredTaskBaseline | null;
+	readonly initialBaseline: AnchoredTaskBaseline | null;
+	readonly firstWriteSeq?: number;
+	readonly firstWriteAtMs?: number;
+	readonly reconciledUpToSeq: number;
+	readonly reconciledFiles: readonly string[];
+} {
+	let initialBaseline: AnchoredTaskBaseline | null = null;
+	let latestReconciledOrAudit: AnchoredTaskBaseline | null = null;
+	let firstWriteSeq: number | undefined;
+	let firstWriteAtMs: number | undefined;
+	let reconciledUpToSeq = 0;
+	let reconciledFiles: readonly string[] = [];
+
+	for (const event of events) {
+		if (event.type === "evidence_reconciled") {
+			const upTo = typeof event.data.reconciledUpToSeq === "number" ? event.data.reconciledUpToSeq : event.seq;
+			if (upTo >= reconciledUpToSeq) {
+				reconciledUpToSeq = upTo;
+				reconciledFiles = Array.isArray(event.data.files) ? event.data.files.filter((f): f is string => typeof f === "string") : [];
+			}
+			if (event.data.baseline && typeof event.data.baseline === "object") {
+				const baseline = event.data.baseline as SerializedBaseline;
+				const id = typeof event.data.nextBaselineId === "string" && event.data.nextBaselineId
+					? event.data.nextBaselineId
+					: typeof event.data.baselineId === "string" && event.data.baselineId
+						? event.data.baselineId
+						: `base-${event.seq}-${baseline.treeDigest.slice(0, 8)}`;
+				const takenAtMs = Date.parse(baseline.takenAt);
+				latestReconciledOrAudit = {
+					id,
+					seq: event.seq,
+					...(Number.isFinite(takenAtMs) ? { takenAtMs } : {}),
+					baseline,
+					kind: "reconciled",
+				};
+			}
+			continue;
+		}
+		if ((event.type === "verified" || event.type === "audit") && event.data.baseline && typeof event.data.baseline === "object") {
+			const baseline = event.data.baseline as SerializedBaseline;
+			const id = typeof event.data.baselineId === "string" && event.data.baselineId
+				? event.data.baselineId
+				: `base-${event.seq}-${baseline.treeDigest.slice(0, 8)}`;
+			const takenAtMs = Date.parse(baseline.takenAt);
+			latestReconciledOrAudit = {
+				id,
+				seq: event.seq,
+				...(Number.isFinite(takenAtMs) ? { takenAtMs } : {}),
+				baseline,
+				kind: "audit",
+			};
+			continue;
+		}
+		if (event.type === "op_update") {
+			const op = event.data.op as TaskOperation | undefined;
+			const isWriteOp = Boolean(
+				op &&
+				op.outcome !== "rejected" &&
+				op.state !== "not_started" &&
+				op.state !== "pending_approval" &&
+				(op.writes === true || op.kind === "edit" || op.kind === "undo"),
+			);
+			if (isWriteOp && firstWriteSeq === undefined) {
+				firstWriteSeq = event.seq;
+				const ms = Date.parse(op!.startedAt || event.at);
+				if (Number.isFinite(ms)) firstWriteAtMs = ms;
+			}
+			if (!initialBaseline && event.data.baselineBefore && typeof event.data.baselineBefore === "object") {
+				const baseline = event.data.baselineBefore as SerializedBaseline;
+				const id = typeof event.data.baselineId === "string" && event.data.baselineId
+					? event.data.baselineId
+					: `base-${event.seq}-${baseline.treeDigest.slice(0, 8)}`;
+				const takenAtMs = Date.parse(baseline.takenAt);
+				initialBaseline = {
+					id,
+					seq: event.seq,
+					...(Number.isFinite(takenAtMs) ? { takenAtMs } : {}),
+					baseline,
+					kind: "initial",
+				};
+			}
+		}
 	}
-	const ends = new Map<string, TaskEvent>();
-	for (const event of log.log.events) {
-		const id = event.type === "op_update" ? (event.data.op as TaskOperation | undefined)?.id : undefined;
-		if (id) ends.set(id, event);
+
+	return {
+		anchor: latestReconciledOrAudit ?? initialBaseline,
+		initialBaseline,
+		...(firstWriteSeq !== undefined ? { firstWriteSeq } : {}),
+		...(firstWriteAtMs !== undefined ? { firstWriteAtMs } : {}),
+		reconciledUpToSeq,
+		reconciledFiles,
+	};
+}
+
+/**
+ * Collects pure facts from a task's event log and delegates 100% of the verification verdict
+ * to `decideVerification` (#872). Old `"verified"` events on disk are read strictly as audit facts.
+ */
+export function evaluateTaskVerification(params: {
+	readonly taskId: string;
+	readonly events: readonly TaskEvent[];
+	readonly historyIncomplete?: boolean;
+	readonly project?: string;
+	readonly observation: VerificationObservationInput;
+	readonly extraChangedFiles?: readonly string[];
+	readonly extraFileHashes?: Readonly<Record<string, string>>;
+	readonly requireBaseline?: boolean;
+}): VerificationVerdict {
+	const { taskId, events, observation } = params;
+	const baseFacts = taskBaselineFacts(events);
+	const latestOp = new Map<string, { readonly op: TaskOperation; readonly seq: number }>();
+	const laterChanges: { readonly file: string; readonly atMs: number }[] = [];
+
+	let hasNewEvidence = false;
+	for (const event of events) {
+		if (event.type === "op_update") {
+			const op = event.data.op as TaskOperation | undefined;
+			if (!op?.id) continue;
+			latestOp.set(op.id, { op, seq: event.seq });
+			if (
+				op.evidenceState !== undefined ||
+				op.blocksVerification !== undefined ||
+				event.data.baselineBefore !== undefined
+			) {
+				hasNewEvidence = true;
+			}
+			const isWriter = op.writes === true || op.kind === "edit" || op.kind === "undo";
+			if (isWriter && op.outcome !== "rejected" && op.state !== "not_started" && op.state !== "pending_approval") {
+				const atMs = Date.parse(op.updatedAt || event.at);
+				if (Number.isFinite(atMs)) {
+					const opFiles = [...(op.files ?? []), ...(op.effect?.file ? [op.effect.file] : [])];
+					for (const f of opFiles) {
+						if (f.trim()) laterChanges.push({ file: f, atMs });
+					}
+				}
+			}
+		} else if (event.type === "audit" || event.type === "verified") {
+			if (typeof event.data.treeDigest === "string" || typeof event.data.ownEvidenceComplete === "boolean") {
+				hasNewEvidence = true;
+			}
+		} else if (event.type === "test") {
+			const res = event.data.result as TaskTestResult | undefined;
+			if (typeof res?.treeDigest === "string" || typeof res?.evidenceComplete === "boolean") {
+				hasNewEvidence = true;
+			}
+		} else if (event.type === "evidence_reconciled") {
+			hasNewEvidence = true;
+		}
 	}
-	let now: Evidence = { evidence: "none", lastVerifiedState: null, tests: [] };
-	let operations: TaskOperation[] = [];
-	for (const event of log.log.events) {
-		const op = event.type === "op_update" ? (event.data.op as TaskOperation | undefined) : undefined;
-		// One that started and never said how it ended may have reached the file.
-		const open = op?.state === "started" && ends.get(op.id) === event;
-		const effective: TaskOperation | undefined = open && op ? { ...op, state: "unknown", ...(op.kind === "agent" && op.writes === true ? { endUnconfirmed: true as const } : {}) } : op;
-		if (effective?.id) operations = [...operations.filter((one) => one.id !== effective.id), effective];
-		now = evidenceAfter(now, open ? { ...event, data: { op: effective } } : event, operations);
+
+	const allOps = [...latestOp.values()];
+	const changedMap = new Map<string, string>();
+	const leftHashes: Record<string, string> = {};
+	for (const f of baseFacts.reconciledFiles) {
+		if (f.trim()) changedMap.set(normVerificationFile(f), f);
 	}
-	return { evidence: now.evidence, lastVerifiedState: now.lastVerifiedState, ...(now.pendingFailures !== undefined ? { pendingFailures: now.pendingFailures } : {}) };
+	for (const f of params.extraChangedFiles ?? []) {
+		if (f.trim()) changedMap.set(normVerificationFile(f), f);
+	}
+	if (params.extraFileHashes) {
+		for (const [f, h] of Object.entries(params.extraFileHashes)) leftHashes[f] = h;
+	}
+
+	let wrote = false;
+	let incomplete = false;
+	const captureReasons: string[] = [];
+	const reasonDetails: string[] = [];
+	let sensitiveChanged = 0;
+	const gitProtectedChanged: string[] = [];
+	const nestedReposChanged: string[] = [];
+	let ignoreRulesChanged = false;
+	let unconfirmedStop = false;
+	let filesUncertain = false;
+	const generatedChanged: string[] = [];
+	const operative: string[] = [];
+	const operativeChanged: string[] = [];
+	let unattributedCount = 0;
+	let lastWriteAtMs = Number.NEGATIVE_INFINITY;
+
+	for (const { op, seq } of allOps) {
+		if (op.kind === "read" || op.kind === "look" || op.kind === "test") continue;
+		if (op.outcome === "rejected" || op.state === "not_started" || op.state === "pending_approval") continue;
+		const isWriter = op.writes === true || op.kind === "edit" || op.kind === "undo";
+		if (isWriter) wrote = true;
+		const opAtMs = Date.parse(op.updatedAt || op.startedAt);
+		if (isWriter && Number.isFinite(opAtMs)) lastWriteAtMs = Math.max(lastWriteAtMs, opAtMs);
+
+		const files = [...(op.files ?? []), ...(op.effect?.file ? [op.effect.file] : [])].filter((f) => f.trim());
+		for (const f of files) changedMap.set(normVerificationFile(f), f);
+		if (op.effect?.file && op.effect.after && op.state !== "failed" && op.state !== "cancelled") {
+			leftHashes[op.effect.file] = op.effect.after;
+		}
+		for (const g of op.generatedChanged ?? []) generatedChanged.push(g);
+		for (const o of op.operative ?? []) operative.push(o);
+		for (const oc of op.operativeChanged ?? []) operativeChanged.push(oc);
+		if (op.unattributedCount && op.unattributedCount > 0) unattributedCount += op.unattributedCount;
+
+		const reconciled = baseFacts.reconciledUpToSeq > 0 && seq <= baseFacts.reconciledUpToSeq;
+		if (reconciled) continue;
+
+		if (op.endUnconfirmed === true) unconfirmedStop = true;
+		if (op.filesUncertain === true) filesUncertain = true;
+		if (op.evidenceState === "no_evidence" || op.blocksVerification === true) {
+			incomplete = true;
+			if (op.captureReasons?.length) captureReasons.push(...op.captureReasons);
+			if (op.evidenceReasons?.length) reasonDetails.push(...op.evidenceReasons);
+		}
+		if (op.sensitiveChanged && op.sensitiveChanged > 0) sensitiveChanged += op.sensitiveChanged;
+		if (op.gitProtectedChanged?.length) gitProtectedChanged.push(...op.gitProtectedChanged);
+		if (op.nestedReposChanged?.length) nestedReposChanged.push(...op.nestedReposChanged);
+		if (op.ignoreRulesChanged === true) ignoreRulesChanged = true;
+		if (files.length === 0 && op.files === undefined && op.writes === true && (op.kind === "agent" || (op.state !== "failed" && op.state !== "cancelled"))) {
+			filesUncertain = true;
+		}
+	}
+
+	// Audits from task events (reading legacy `verified` events strictly as audit facts).
+	const auditEvents = events.filter((e) => e.type === "audit" || e.type === "verified");
+	const problemEvents = auditEvents.filter((e) => e.data.problems === true);
+	const audits: VerificationAuditInput[] = [];
+	let unresolvedDefects = 0;
+	let lastProblemAtMs = Number.NEGATIVE_INFINITY;
+
+	for (const pe of problemEvents) {
+		const ms = Date.parse(pe.at);
+		if (Number.isFinite(ms)) lastProblemAtMs = Math.max(lastProblemAtMs, ms);
+		unresolvedDefects += 1;
+	}
+
+	for (const ev of auditEvents) {
+		if (ev.data.problems === true) continue;
+		const runId = typeof ev.data.runId === "string" ? ev.data.runId : `event-${ev.seq}`;
+		const files = Array.isArray(ev.data.files) ? ev.data.files.filter((f): f is string => typeof f === "string") : [];
+		const hashes = (ev.data.hashes && typeof ev.data.hashes === "object" ? ev.data.hashes : undefined) as Readonly<Record<string, string>> | undefined;
+		const coverage = (ev.data.auditCoverage === "full" || ev.data.auditCoverage === "partial" || ev.data.auditCoverage === "none")
+			? ev.data.auditCoverage
+			: (ev.type === "verified" && files.length > 0 ? "full" : "none");
+		const isClean = ev.type === "verified" || ev.data.clean === true || (ev.data.problems !== true && coverage === "full" && files.length > 0);
+		if (!isClean) continue;
+		// Find files doubted by a later problem audit on the same hash.
+		const doubtedFiles: string[] = [];
+		for (const f of files) {
+			const fk = normVerificationFile(f);
+			const fHash = hashes?.[f] ?? (hashes ? Object.entries(hashes).find(([p]) => normVerificationFile(p) === fk)?.[1] : undefined);
+			if (!fHash) continue;
+			const doubted = problemEvents.some((pe) => {
+				if (pe.seq <= ev.seq) return false;
+				const ph = (pe.data.hashes && typeof pe.data.hashes === "object" ? pe.data.hashes : {}) as Record<string, unknown>;
+				return Object.entries(ph).some(([p, h]) => normVerificationFile(p) === fk && h === fHash);
+			});
+			if (doubted) doubtedFiles.push(f);
+		}
+		const ownEvidenceComplete =
+			typeof ev.data.ownEvidenceComplete === "boolean"
+				? ev.data.ownEvidenceComplete
+				: typeof ev.data.treeDigest === "string" && ev.data.treeDigest.length > 0;
+		const treeUnchangedDuring =
+			typeof ev.data.treeUnchangedDuring === "boolean"
+				? ev.data.treeUnchangedDuring
+				: !(Array.isArray(ev.data.postAuditDrift) && ev.data.postAuditDrift.length > 0);
+		const noWritersDuring =
+			typeof ev.data.noWritersDuring === "boolean"
+				? ev.data.noWritersDuring
+				: !(Array.isArray(ev.data.openWriters) && ev.data.openWriters.length > 0);
+		audits.push({
+			runId,
+			atMs: Date.parse(ev.at) || 0,
+			clean: true,
+			conclusive: true,
+			coverage,
+			files,
+			...(hashes ? { hashes } : {}),
+			...(typeof ev.data.treeDigest === "string" ? { treeDigest: ev.data.treeDigest } : {}),
+			...(typeof ev.data.pathsDigest === "string" ? { pathsDigest: ev.data.pathsDigest } : {}),
+			ownEvidenceComplete,
+			treeUnchangedDuring,
+			noWritersDuring,
+			...(doubtedFiles.length > 0 ? { doubtedFiles } : {}),
+			...(params.project ? { project: params.project } : {}),
+		});
+	}
+
+	// Tests from task events.
+	const tests: VerificationTestInput[] = [];
+	for (const ev of events) {
+		if (ev.type !== "test") continue;
+		const result = ev.data.result as TaskTestResult | undefined;
+		if (!result || typeof result.ok !== "boolean" || !isTestName(result.name)) continue;
+		const scope = parseVerificationScope(Array.isArray(result.files) && result.files.length > 0 ? result.files : result.scope, result.name);
+		tests.push({
+			name: result.name,
+			atMs: Date.parse(result.at || ev.at) || 0,
+			ok: result.ok,
+			scope,
+			...(result.revision ? { revision: result.revision } : {}),
+			...(result.treeDigest ? { treeDigest: result.treeDigest } : {}),
+			...(result.pathsDigest ? { pathsDigest: result.pathsDigest } : {}),
+			...(result.evidenceComplete !== undefined ? { ownEvidenceComplete: result.evidenceComplete && result.blocksVerification !== true } : {}),
+			...(result.treeUnchangedDuring !== undefined ? { treeUnchangedDuring: result.treeUnchangedDuring } : {}),
+			...(result.noWritersDuring !== undefined ? { noWritersDuring: result.noWritersDuring } : {}),
+			...(params.project ? { project: params.project } : {}),
+		});
+	}
+
+	// Own open writers of this task (merged into observation).
+	const ownOpenWriters = openWriters(allOps.map((x) => x.op)).map((op) => `${taskId}:${op.slot || op.label || op.id}`);
+	const mergedObservation: VerificationObservationInput = {
+		...observation,
+		openWritersBefore: [...new Set([...ownOpenWriters, ...(observation.openWritersBefore ?? [])])],
+	};
+
+	const baselineInput: VerificationBaselineInput | undefined =
+		params.requireBaseline !== false && (hasNewEvidence || baseFacts.anchor !== null)
+			? baseFacts.anchor
+				? {
+						present: true,
+						treeDigest: baseFacts.anchor.baseline.treeDigest,
+						seq: baseFacts.initialBaseline?.seq ?? baseFacts.anchor.seq,
+						...(baseFacts.initialBaseline?.takenAtMs !== undefined
+							? { takenAtMs: baseFacts.initialBaseline.takenAtMs }
+							: baseFacts.anchor.takenAtMs !== undefined
+								? { takenAtMs: baseFacts.anchor.takenAtMs }
+								: {}),
+						...(baseFacts.firstWriteSeq !== undefined ? { firstWriteSeq: baseFacts.firstWriteSeq } : {}),
+						...(baseFacts.firstWriteAtMs !== undefined ? { firstWriteAtMs: baseFacts.firstWriteAtMs } : {}),
+						codeHashes: baseFacts.anchor.baseline.codeHashes,
+					}
+				: { present: false }
+			: undefined;
+
+	const input: VerificationInput = {
+		subject: {
+			kind: "task",
+			id: taskId,
+			...(params.project ? { project: params.project } : {}),
+			wrote,
+			legacy: !hasNewEvidence,
+			fixedAfterProblems: lastProblemAtMs > Number.NEGATIVE_INFINITY && lastWriteAtMs > lastProblemAtMs,
+		},
+		...(baselineInput ? { baseline: baselineInput } : {}),
+		changes: {
+			files: [...changedMap.values()],
+			known: true,
+			...(Object.keys(leftHashes).length > 0 ? { leftHashes } : {}),
+			...(laterChanges.length > 0 ? { laterChanges } : {}),
+			allowUnrecordedLeftForTests: true,
+			allowUnrecordedLeftForAudits: true,
+		},
+		inventory: {
+			incomplete,
+			...(captureReasons.length > 0 ? { captureReasons } : {}),
+			...(reasonDetails.length > 0 ? { reasonDetails } : {}),
+			sensitiveChanged,
+			gitProtectedChanged,
+			nestedReposChanged,
+			ignoreRulesChanged,
+			unconfirmedStop,
+			filesUncertain,
+			historyIncomplete: params.historyIncomplete === true,
+			generatedChanged,
+			operative,
+			operativeChanged,
+			unattributedCount,
+		},
+		audits,
+		tests,
+		defects: {
+			count: unresolvedDefects,
+			corrected: false,
+			...(lastProblemAtMs > Number.NEGATIVE_INFINITY ? { lastProblemAtMs } : {}),
+		},
+		observation: mergedObservation,
+	};
+
+	return decideVerification(input);
 }
 
 function applyEvent(base: TaskCheckpoint | null, event: TaskEvent, workingDir: string): TaskCheckpoint | null {
@@ -2328,9 +2633,7 @@ function applyEvent(base: TaskCheckpoint | null, event: TaskEvent, workingDir: s
 		}, items);
 	}
 	if (!base) return null;
-	const eventOp = event.type === "op_update" ? (event.data.op as TaskOperation | undefined) : undefined;
-	const operations = eventOp?.id ? [...base.operations.filter((one) => one.id !== eventOp.id), eventOp] : base.operations;
-	const next: TaskCheckpoint = { ...base, ...evidenceAfter(base, event, operations), updatedAt: event.at, lastEventSeq: Math.max(base.lastEventSeq, event.seq) };
+	const next: TaskCheckpoint = { ...base, ...factsAfter(base, event), updatedAt: event.at, lastEventSeq: Math.max(base.lastEventSeq, event.seq) };
 	const origin = `event:${event.seq}`;
 	const saying = (text: string, change: Partial<TaskCheckpoint>): TaskCheckpoint =>
 		text ? withConstraints({ ...next, ...change }, applyConstraintText(constraintItemsOf(next), text, origin, event.seq)) : next;
@@ -2586,6 +2889,8 @@ export interface PodaTaskStore {
 			readonly alternativePaidOptions?: readonly string[];
 			/** The message sent with the packet, already recorded: it is not repeated inside. */
 			readonly currentText?: string;
+			/** Optional authoritative disk observation for `decideVerification` (defaults to quick check from `currentFingerprint`). */
+			readonly observation?: VerificationObservationInput;
 		},
 	): RecoveryPacket | null;
 	lastFormatError(): string | null;
@@ -2597,6 +2902,132 @@ export interface PodaTaskStore {
 	continuationInfo(taskId: string): TaskContinuationInfo;
 	/** Explicit user choice: new linked task from what is readable, never moving or overwriting the originals. */
 	continueTask(taskId: string): TaskContinuationResult;
+}
+
+export interface ProjectOpenWriterInfo {
+	readonly taskId: string;
+	readonly op: TaskOperation;
+	readonly label: string;
+}
+
+export interface ProjectOpenWritersStatus {
+	readonly writers: readonly TaskOperation[];
+	readonly writerDetails: readonly ProjectOpenWriterInfo[];
+	readonly writerNames: readonly string[];
+	readonly unknown: boolean;
+	readonly detail?: string;
+}
+
+/**
+ * Inspects open writers across ALL tasks (and other PODA instances) sharing this project on disk (#872 B8).
+ * Releases an abandoned writer from ANY task ONLY when process death is proven (PID + start time via `writerClosure`).
+ * Always identifies WHO is blocking (`taskId:slot`). If the store cannot be read reliably, returns `unknown: true`.
+ */
+export function projectOpenWriters(
+	workingDir: string,
+	store?: PodaTaskStore | null,
+	opts: PodaTaskStoreOptions & { readonly probe?: ReconcileProbe } = {},
+): ProjectOpenWritersStatus {
+	try {
+		const reader: PodaTaskStore | null = store
+			? store
+			: existsSync(podaTaskStoreDir(workingDir, opts.root))
+				? filePodaTaskStore(workingDir, opts)
+				: null;
+		if (!reader || !reader.enabled) {
+			return { writers: [], writerDetails: [], writerNames: [], unknown: false };
+		}
+		const tasks = reader.listTasks();
+		const fail = reader.lastReadFailure();
+		if (fail) return { writers: [], writerDetails: [], writerNames: [], unknown: true, detail: fail };
+
+		const probe = probeWith(opts.probe);
+		const seen = new Map<string, ProjectOpenWriterInfo>();
+		for (const task of tasks) {
+			for (const op of openWriters(task.operations)) {
+				// B8: Release abandoned writer ONLY on proven process death (PID + start time).
+				const closure = writerClosure(op, probe);
+				if (closure) {
+					const closed = reader.appendEvent(task.id, "op_update", { op: closedWriterOp(op, closure) });
+					if (closed.ok || closed.logged) continue;
+				}
+				const who = op.slot || op.label || op.id;
+				const label = `${task.id}:${who}${op.runId ? ` (${op.runId})` : ""}`;
+				seen.set(`${task.id}:${op.id}`, { taskId: task.id, op, label });
+			}
+		}
+		const writerDetails = [...seen.values()];
+		return {
+			writers: writerDetails.map((d) => d.op),
+			writerDetails,
+			writerNames: writerDetails.map((d) => d.label),
+			unknown: false,
+		};
+	} catch (err) {
+		return {
+			writers: [],
+			writerDetails: [],
+			writerNames: [],
+			unknown: true,
+			detail: err instanceof Error ? err.message : String(err),
+		};
+	}
+}
+
+/**
+ * B9: Detects writers across all tasks in the project that opened and closed WITHIN `[startMs, endMs]`,
+ * even if they are no longer open before or after the snapshot. Unreadable store returns `unknown: true`.
+ */
+export function writersOpenedInWindow(
+	workingDir: string,
+	startMs: number,
+	endMs: number,
+	store?: PodaTaskStore | null,
+	opts: PodaTaskStoreOptions = {},
+): { readonly writers: readonly string[]; readonly unknown: boolean; readonly detail?: string } {
+	try {
+		const reader: PodaTaskStore | null = store
+			? store
+			: existsSync(podaTaskStoreDir(workingDir, opts.root))
+				? filePodaTaskStore(workingDir, opts)
+				: null;
+		if (!reader || !reader.enabled) return { writers: [], unknown: false };
+		const tasks = reader.listTasks();
+		const fail = reader.lastReadFailure();
+		if (fail) return { writers: [], unknown: true, detail: fail };
+
+		const found = new Set<string>();
+		for (const task of tasks) {
+			const events = reader.readEvents(task.id);
+			for (const event of events) {
+				if (event.type !== "op_update") continue;
+				const op = event.data.op as TaskOperation | undefined;
+				if (!op) continue;
+				const isWriter = op.writes === true || op.kind === "edit" || op.kind === "undo";
+				if (!isWriter || op.outcome === "rejected" || op.state === "not_started" || op.state === "pending_approval") continue;
+				const evMs = Date.parse(event.at);
+				const opStartMs = Date.parse(op.startedAt);
+				const opEndMs = Date.parse(op.updatedAt);
+				const overlapsEvent = Number.isFinite(evMs) && evMs >= startMs && evMs <= endMs;
+				const overlapsSpan =
+					Number.isFinite(opStartMs) &&
+					Number.isFinite(opEndMs) &&
+					opStartMs <= endMs &&
+					opEndMs >= startMs;
+				if (overlapsEvent || overlapsSpan) {
+					const who = op.slot || op.label || op.id;
+					found.add(`${task.id}:${who}${op.runId ? ` (${op.runId})` : ""}`);
+				}
+			}
+		}
+		return { writers: [...found], unknown: false };
+	} catch (err) {
+		return {
+			writers: [],
+			unknown: true,
+			detail: err instanceof Error ? err.message : String(err),
+		};
+	}
 }
 
 /** Not a possible id: it asks for every task. */
@@ -3675,18 +4106,30 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 			}
 			const inspectedSummary = inspectLog(taskId, task.lastEventSeq);
 			const historyWarnings = formatDamageLines(inspectedSummary.log, inspectedSummary.missing, inspectedSummary.hasTaskStart);
-			const proved = evidenceNow(task, inspectedSummary);
+			const summaryWriters = projectOpenWriters(workingDir, api);
+			const summaryVerdict = evaluateTaskVerification({
+				taskId: task.id,
+				events: inspectedSummary.log.events,
+				historyIncomplete: inspectedSummary.incomplete,
+				observation: {
+					kind: "none",
+					...(summaryWriters.writerNames.length > 0 ? { openWritersBefore: summaryWriters.writerNames } : {}),
+					...(summaryWriters.unknown ? { openWritersUnknown: true, ...(summaryWriters.detail ? { openWritersDetail: summaryWriters.detail } : {}) } : {}),
+				},
+			});
 			return JSON.stringify(
 				{
 					id: task.id,
 					state: task.state,
-					evidence: proved.evidence,
+					evidence: summaryVerdict.state,
+					verdictLabel: summaryVerdict.label,
+					verdictReasons: summaryVerdict.reasons,
 					currentGoal: task.currentGoal,
 					latestInstruction: task.instructions.at(-1),
 					...(task.state === "interrupted" ? { activity: interruptedActivity(inspectedSummary.log.events) } : {}),
 					constraints: task.constraints,
 					corrections: task.corrections,
-					lastVerifiedState: proved.lastVerifiedState,
+					lastVerifiedState: summaryVerdict.label,
 					nextAction: task.nextAction,
 					files: task.files.length,
 					tests: task.tests.length,
@@ -3717,7 +4160,24 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 			if (closedAny) stored = effectiveTask(readStoreFile(taskId).tasks.find((t) => t.id === taskId) ?? null, extractCriticalConstraints);
 			if (!stored) return null;
 			const inspected = inspectLog(taskId, stored.lastEventSeq);
-			const task: TaskCheckpoint = { ...stored, ...evidenceNow(stored, inspected) };
+			const packetWriters = projectOpenWriters(workingDir, api, { probe });
+			const packetObservation: VerificationObservationInput = packetOpts.observation ?? {
+				kind: Object.keys(packetOpts.currentFingerprint.fileHashes).length > 0 ? "quick" : "none",
+				currentHashes: packetOpts.currentFingerprint.fileHashes,
+				...(packetWriters.writerNames.length > 0 ? { openWritersBefore: packetWriters.writerNames } : {}),
+				...(packetWriters.unknown ? { openWritersUnknown: true, ...(packetWriters.detail ? { openWritersDetail: packetWriters.detail } : {}) } : {}),
+			};
+			const verdict = evaluateTaskVerification({
+				taskId: stored.id,
+				events: inspected.log.events,
+				historyIncomplete: inspected.incomplete,
+				observation: packetObservation,
+			});
+			const task: TaskCheckpoint = {
+				...stored,
+				evidence: verdict.state === "verified" ? "verified" : verdict.state === "failed" ? "failed_checks" : stored.evidence === "verified" ? "none" : stored.evidence,
+				lastVerifiedState: verdict.label,
+			};
 			const compat = checkTaskCompatibility(task, packetOpts.currentFingerprint, {
 				quotaExhausted: packetOpts.quotaExhausted,
 				alternativePaidOptions: packetOpts.alternativePaidOptions,
@@ -3887,7 +4347,7 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 					...(task.parentTaskId ? [`Parent task: ${task.parentTaskId} (explicit subtask; applicable parent constraints inherited)`] : []),
 					`Goal: ${goal}, as the later messages leave it.`,
 					...(activity ? [activity] : []),
-					`State: ${task.state} · Verified evidence: ${task.evidence}${task.lastVerifiedState ? ` (${caps ? clip(task.lastVerifiedState, 200) : task.lastVerifiedState})` : ""}`,
+					`State: ${task.state} · Verification: ${verdict.state} (${caps ? clip(verdict.label, 200) : verdict.label})${verdict.scope.note && !verdict.label.includes(verdict.scope.note) ? ` · scope: ${caps ? clip(verdict.scope.note, 200) : verdict.scope.note}` : ""}${verdict.staleFiles.length ? ` · stale: ${verdict.staleFiles.join(", ")}` : ""}`,
 					`Orchestrators of this task, in order: ${route.length > 12 ? [...route.slice(0, 2), `(${route.length - 10} more)`, ...route.slice(-8)].join(" → ") : route.join(" → ")}`,
 					...(activeAuths.length ? [`Authorizations: ${some(activeAuths.map((a) => `${a.id}:${a.scope}`), "; ", 800)}`] : []),
 					...(revokedAuths.length ? [`REVOKED authorizations (DO NOT use): ${some(revokedAuths.map((a) => `${a.id}:${a.scope}${a.temporary ? " (restricted until explicitly cleared)" : ""}`), "; ", 1_000, "revoked authorizations")}`] : []),
@@ -4000,9 +4460,9 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 			const omittedBriefChars = known.has(1) ? fullBrief.length : sent?.seq === 1 || briefPiece?.sameAs === 0 ? 0 : briefPiece ? briefPiece.missing : fullBrief.length;
 			const visibleToUser: string[] = [
 				`PODA · Tarea ${task.state === "interrupted" ? "interrumpida" : task.state}: ${task.title}`,
-				`${task.id} · ${task.orchestrator ? `${task.orchestrator.cli} · ${task.orchestrator.model}` : "CLI desconocida"} · evidencia: ${task.evidence}`,
-				...(task.lastVerifiedState ? [`${task.evidence === "verified" ? "✓ Último estado comprobado" : "○ Última comprobación"}: ${task.lastVerifiedState}`] : ["○ Sin verificación automática registrada"]),
-				...(verifiedTests.length > 0 ? [`${task.evidence === "verified" ? "✓ Pruebas pasadas" : "○ Pruebas que pasaron antes"}: ${verifiedTests.map((t) => t.name).slice(-4).join(", ")}`] : []),
+				`${task.id} · ${task.orchestrator ? `${task.orchestrator.cli} · ${task.orchestrator.model}` : "CLI desconocida"} · verificación: ${verdict.state} (${verdict.label})`,
+				`${verdict.state === "verified" ? "✓ Estado verificado" : "○ Verificación"}: ${verdict.label}${verdict.staleFiles.length ? ` · caducados: ${verdict.staleFiles.join(", ")}` : ""}`,
+				...(verifiedTests.length > 0 ? [`${verdict.state === "verified" ? "✓ Pruebas pasadas" : "○ Pruebas que pasaron antes"}: ${verifiedTests.map((t) => t.name).slice(-4).join(", ")}`] : []),
 				...(failedTests.length > 0 ? [`! Pruebas fallidas: ${failedTests.map((t) => t.name).slice(-4).join(", ")}`] : []),
 				...(activeConstraints.length > 0 ? [`Restricciones vigentes: ${activeConstraints.length}`] : []),
 				...(activeConstraints.filter((c) => c.unclear).map((c) => `! Sigue vigente [${c.id}] ${c.text}. Para retirarla: "Revoca la restricción: ${c.id}"`)),
@@ -4037,6 +4497,7 @@ export function filePodaTaskStore(workingDir: string, options: PodaTaskStoreOpti
 				completeness,
 				compatibility: compat,
 				reconciledOps,
+				verdict,
 			};
 		},
 		continuationInfo: (taskId) => {

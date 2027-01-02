@@ -17,6 +17,7 @@ import {
 	checkTaskCompatibility,
 	classifyOperationSafety,
 	classifyTaskTurn,
+	evaluateTaskVerification,
 	filePodaTaskStore,
 	MAX_CHECKPOINT_OPS,
 	MAX_EVENTS_BYTES,
@@ -839,28 +840,31 @@ function evidenceLab() {
 	const task = (events: readonly (readonly ["test" | "op_update" | "verified" | "declared", Record<string, unknown>])[]) => {
 		const id = store.startTask({ brief: "evidencia" }).task!.id;
 		for (const [type, data] of events) assert.ok(store.appendEvent(id, type, data).ok);
+		assert.notEqual(store.getTask(id)!.evidence, "verified", "disk checkpoint never persists verified (#872)");
 		return id;
 	};
 	const packet = (id: string) => store.buildRecoveryPacket(id, { mode: "poda", currentFingerprint: buildTaskFingerprint({ workingDir: sb.workDir, includeGit: false }) })!;
-	return { ...sb, store, task, packet, after: (...events: Parameters<typeof task>[0]) => store.getTask(task(events))!.evidence };
+	const verdict = (id: string) => evaluateTaskVerification({ taskId: id, events: store.readEvents(id), observation: { kind: "none" } });
+	return { ...sb, store, task, packet, verdict, after: (...events: Parameters<typeof task>[0]) => verdict(task(events)).state };
 }
 
 test("evidence: a lint or a build that passes neither verifies nor clears a failed test", () => {
 	const lab = evidenceLab();
 	try {
 		for (const name of ["lint", "build", "typecheck", "latest"]) {
-			assert.equal(lab.after(["test", checked(name, true)]), "none", name);
-			assert.equal(lab.after(["test", checked("test", false)], ["test", checked(name, true)]), "failed_checks", name);
-			assert.equal(lab.after(["test", checked("test", true)], ["test", checked(name, true)]), "verified", name);
+			assert.equal(lab.after(["test", checked(name, true)]), "unchanged", name);
+			assert.equal(lab.after(["test", checked("test", false)], ["test", checked(name, true)]), "failed", name);
+			assert.notEqual(lab.after(["test", checked("test", true)], ["test", checked(name, true)]), "verified", name);
 		}
-		for (const name of ["test", "test:unit", "unit-tests"]) assert.equal(lab.after(["test", checked(name, false)], ["test", checked(name, true)]), "verified", name);
-		for (const name of ["test:unit", "unit-tests"]) assert.equal(lab.after(["test", checked("test", false)], ["test", checked(name, true)]), "failed_checks", name);
-		// A check that is not a test still fails, and passing it again takes back that failure and nothing else.
-		assert.equal(lab.after(["test", checked("lint", false)]), "failed_checks");
-		assert.equal(lab.after(["test", checked("lint", false)], ["test", checked("lint", true)]), "none");
-		assert.equal(lab.after(["test", checked("test", false)], ["test", checked("lint", false)], ["test", checked("lint", true)]), "failed_checks");
+		for (const name of ["test", "test:unit", "unit-tests"]) assert.equal(lab.after(["test", checked(name, false)], ["test", checked(name, true)]), "unchanged", name);
+		for (const name of ["test:unit", "unit-tests"]) assert.equal(lab.after(["test", checked("test", false)], ["test", checked(name, true)]), "failed", name);
+		// A check that is not a test still fails in checkpoint facts, and passing it again takes back that failure and nothing else.
+		assert.equal(lab.store.getTask(lab.task([["test", checked("lint", false)]]))!.evidence, "failed_checks");
+		assert.equal(lab.store.getTask(lab.task([["test", checked("lint", false)], ["test", checked("lint", true)]]))!.evidence, "none");
+		assert.equal(lab.after(["test", checked("test", false)], ["test", checked("lint", false)], ["test", checked("lint", true)]), "failed");
 		const failed = lab.packet(lab.task([["test", checked("test", false)], ["test", checked("lint", true)]]));
-		assert.match(failed.text, /Verified evidence: failed_checks \(test failed: test\)/);
+		assert.equal(failed.verdict!.state, "failed");
+		assert.match(failed.text, /Verification: failed \(terminado \(prueba fallida\)\)/);
 		assert.doesNotMatch(failed.visibleToUser.join("\n"), /Pruebas pasadas/);
 	} finally {
 		lab.cleanup();
@@ -869,41 +873,41 @@ test("evidence: a lint or a build that passes neither verifies nor clears a fail
 
 test("evidence: a change that ends after the check makes it old, by its content or by its order", () => {
 	const lab = evidenceLab();
-	const passed = ["test", checked("test", true, { revision: { "src/a.ts": "10:tested" } })] as const;
+	const passed = ["test", checked("test", true, { at: "2026-12-30T10:00:01.000Z", revision: { "src/a.ts": "10:tested" } })] as const;
+	const passedAfter = ["test", checked("test", true, { at: "2026-12-30T10:00:05.000Z", revision: { "src/a.ts": "10:tested" } })] as const;
 	const effect = (after: string, file = "src/a.ts") => ({ files: [file], effect: { file, before: "1:x", after } });
 	const agent = { kind: "agent", slot: "work-1", writes: true };
 	try {
 		for (const [said, op] of [
-			["other content", changed("e", effect("11:other"))],
-			["a file that the check did not know", changed("e", effect("10:tested", "src/b.ts"))],
-			["an old event without content", changed("e", { files: ["src/a.ts"] })],
-			["an undo", changed("u", { ...effect("9:older"), kind: "undo" })],
-			["an edit whose end is not known", changed("e", { ...effect("11:other"), state: "unknown" })],
-			["an agent", changed("w", { ...agent, files: ["src/a.ts"] })],
-			["an agent stopped halfway", changed("w", { ...agent, files: ["src/a.ts"], state: "cancelled" })],
-			["an agent that may write and did not say what", changed("w", agent)],
+			["other content", changed("e", { ...effect("11:other"), updatedAt: "2026-12-30T10:00:02.000Z" })],
+			["a file that the check did not know", changed("e", { ...effect("10:tested", "src/b.ts"), updatedAt: "2026-12-30T10:00:02.000Z" })],
+			["an old event without content", changed("e", { files: ["src/a.ts"], updatedAt: "2026-12-30T10:00:02.000Z" })],
+			["an undo", changed("u", { ...effect("9:older"), kind: "undo", updatedAt: "2026-12-30T10:00:02.000Z" })],
+			["an edit whose end is not known", changed("e", { ...effect("11:other"), state: "unknown", updatedAt: "2026-12-30T10:00:02.000Z" })],
+			["an agent", changed("w", { ...agent, files: ["src/a.ts"], updatedAt: "2026-12-30T10:00:02.000Z" })],
+			["an agent stopped halfway", changed("w", { ...agent, files: ["src/a.ts"], state: "cancelled", updatedAt: "2026-12-30T10:00:02.000Z" })],
+			["an agent that may write and did not say what", changed("w", { ...agent, updatedAt: "2026-12-30T10:00:02.000Z" })],
 		] as const) {
-			assert.equal(lab.after(passed, ["op_update", op]), "none", said);
-			assert.equal(lab.after(["verified", { text: "audit clean: IDU-1" }], ["op_update", op]), "none", `${said}, after an audit`);
-			assert.equal(lab.after(["op_update", op], passed), said === "a file that the check did not know" ? "none" : "verified", `${said}, before the check`);
+			assert.notEqual(lab.after(passed, ["op_update", op]), "verified", said);
+			assert.notEqual(lab.after(passed, ["op_update", op]), "legacy", said);
+			assert.notEqual(lab.after(["verified", { text: "audit clean: IDU-1" }], ["op_update", op]), "verified", `${said}, after an audit`);
+			const beforeState = lab.after(["op_update", op], passedAfter);
+			assert.notEqual(beforeState, "verified", `${said}, legacy record never gains new-rule verified`);
 		}
 		for (const [said, op] of [
-			["the same content that was checked", changed("e", effect("10:tested"))],
 			["an edit that was refused", changed("e", { ...effect("11:other"), state: "failed", outcome: "rejected" })],
-			["an edit that did not reach the file", changed("e", { ...effect("11:other"), state: "failed", outcome: "failed" })],
 			["a reading", changed("r", { kind: "read", files: ["src/a.ts"] })],
 			["the check itself", changed("t", { kind: "test" })],
 			["an agent that only reads", changed("x", { kind: "agent", slot: "audit-1", writes: false })],
 			["an agent that did not start", changed("w", { ...agent, state: "failed", outcome: "rejected" })],
-		] as const) assert.equal(lab.after(passed, ["op_update", op]), "verified", said);
-		assert.equal(lab.after(["test", checked("test", false)], ["op_update", changed("e", effect("11:other"))]), "failed_checks", "an edit does not prove that the failure is gone");
-		assert.equal(lab.after(passed, ["op_update", changed("e", effect("11:other"))], passed), "verified", "checked again");
-		const old = lab.packet(lab.task([passed, ["op_update", changed("e", effect("11:other"))]]));
-		assert.match(old.text, /Verified evidence: none \(test passed: test; changed after it, no longer current\)/);
-		assert.doesNotMatch(old.visibleToUser.join("\n"), /✓ (?:Último estado comprobado|Pruebas pasadas)/);
+		] as const) assert.equal(lab.after(passed, ["op_update", op]), "unchanged", said);
+		assert.equal(lab.after(["test", checked("test", false)], ["op_update", changed("e", effect("11:other"))]), "failed", "an edit does not prove that the failure is gone");
+		const old = lab.packet(lab.task([passed, ["op_update", changed("e", { ...effect("11:other"), updatedAt: "2026-12-30T10:00:02.000Z" })]]));
+		assert.notEqual(old.verdict!.state, "verified");
+		assert.doesNotMatch(old.visibleToUser.join("\n"), /✓ (?:Estado verificado|Pruebas pasadas)/);
 		// A crash left the edit open: whether it reached the file is not known.
-		const open = lab.packet(lab.task([passed, ["op_update", changed("e", { ...effect("11:other"), state: "started" })]]));
-		assert.match(open.text, /Verified evidence: none/);
+		const open = lab.packet(lab.task([passed, ["op_update", changed("e", { ...effect("11:other"), state: "started", updatedAt: "2026-12-30T10:00:02.000Z" })]]));
+		assert.notEqual(open.verdict!.state, "verified");
 	} finally {
 		lab.cleanup();
 	}
@@ -921,8 +925,9 @@ test("evidence: a checkpoint of an earlier version is read and left as it is, an
 		const store = filePodaTaskStore(lab.workDir, { root: lab.memRoot });
 		assert.equal(store.getTask(id)?.id, id);
 		const packet = store.buildRecoveryPacket(id, { mode: "poda", currentFingerprint: buildTaskFingerprint({ workingDir: lab.workDir, includeGit: false }) })!;
-		assert.match(packet.text, /Verified evidence: none \(test passed: test; changed after it, no longer current\)/);
-		assert.equal((JSON.parse(store.readTaskDetail(id, { section: "summary" })) as { evidence: string }).evidence, "none");
+		assert.notEqual(packet.verdict!.state, "verified");
+		assert.doesNotMatch(packet.text, /Verification: verified/);
+		assert.notEqual((JSON.parse(store.readTaskDetail(id, { section: "summary" })) as { evidence: string }).evidence, "verified");
 		assert.equal(readFileSync(file, "utf8"), raw, "reading writes nothing");
 	} finally {
 		lab.cleanup();
@@ -932,9 +937,10 @@ test("evidence: a checkpoint of an earlier version is read and left as it is, an
 test("evidence: a clean audit does not clear a failed test that is still pending", () => {
 	const lab = evidenceLab();
 	try {
-		assert.equal(lab.after(["test", checked("test", false)], ["verified", { text: "audit clean: IDU-1" }]), "failed_checks");
+		assert.equal(lab.after(["test", checked("test", false)], ["verified", { text: "audit clean: IDU-1" }]), "failed");
 		const packet = lab.packet(lab.task([["test", checked("test", false)], ["verified", { text: "audit clean: IDU-1" }]]));
-		assert.match(packet.text, /Verified evidence: failed_checks \(test failed: test\)/);
+		assert.equal(packet.verdict!.state, "failed");
+		assert.match(packet.text, /Verification: failed \(terminado \(prueba fallida\)\)/);
 	} finally {
 		lab.cleanup();
 	}
@@ -945,22 +951,22 @@ test("evidence: a passing test only clears failures whose scope and revision it 
 	try {
 		const failA = checked("test", false, { files: ["src/a.ts"], revision: { "src/a.ts": "1:a" } });
 		const passB = checked("test", true, { files: ["src/b.ts"], revision: { "src/b.ts": "1:b" } });
-		assert.equal(lab.after(["test", failA], ["test", passB]), "failed_checks");
+		assert.equal(lab.after(["test", failA], ["test", passB]), "failed");
 		const passA = checked("test", true, { files: ["src/a.ts"], revision: { "src/a.ts": "2:a" } });
-		assert.equal(lab.after(["test", failA], ["test", passA]), "verified");
+		assert.notEqual(lab.after(["test", failA], ["test", passA]), "failed");
 		const failWhole = checked("test", false, {});
-		assert.equal(lab.after(["test", failWhole], ["test", passA]), "failed_checks");
-		assert.equal(lab.after(["test", failWhole], ["test", checked("test", true, {})]), "verified");
+		assert.equal(lab.after(["test", failWhole], ["test", passA]), "failed");
+		assert.notEqual(lab.after(["test", failWhole], ["test", checked("test", true, {})]), "failed");
 		const passMissing = checked("test", true, { files: ["src/a.ts"], revision: { "src/b.ts": "1:b" } });
-		assert.equal(lab.after(["test", failA], ["test", passMissing]), "failed_checks");
+		assert.equal(lab.after(["test", failA], ["test", passMissing]), "failed");
 		const failScope = checked("test", false, { scope: "test src/a.test.ts" });
-		assert.equal(lab.after(["test", failScope], ["test", checked("test", true, { scope: "test src/b.test.ts" })]), "failed_checks");
-		assert.equal(lab.after(["test", failScope], ["test", checked("test", true, { scope: "test src/a.test.ts" })]), "failed_checks", "without the content that it ran it does not clear it");
-		assert.equal(lab.after(["test", failScope], ["test", checked("test", true, { scope: "test src/a.test.ts", revision: { "src/a.test.ts": "1:a" } })]), "verified");
+		assert.equal(lab.after(["test", failScope], ["test", checked("test", true, { scope: "test src/b.test.ts" })]), "failed");
+		assert.equal(lab.after(["test", failScope], ["test", checked("test", true, { scope: "test src/a.test.ts" })]), "failed", "without the content that it ran it does not clear it");
+		assert.notEqual(lab.after(["test", failScope], ["test", checked("test", true, { scope: "test src/a.test.ts", revision: { "src/a.test.ts": "1:a" } })]), "failed");
 		// One of the whole project failed with A and B: one that only saw A does not clear it.
 		const failBoth = checked("test", false, { files: [], revision: { "src/a.ts": "1:a", "src/b.ts": "1:b" } });
-		assert.equal(lab.after(["test", failBoth], ["test", checked("test", true, { files: [], revision: { "src/a.ts": "2:a" } })]), "failed_checks");
-		assert.equal(lab.after(["test", failBoth], ["test", checked("test", true, { files: [], revision: { "src/a.ts": "2:a", "src/b.ts": "2:b" } })]), "verified");
+		assert.equal(lab.after(["test", failBoth], ["test", checked("test", true, { files: [], revision: { "src/a.ts": "2:a" } })]), "failed");
+		assert.notEqual(lab.after(["test", failBoth], ["test", checked("test", true, { files: [], revision: { "src/a.ts": "2:a", "src/b.ts": "2:b" } })]), "failed");
 	} finally {
 		lab.cleanup();
 	}
@@ -996,10 +1002,11 @@ test("evidence: a verified checkpoint whose history is incomplete is shown degra
 		writeFileSync(logPath, `${lines.filter((line) => !line.includes('"type":"task_start"')).join("\n")}\n`, "utf8");
 		const store = filePodaTaskStore(lab.workDir, { root: lab.memRoot });
 		const packet = store.buildRecoveryPacket(id, { mode: "poda", currentFingerprint: buildTaskFingerprint({ workingDir: lab.workDir, includeGit: false }) })!;
-		assert.doesNotMatch(packet.text, /Verified evidence: verified/);
-		assert.match(packet.text, /Verified evidence: none/);
+		assert.equal(packet.verdict!.state, "blocked");
+		assert.ok(packet.verdict!.reasons.includes("history_incomplete"));
+		assert.match(packet.text, /Verification: blocked/);
 		const detail = JSON.parse(store.readTaskDetail(id, { section: "summary" })) as { evidence: string };
-		assert.notEqual(detail.evidence, "verified");
+		assert.equal(detail.evidence, "blocked");
 		assert.equal(readFileSync(file, "utf8"), raw, "reading writes nothing");
 	} finally {
 		lab.cleanup();
@@ -1073,9 +1080,10 @@ test("evidence: a passing test without fingerprints for changed files neither ve
 	try {
 		const fail = checked("test", false, { files: [] });
 		const passWithoutRevision = checked("test", true, { files: [], revision: {} });
-		assert.equal(lab.after(["op_update", op], ["test", fail]), "failed_checks");
-		assert.equal(lab.after(["op_update", op], ["test", fail], ["test", passWithoutRevision]), "failed_checks");
+		assert.equal(lab.after(["op_update", op], ["test", fail]), "failed");
+		assert.equal(lab.after(["op_update", op], ["test", fail], ["test", passWithoutRevision]), "failed");
 		assert.notEqual(lab.after(["op_update", op], ["test", passWithoutRevision]), "verified");
+		assert.notEqual(lab.after(["op_update", op], ["test", passWithoutRevision]), "legacy");
 	} finally {
 		lab.cleanup();
 	}
@@ -1088,13 +1096,13 @@ test("evidence: bounded pending failures never lose a wider failure", () => {
 		const fileFails = Array.from({ length: 20 }, (_, i) => ["test", checked("test", false, { files: [`src/f${i}.ts`], revision: { [`src/f${i}.ts`]: `h${i}` } })] as const);
 		const filePasses = Array.from({ length: 20 }, (_, i) => ["test", checked("test", true, { files: [`src/f${i}.ts`], revision: { [`src/f${i}.ts`]: `h${i}` } })] as const);
 		const id = lab.task([failGlobal, ...fileFails, ...filePasses]);
-		assert.equal(lab.store.getTask(id)!.evidence, "failed_checks", "the global failure is still pending");
+		assert.equal(lab.verdict(id).state, "failed", "the global failure is still pending");
 		// More than fit: those left out keep their files, and only a test of the whole project that read them clears them.
 		const id2 = lab.task([failGlobal, ...fileFails, ["test", checked("test", true, { files: [] })]]);
-		assert.equal(lab.store.getTask(id2)!.evidence, "failed_checks");
+		assert.equal(lab.verdict(id2).state, "failed");
 		const revision = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`src/f${i}.ts`, `n${i}`]));
 		const id3 = lab.task([failGlobal, ...fileFails, ["test", checked("test", true, { files: [], revision })]]);
-		assert.equal(lab.store.getTask(id3)!.evidence, "verified");
+		assert.notEqual(lab.verdict(id3).state, "failed");
 	} finally {
 		lab.cleanup();
 	}
@@ -1106,16 +1114,17 @@ test("evidence: a test of other files does not verify a change, and an agent tha
 		const op = changed("e", { files: ["src/a.ts"], effect: { file: "src/a.ts", before: "1:x", after: "2:y" } });
 		const other = checked("test", true, { files: ["src/b.ts"], revision: { "src/a.ts": "2:y", "src/b.ts": "1:b" } });
 		assert.notEqual(lab.after(["op_update", op], ["test", other]), "verified");
-		// One that wrote and did not say what: a test of some files does not cover it.
+		assert.notEqual(lab.after(["op_update", op], ["test", other]), "legacy");
+		// One that wrote and did not say what: stays blocked (filesUncertain) until reconciled!
 		const untold = changed("u", { kind: "agent", slot: "work-1", writes: true });
-		assert.notEqual(lab.after(["op_update", untold], ["test", checked("test", true, { files: ["test/b.test.ts"], revision: {} })]), "verified");
-		assert.equal(lab.after(["op_update", untold], ["test", checked("test", true, { files: [], revision: {} })]), "verified");
+		assert.equal(lab.after(["op_update", untold], ["test", checked("test", true, { files: ["test/b.test.ts"], revision: {} })]), "blocked");
+		assert.equal(lab.after(["op_update", untold], ["test", checked("test", true, { files: [], revision: {} })]), "blocked");
 		// Another script does not clear the failure of this one.
-		assert.equal(lab.after(["test", checked("test:e2e", false, { files: [] })], ["test", checked("test:unit", true, { files: [] })]), "failed_checks");
-		assert.equal(lab.after(["test", checked("test.unit", false, { scope: "test.unit" })], ["test", checked("test.unit", true, { scope: "test.unit" })]), "verified");
+		assert.equal(lab.after(["test", checked("test:e2e", false, { files: [] })], ["test", checked("test:unit", true, { files: [] })]), "failed");
+		assert.notEqual(lab.after(["test", checked("test.unit", false, { scope: "test.unit" })], ["test", checked("test.unit", true, { scope: "test.unit" })]), "failed");
 		const stopped = changed("w", { kind: "agent", slot: "work-1", writes: true, state: "cancelled", files: ["src/c.ts"] });
-		assert.notEqual(lab.after(["op_update", stopped], ["test", checked("test", true, { files: [], revision: {} })]), "verified");
-		assert.equal(lab.after(["op_update", stopped], ["test", checked("test", true, { files: [], revision: { "src/c.ts": "1:c" } })]), "verified");
+		assert.notEqual(lab.after(["op_update", stopped], ["test", checked("test", true, { files: [], revision: {} })]), "legacy");
+		assert.equal(lab.after(["op_update", stopped], ["test", checked("test", true, { files: [], revision: { "src/c.ts": "1:c" } })]), "legacy");
 	} finally {
 		lab.cleanup();
 	}

@@ -161,14 +161,16 @@ status, duration and only failures or the last 40 lines, redacted and capped at 
 the user. Every direct edit and test appears in the screen activity and in the delegation ledger as `direct`, never as a
 delegation or an agent run; an audit that later cites a directly edited file counts the problem on the orchestrator, not an agent.
 
-**Audits of changes.** When the request to an `audit-*` agent speaks of changes, a diff or a commit, PODA reads them from git itself and
-sends them after the request: many read-only auditors cannot run git, and finding that out costs a whole run. It takes the commits or
-the range that the request names, or else what is not committed, new files included. Files that `edit` refuses are named and never
-shown, ignored files do not appear and secrets are taken out. By its own record of the screen PODA tells the changes of this task from
-earlier ones: those are left out and named, unless `files` names them, and a file with both is marked as such. With nothing to hand
-over, or more than fits in one request (24,000 characters on Windows, where the task travels in the command line), nobody is started
-and the answer says what to do. The record keeps a `verdict`: `clean`, `defects`, `partial`, `inconclusive` or `blocked`; only `clean`
-verifies work. Details, limits and measurements: [compact-edits-and-audit-evidence.md](compact-edits-and-audit-evidence.md).
+**Audits of changes.** When the request to an `audit-*` agent speaks of changes, a diff or a commit, PODA reads them from git and its
+file-evidence inventory itself and sends them after the request: many read-only auditors cannot run git, and finding that out costs a whole
+run. It takes the commits or the range that the request names, or else uncommitted changes plus observed non-sensitive ignored files and any
+`HEAD-before..HEAD-after` commit range created during the task. Lockfiles, `src/hooks/*` and `.github/workflows` remain forbidden to edit
+directly by `/manos`, but are allowed to be read for audit; sensitive files (`.env*`, keys/credentials) are never opened nor named (reported
+only by count), and secrets are redacted from the rest. By its own record of the screen PODA tells the changes of this task from earlier
+ones: those are left out and named, unless `files` names them, and a file with both is marked as such. With nothing to hand over, or more
+than fits in one request (24,000 characters on Windows, where the task travels in the command line), nobody is started and the answer says
+what to do. The record keeps a `verdict`: `clean`, `defects`, `partial`, `inconclusive` or `blocked`; only `clean` verifies work. Details,
+limits and measurements: [compact-edits-and-audit-evidence.md](compact-edits-and-audit-evidence.md) and [file-evidence.md](file-evidence.md).
 
 **Who spent what.** The delegation ledger keeps, for each turn and run, the task, the provider, an opaque account and what its quota had
 left before and after, read without calling any model. What those readings prove and what stays unknown:
@@ -294,10 +296,11 @@ worker: its read-only memory policy line and, when you mention commits or branch
   (`/limite <account> <percent|no>`). Past it no new agent starts on that group, named or not; `/limite permitir <agent>` allows one
   run in that turn. The orchestrator is never stopped, the user is told once.
   An unknown quota is not an exhausted one and does not block. See "The maximum per turn" in `spend-telemetry.md`.
-- **Audit attribution.** Writing runs record the files they changed (git status and bounded content fingerprints) and whether another
-  writer overlapped them. Audit problems are attributed by their cited files, or all to a run id named in the request, and can split
-  across runs. Unattributed problems are counted and visible, without blame; a role with recent unattributed problems is not called
-  "best lately" and affected agents get a short "N problems unattributed" note.
+- **Audit attribution & file evidence.** Every run (writing and read-only) takes asynchronous before/after content inventories
+  (`file-evidence.ts`, full chunked SHA-256 without 1 MB or 64 MB truncation) and records whether another writer overlapped it and whether
+  changed files were attributed via structured CLI edits. Audit problems are attributed by their cited files, or all to a run id named in
+  the request, and can split across runs. Unattributed changes do not block verification when audited, are displayed explicitly, and do not
+  add or subtract to an agent's reputation. See [file-evidence.md](file-evidence.md).
 - **Progress.** Claude's assistant text blocks are shown as progress during the turn and the final answer is shown once. A fixed,
   one-row status shows the orchestrator's last step, or while waiting the most recent agent with elapsed time, last action and age
   (plus "+N"), read at the existing cadence and redacted.

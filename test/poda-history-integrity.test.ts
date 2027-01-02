@@ -150,7 +150,7 @@ test("B: hashTaskContent matches hashTaskFiles for real, empty and missing files
 		const hashes = hashTaskFiles(sb.workDir, ["real.txt", "empty.txt", "missing.txt"]);
 		assert.equal(hashTaskContent(Buffer.from("contenido real\n", "utf8")), hashes["real.txt"]);
 		assert.equal(hashTaskContent(Buffer.alloc(0)), hashes["empty.txt"]);
-		assert.match(hashes["empty.txt"]!, /^0:[0-9a-f]{16}$/);
+		assert.match(hashes["empty.txt"]!, /^0:[0-9a-f]{64}$/);
 		assert.equal(hashTaskContent(null), "missing");
 		assert.equal(hashTaskFiles(sb.workDir, ["missing.txt"])["missing.txt"], "missing");
 	} finally {
