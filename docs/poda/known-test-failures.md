@@ -39,6 +39,14 @@ Suite completa (script `test` de `package.json`, línea 21; compila y usa `scrip
 corepack pnpm test
 ```
 
+El lanzador local corta a los 540 s (`scripts/run-tests-isolated.mjs`). Para lanzar la suite completa sin cambiar ese l�mite, se le pasa su opci�n de entorno solo al lanzador (no a las pruebas):
+
+```powershell
+$env:IDU_TEST_RUN_LIMIT_MS = "3600000"
+corepack pnpm test
+Remove-Item Env:IDU_TEST_RUN_LIMIT_MS
+```
+
 Un archivo solo (tests ya compilados en `dist/test`):
 
 ```powershell
@@ -114,3 +122,8 @@ qué se iba a borrar. Ahora corta por el medio y el destino siempre se ve; la pr
 - **`poda-canary-regressions` «opencode real…». Corregido el 2026-12-31, en la prueba.** Dejaba colgada la CI entera, en Windows y en Linux. Arranca el OpenCode instalado, y en la CI no hay ninguno: el error de arranque no lo escuchaba nadie, el servidor de la prueba seguía abierto y el archivo no terminaba nunca. Aquí no se veía porque OpenCode sí está. Ahora se omite, y dice por qué; si está y no arranca, falla.
 - **`poda-p07-5-recovery` «recovery after a broker dies at any step…». Corregido el 2026-12-31, en la prueba.** Falló una vez, en una suite entera, con «the broker did not start». La prueba buscaba un puerto libre y lo soltaba, y otro proceso podía cogerlo antes que el broker (`EADDRINUSE`). Con 14 a la vez pasó en 2 de 70. Otras seis pruebas del broker hacían lo mismo, y una lo tapaba con reintentos. Ahora el sistema da el puerto cuando el broker lo abre (`test/poda-broker-port.ts`), sin reintentos. El broker no cambia.
 - **Compilados huérfanos en `dist/test`.** El lanzador ejecuta solo pruebas con fuente en `test/` y dice cuántas deja fuera (4: `zz-incident-{a,b,c,d}.test.js`); no borra archivos.
+
+## Mejoras posteriores documentadas en #874
+
+- **D7 (dependencias planas en Docker en Windows):** optimizar o compartir de forma segura la materialización plana sin comprometer aislamiento ni propiedad queda como mejora posterior.
+- **Comprobaciones de una misma unidad en un contenedor:** ejecutar varias comprobaciones de la misma unidad de trabajo en un único contenedor (sin compartir estado entre unidades ni cachear entre cambios) queda como mejora posterior; actualmente cada comprobación usa un contenedor fresco y limpio.

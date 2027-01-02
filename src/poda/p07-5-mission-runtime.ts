@@ -21,7 +21,7 @@ import {
 	type ProviderCachePricing,
 	type RouteCandidate,
 } from "../routing-advisor.js";
-import { runDocker, type Docker } from "../lab.js";
+import { HOME_LABEL, LAB_LABEL, labHomeId, registerLabRun, releaseLabRun, runDocker, type Docker } from "../lab.js";
 import { PodaController } from "./controller.js";
 import {
 	createEmptyPodaCumulativeUsage,
@@ -81,9 +81,15 @@ import {
 	type PodaOperationalBroker,
 } from "./p07-5-operational-broker.js";
 import { PODA_DOCKER_CLOSE_TIMEOUT_MS, withPodaDockerDeadline } from "./p07-5-docker-close.js";
+import {
+	createPodaOwnedContainer,
+	removePodaOwnedContainer,
+	type PodaOwnedContainer,
+} from "./p07-5-docker-ownership.js";
 import { PodaSandboxPiExecutor, type PodaSandboxPiTurnEvidence } from "./p07-5-sandbox-pi-executor.js";
 import { PODA_BROKER_BASE_URL, PODA_BROKER_RELAY_ENV, writePodaBrokerRoute } from "./sandbox/broker-route.js";
-import { materializePodaPlainDependencyTree } from "./sandbox/dependency-tree.js";
+import { materializePodaPlainDependencyTree, removePodaPlainDependencyTree } from "./sandbox/dependency-tree.js";
+import { preparePodaDockerDependencies, type PodaDockerDependencyPreparation } from "./p07-5-docker-dependencies.js";
 import { podaMissionSandboxAvailable, runInPodaSandbox } from "./sandbox/windows-sandbox.js";
 import {
 	derivePodaNegativeProbePassed,
@@ -1035,12 +1041,17 @@ async function runRevocationProbe(options: {
 	const name = `poda-p07-5-revoke-probe-${randomUUID().slice(0, 6)}`;
 	const script =
 		"fetch('http://broker:8787/provider/v1/chat/completions',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+process.env.PODA_WORKER_TOKEN},body:JSON.stringify({model:'poda-fake-chat',messages:[],stream:false})}).then(r=>r.text().then(t=>console.log('PODA_REVOKE_PROBE:'+JSON.stringify({status:r.status,body:t.slice(0,120)})))).catch(e=>console.log('PODA_REVOKE_PROBE:'+JSON.stringify({error:String(e)})))";
+	let owned: PodaOwnedContainer | null = null;
 	try {
-		const created = await options.docker([
+		const createArgs = [
 			"create",
 			"--pull=never",
 			"--name",
 			name,
+			"--label",
+			`${LAB_LABEL}=${name}`,
+			"--label",
+			`${HOME_LABEL}=${labHomeId()}`,
 			"--user",
 			"1000:1000",
 			"--read-only",
@@ -1062,9 +1073,12 @@ async function runRevocationProbe(options: {
 			"node",
 			"-e",
 			script,
-		]);
-		if (created.code !== 0) return null;
-		const started = await options.docker(["start", "-a", name]);
+		];
+		const creation = await createPodaOwnedContainer(options.docker, { name, runId: name, createArgs });
+		owned = creation.container;
+		if (!creation.created) return null;
+		const createdId = owned!.id;
+		const started = await options.docker(["start", "-a", createdId]);
 		const line = started.out
 			.split(/\r?\n/)
 			.map((value) => value.trim())
@@ -1073,7 +1087,7 @@ async function runRevocationProbe(options: {
 		if (!line) return { probeStarted: false, output: started.out.slice(-200) };
 		return JSON.parse(line.slice("PODA_REVOKE_PROBE:".length)) as Record<string, unknown>;
 	} finally {
-		await options.docker(["rm", "-f", name]).catch(() => {});
+		if (owned) await removePodaOwnedContainer(options.docker, owned);
 	}
 }
 
@@ -1725,6 +1739,7 @@ export async function runPodaV01Mission(options: {
 	readonly docker?: Docker;
 	readonly nowFn?: () => string;
 	readonly abortSignal?: AbortSignal;
+	readonly closeTimeoutMs?: number;
 	/** Broker-only CommandCode credential. Never written into the worker. */
 	readonly brokerProviderCredential?: string;
 	/** Fresh CommandCode quota reader; required before every real-provider turn. */
@@ -2055,6 +2070,12 @@ export async function runPodaV01Mission(options: {
 	let memoryArm: string | null = null;
 	/** The sandbox's plain copy of the approved dependencies, beside the workspace; removed when the mission ends. */
 	let sandboxDependencies: string | null = null;
+	/** One plain dependency copy per mission for the container paths, keyed by the approved source. */
+	const dockerDependencyMounts = new Map<string, string>();
+	const dockerDependencyPreparations: PodaDockerDependencyPreparation[] = [];
+	/** Unique per Docker execution, not the mission id: two runs of one mission keep separate leases and labels. */
+	const executionId = `exec-${randomUUID().slice(0, 8)}`;
+	if (!sandboxed) registerLabRun(executionId);
 	const turnResults: PodaConversationTurn[] = [];
 	const turnEvidence: PodaPiTurnEvidence[] = [];
 	const turnRequestTelemetry: PodaRequestTelemetry[][] = [];
@@ -2093,7 +2114,6 @@ export async function runPodaV01Mission(options: {
 	let lastObservedCachedTokens: number | null = null;
 	let lastContextObservation = derivePodaContextUsageObservation({ latestUsage: null });
 	const sessionId = `poda-v01-${safeName(missionId)}-${randomUUID().slice(0, 8)}`;
-	const executionId = `exec-${randomUUID().slice(0, 8)}`;
 	const workerToken = randomUUID().replace(/-/g, "") + randomUUID().replace(/-/g, "");
 	let memoryRecorded = false;
 	let workerProposalCount = 0;
@@ -2219,33 +2239,44 @@ export async function runPodaV01Mission(options: {
 		}
 	};
 
-	/** Checks several units in one container and records their state. */
+	/** Checks each requested unit in its own fresh container (never batched, never cached) and records their state. */
 	const verifyWorkUnits = async (
 		indexes: readonly number[],
 	): Promise<readonly (readonly PodaWorkUnitPartialCriterionResult[])[]> => {
-		const checks = indexes.flatMap((index) => moduleChecksOf(spec.turns[index]));
-		if (checks.length > 0) workUnitCheckRuns += 1;
-		const moduleResults = new Map(
-			(
-				await runPodaWorkUnitModuleChecks({
-					checks,
-					signal: abortController.signal,
-					workspacePath: workspace,
-					dependencySourceDir: sandboxed
-						? sandboxDependencies ?? ""
-						: spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir ?? "",
-					evidenceDir: join(missionDir, "work-unit-checks"),
-					imageTag: spec.executor.imageTag,
-					docker,
-					isolation: isolationRuntime,
-				})
-			).map((result) => [result.checkId, result]),
-		);
+		const moduleResultsByIndex = new Map<number, ReadonlyMap<string, PodaWorkUnitModuleCheckResult>>();
+		for (const index of indexes) {
+			const checks = moduleChecksOf(spec.turns[index]);
+			if (checks.length === 0) {
+				moduleResultsByIndex.set(index, new Map());
+				continue;
+			}
+			workUnitCheckRuns += 1;
+			const fresh = await runPodaWorkUnitModuleChecks({
+				checks,
+				signal: abortController.signal,
+				workspacePath: workspace,
+				dependencySourceDir: sandboxed
+					? sandboxDependencies ?? ""
+					: (spec.executor.dependencySourceDir
+							? dockerDependencyMounts.get(spec.executor.dependencySourceDir) ?? spec.executor.dependencySourceDir
+							: undefined) ??
+						(spec.verification.dependencySourceDir
+							? dockerDependencyMounts.get(spec.verification.dependencySourceDir) ?? spec.verification.dependencySourceDir
+							: undefined) ??
+						"",
+				evidenceDir: join(missionDir, "work-unit-checks"),
+				imageTag: spec.executor.imageTag,
+				docker,
+				...(options.closeTimeoutMs !== undefined ? { closeTimeoutMs: options.closeTimeoutMs } : {}),
+				isolation: isolationRuntime,
+			});
+			moduleResultsByIndex.set(index, new Map(fresh.map((result) => [result.checkId, result])));
+		}
 		return indexes.map((index) => {
 			const results = evaluatePodaPartialCriteria({
 				criteria: spec.turns[index]?.partialCriteria,
 				workspacePath: workspace,
-				moduleResults,
+				moduleResults: moduleResultsByIndex.get(index) ?? new Map(),
 			});
 			const unit = workUnits[index]!;
 			const modules = results.flatMap((result) => result.moduleChecks ?? []);
@@ -2278,6 +2309,17 @@ export async function runPodaV01Mission(options: {
 		const dependencySource = spec.executor.dependencySourceDir ?? spec.verification.dependencySourceDir ?? null;
 		if (sandboxed && dependencySource) {
 			sandboxDependencies = materializePodaPlainDependencyTree(dependencySource, join(missionDir, "node_modules")).path;
+		}
+		if (!sandboxed) {
+			for (const source of [spec.executor.dependencySourceDir, spec.verification.dependencySourceDir]) {
+				if (!source || dockerDependencyMounts.has(source)) continue;
+				const prepared = preparePodaDockerDependencies(
+					source,
+					join(missionDir, `docker-deps-${dockerDependencyPreparations.length}`),
+				);
+				dockerDependencyPreparations.push(prepared);
+				dockerDependencyMounts.set(source, prepared.mountSource);
+			}
 		}
 		const baselineWorkspace = join(missionDir, "workspace-baseline");
 		cpSync(workspace, baselineWorkspace, { recursive: true });
@@ -2350,6 +2392,8 @@ export async function runPodaV01Mission(options: {
 				upstreamMode === "real_provider" ? options.brokerProviderCredential : undefined,
 			missionDir,
 			docker,
+			abortSignal: abortController.signal,
+			...(options.closeTimeoutMs !== undefined ? { closeTimeoutMs: options.closeTimeoutMs } : {}),
 			isolation: isolationRuntime,
 		});
 		await broker.start();
@@ -2424,6 +2468,7 @@ export async function runPodaV01Mission(options: {
 			onSessionEvent: (event) => emit("session", event),
 		}) : new PodaDockerPiExecutor({
 			missionId,
+			runId: executionId,
 			workspacePath: workspace,
 			missionDir,
 			brokerBaseUrl: "http://broker:8787/provider/v1",
@@ -2439,11 +2484,15 @@ export async function runPodaV01Mission(options: {
 			imageTag: spec.executor.imageTag,
 			memoryMount: memoryArm ? { source: memoryArm, target: "/memory" } : null,
 			dependencyMount: spec.executor.dependencySourceDir
-				? { source: spec.executor.dependencySourceDir, target: "/workspace/node_modules" }
+				? {
+						source: dockerDependencyMounts.get(spec.executor.dependencySourceDir) ?? spec.executor.dependencySourceDir,
+						target: "/workspace/node_modules",
+					}
 				: null,
 			maxWallClockMs: spec.executor.maxWallClockMs,
 			remainingNativeActivityEvents,
 			abortSignal: abortController.signal,
+			...(options.closeTimeoutMs !== undefined ? { closeTimeoutMs: options.closeTimeoutMs } : {}),
 			docker,
 			onToolEvent,
 			onSessionEvent: (event) => emit("session", event),
@@ -2468,7 +2517,9 @@ export async function runPodaV01Mission(options: {
 			candidateExecutor: spec.verification.candidateExecutor,
 			evaluator: spec.verification.evaluator,
 			protectedArtifacts: spec.verification.protectedArtifacts,
-			dependencySourceDir: spec.verification.dependencySourceDir,
+			dependencySourceDir: spec.verification.dependencySourceDir
+				? dockerDependencyMounts.get(spec.verification.dependencySourceDir) ?? spec.verification.dependencySourceDir
+				: spec.verification.dependencySourceDir,
 			docker,
 			isolation: isolationRuntime,
 			abortSignal: abortController.signal,
@@ -4614,11 +4665,28 @@ export async function runPodaV01Mission(options: {
 			await broker.stop().catch(() => null);
 		}
 		// The mission's result is already written: a copy Windows will not let go of yet does not change it.
+		if (!sandboxed) {
+			try {
+				await withPodaDockerDeadline(docker, options.closeTimeoutMs ?? PODA_DOCKER_CLOSE_TIMEOUT_MS, async (call) => {
+					const filter = ["--filter", `label=${LAB_LABEL}=${executionId}`, "--filter", `label=${HOME_LABEL}=${labHomeId()}`];
+					const [containers, networks] = await Promise.all([
+						call(["ps", "-aq", ...filter]),
+						call(["network", "ls", "-q", ...filter]),
+					]);
+					if (containers.code === 0 && networks.code === 0 && containers.out.trim() === "" && networks.out.trim() === "") {
+						releaseLabRun(executionId);
+					}
+				});
+			} catch {
+				/* the lease stays and a later sweep may collect it */
+			}
+		}
+		for (const prepared of dockerDependencyPreparations) prepared.cleanup();
 		if (sandboxDependencies) {
 			try {
-				rmSync(sandboxDependencies, { recursive: true, force: true });
+				removePodaPlainDependencyTree(sandboxDependencies);
 			} catch {
-				/* left in the mission folder */
+				/* left in the mission folder; a sweep collects it after this process is gone */
 			}
 		}
 	}

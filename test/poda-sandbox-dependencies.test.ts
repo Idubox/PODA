@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { materializePodaPlainDependencyTree } from "../src/poda/sandbox/dependency-tree.js";
+import { materializePodaPlainDependencyTree, removePodaPlainDependencyTree } from "../src/poda/sandbox/dependency-tree.js";
 
 function pkg(dir: string, name: string, version: string, dependencies: Record<string, string> = {}, extra: Record<string, unknown> = {}): void {
 	mkdirSync(dir, { recursive: true });
@@ -173,6 +173,61 @@ test("a dependency tree that is not a folder is refused before anything is copie
 		writeFileSync(join(root, "file"), "x");
 		assert.throws(() => materializePodaPlainDependencyTree(join(root, "file"), join(root, "out")), /is not a folder/);
 		assert.throws(() => materializePodaPlainDependencyTree(join(root, "absent"), join(root, "out")));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("private config is not copied through a link with another name: the real destination name decides", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "poda-plain-deps-npmrc-"));
+	try {
+		const source = join(root, "node_modules");
+		pkg(join(source, "a"), "a", "1.0.0");
+		writeFileSync(join(source, "a", ".npmrc"), "//registry.example/:_authToken=secret\n");
+		try {
+			symlinkSync(join(source, "a", ".npmrc"), join(source, "a", "config.txt"), "file");
+		} catch {
+			t.skip("this account cannot create file links on Windows");
+			return;
+		}
+		const destination = join(root, "plain", "node_modules");
+		materializePodaPlainDependencyTree(source, destination);
+		assert.equal(existsSync(join(destination, "a", ".npmrc")), false);
+		assert.equal(existsSync(join(destination, "a", "config.txt")), false);
+		assert.equal(existsSync(join(destination, "a", "index.js")), true);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a linked parent is refused and cleanup never follows a link or deletes the real tree", () => {
+	const root = mkdtempSync(join(tmpdir(), "poda-plain-deps-links-"));
+	try {
+		const source = join(root, "node_modules");
+		pkg(join(source, "a"), "a", "1.0.0");
+		const realParent = join(root, "outside", "plain");
+		mkdirSync(realParent, { recursive: true });
+		link(realParent, join(root, "linked-parent"));
+		assert.throws(() => materializePodaPlainDependencyTree(source, join(root, "linked-parent", "node_modules")), /linked ancestor/);
+		assert.equal(readdirSync(realParent).includes("node_modules"), false);
+		const destination = join(root, "copy", "node_modules");
+		materializePodaPlainDependencyTree(source, destination);
+		// Swap the parent for a link to the source before cleanup: the recorded path and identity stop the delete.
+		renameSync(join(root, "copy"), join(root, "copy-moved"));
+		link(root, join(root, "copy"));
+		assert.throws(() => removePodaPlainDependencyTree(destination), /changed location|linked ancestor/);
+		assert.equal(existsSync(join(source, "a", "package.json")), true);
+		// A link planted inside the copy is removed as a link, never followed.
+		const destination2 = join(root, "copy2", "node_modules");
+		materializePodaPlainDependencyTree(source, destination2);
+		const outside = join(root, "outside", "keep");
+		mkdirSync(outside, { recursive: true });
+		writeFileSync(join(outside, "keep.txt"), "keep");
+		rmSync(join(destination2, "a"), { recursive: true, force: true });
+		link(outside, join(destination2, "a"));
+		removePodaPlainDependencyTree(destination2);
+		assert.equal(existsSync(join(outside, "keep.txt")), true);
+		assert.equal(existsSync(destination2), false);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -161,11 +161,41 @@ async function missionWith(dockerAtClose: (args: string[]) => { code: number | n
 		const state = find("broker-state");
 		if (sync && state) writeFileSync(join(state, "status.json"), JSON.stringify({ upstreamMode: "fake_script", syncId: sync.id, active: 0, budget: { settledGross: 6_415, settledNewTokens: 6_375 } }));
 	}, 10);
+	const created = new Map<string, { id: string; labels: Record<string, string> }>();
+	let createdCount = 0;
 	const docker: Docker = async (args) => {
 		if (commands().some((command) => command.cmd === "close")) return dockerAtClose(args);
 		if (args[0] === "image") return { code: 0, out: `sha256:${"a".repeat(64)}` };
 		if (args[0] === "logs") return { code: 0, out: "PODA_BROKER_READY" };
-		return args[0] === "inspect" ? GONE : OK;
+		if (args[0] === "create") {
+			const labels: Record<string, string> = {};
+			for (let index = 1; index < args.length - 1; index += 1) {
+				if (args[index] !== "--label") continue;
+				const [key, ...rest] = (args[index + 1] ?? "").split("=");
+				if (key) labels[key] = rest.join("=");
+			}
+			const name = args[args.indexOf("--name") + 1] ?? "";
+			createdCount += 1;
+			const id = String(createdCount).padStart(64, "a");
+			created.set(id, { id, labels });
+			created.set(name, { id, labels });
+			return { code: 0, out: id };
+		}
+		if (args[0] === "rm") {
+			const target = args.at(-1) ?? "";
+			const found = created.get(target);
+			if (found) {
+				created.delete(found.id);
+				for (const [key, value] of [...created]) if (value.id === found.id) created.delete(key);
+			}
+			return OK;
+		}
+		if (args[0] === "inspect") {
+			const target = args.at(-1) ?? "";
+			const found = created.get(target);
+			return found ? { code: 0, out: JSON.stringify([{ Id: found.id, Config: { Labels: found.labels } }]) } : GONE;
+		}
+		return OK;
 	};
 	try {
 		const result = await runPodaV01Mission({ spec, operatorId: "op", authorizationReference: "auth-r8", missionRootDir: missions, docker });

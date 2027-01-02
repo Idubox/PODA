@@ -17,7 +17,19 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { runDocker, type Docker } from "../lab.js";
+import { registerLabRun, releaseLabRun, runDocker, type Docker } from "../lab.js";
+import { redactSecretsInText } from "../security-scan.js";
+import { preparePodaDockerDependencies, type PodaDockerDependencyPreparation } from "./p07-5-docker-dependencies.js";
+import {
+	PODA_DOCKER_CLOSE_TIMEOUT_MS,
+	withPodaAbortDeadline,
+} from "./p07-5-docker-close.js";
+import {
+	createPodaOwnedContainer,
+	podaOwnedContainerConfirmedGone,
+	removePodaOwnedContainer,
+	type PodaOwnedContainer,
+} from "./p07-5-docker-ownership.js";
 import { runInPodaSandbox, SANDBOX_NODE_FLAGS } from "./sandbox/windows-sandbox.js";
 import {
 	buildP07HardenedDockerCreateArgs,
@@ -730,6 +742,8 @@ export interface PodaWorkUnitCheckOptions {
 	readonly isolation?: "docker" | "poda-sandbox";
 	/** Ends the check with the mission: a compilation that never finishes has no limit of its own. */
 	readonly signal?: AbortSignal;
+	/** Whole close deadline, for tests and callers that already own a shorter one. */
+	readonly closeTimeoutMs?: number;
 }
 
 export async function runPodaWorkUnitModuleChecks(
@@ -737,7 +751,6 @@ export async function runPodaWorkUnitModuleChecks(
 ): Promise<PodaWorkUnitModuleCheckResult[]> {
 	if (options.checks.length === 0) return [];
 	if (options.isolation === "poda-sandbox") return runPodaWorkUnitChecksInSandbox(options);
-	const docker = options.docker ?? runDocker;
 	const suffix = randomUUID().slice(0, 8);
 	const name = `poda-unit-check-${suffix}`;
 	const probeDir = join(options.evidenceDir, `probe-${suffix}`);
@@ -745,49 +758,76 @@ export async function runPodaWorkUnitModuleChecks(
 		options.checks.map((check) => evaluatePodaUnitProbe(check, { id: check.id, probeError: reason }));
 	let output: string | null = null;
 	let failure: string | null = null;
+	let exitCode: number | null = null;
+	let dependencies: PodaDockerDependencyPreparation | null = null;
+	let owned: PodaOwnedContainer | null = null;
 	const token = randomBytes(16).toString("hex");
 	const { signal } = options;
-	const removeContainer = (): void => {
-		void docker(["rm", "-f", name]).catch(() => undefined);
-	};
-	signal?.addEventListener("abort", removeContainer, { once: true });
+	const cancelable = withPodaAbortDeadline(
+		options.docker ?? runDocker,
+		signal,
+		options.closeTimeoutMs ?? PODA_DOCKER_CLOSE_TIMEOUT_MS,
+	);
+	const docker = cancelable.docker;
+	registerLabRun(name);
 	try {
 		mkdirSync(probeDir, { recursive: true });
 		writeFileSync(join(probeDir, "probe.cjs"), PODA_UNIT_CHECK_SCRIPT);
 		writeFileSync(join(probeDir, "request.json"), JSON.stringify(buildPodaUnitProbeRequest(options.checks)));
-		const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
-		const created = await docker(
-			buildP07HardenedDockerCreateArgs({
-				name,
-				runId: name,
-				imageRef: image.immutableRef,
-				mounts: [
-					{ source: options.workspacePath, target: "/workspace", readOnly: true },
-					{ source: options.dependencySourceDir, target: "/deps/node_modules", readOnly: true },
-					{ source: probeDir, target: "/probe", readOnly: true },
-				],
-				command: ["node", "/probe/probe.cjs"],
-				tmpfsSizeMb: 64,
-				pidsLimit: 128,
-				memoryMb: 1024,
-				cpus: 2,
-				openStdin: true,
-			}),
-		);
-		if (created.code !== 0) throw new Error(`container create failed: ${created.out.slice(-300)}`);
+		dependencies = preparePodaDockerDependencies(options.dependencySourceDir, join(probeDir, "deps-plain"));
 		signal?.throwIfAborted();
-		output = (await docker(["start", "-a", "-i", name], { input: `${token}\n`, maxOut: 32_000_000 })).out;
+		const image = await resolveP07ImmutableLocalImage(options.imageTag ?? "node:24", docker);
+		signal?.throwIfAborted();
+		const createArgs = buildP07HardenedDockerCreateArgs({
+			name,
+			runId: name,
+			imageRef: image.immutableRef,
+			mounts: [
+				{ source: options.workspacePath, target: "/workspace", readOnly: true },
+				{ source: dependencies.mountSource, target: "/deps/node_modules", readOnly: true },
+				{ source: probeDir, target: "/probe", readOnly: true },
+			],
+			command: ["node", "/probe/probe.cjs"],
+			tmpfsSizeMb: 64,
+			pidsLimit: 128,
+			memoryMb: 1024,
+			cpus: 2,
+			openStdin: true,
+		});
+		const creation = await createPodaOwnedContainer(docker, { name, runId: name, createArgs });
+		owned = creation.container;
+		if (!creation.created) throw new Error(`container create failed: ${creation.reason ?? "unknown"}`);
+		signal?.throwIfAborted();
+		const createdId = owned!.id;
+		const started = await docker(["start", "-a", "-i", createdId], { input: `${token}\n`, maxOut: 32_000_000 });
+		exitCode = started.code;
+		output = started.out;
 	} catch (err) {
 		failure = err instanceof Error ? err.message : String(err);
 	} finally {
-		signal?.removeEventListener("abort", removeContainer);
-		await docker(["rm", "-f", name]).catch(() => undefined);
+		// Only a container whose full identifier came from its creation (or from a proven ownership inspect) is touched.
+		if (owned) {
+			await removePodaOwnedContainer(docker, owned);
+			// Only Docker saying that the container does not exist confirms removal; a failed or silent query is not an answer.
+			if (await podaOwnedContainerConfirmedGone(docker, owned)) releaseLabRun(name);
+		}
+		dependencies?.cleanup();
+		cancelable.dispose();
 	}
 	if (signal?.aborted) return inconclusive("cancelled with the mission");
 	if (failure !== null || output === null) return inconclusive(failure ?? "no output");
 	const marker = `${RESULT_MARKER}:${token}:`;
 	const lines = output.split(/\r?\n/).filter((line) => line.startsWith(marker));
-	if (lines.length !== 1) return inconclusive(`expected one sealed result, found ${lines.length}`);
+	if (lines.length !== 1) {
+		const detail = classifyProbeOutput(output, exitCode);
+		// The tail of the probe's output stays in local evidence, redacted before it is cut; the public failure only carries category and code.
+		try {
+			writeFileSync(join(probeDir, "probe-output.log"), `${redactedProbeTail(output)}\n`, "utf8");
+		} catch {
+			/* evidence that cannot be written does not turn a failed probe into a pass */
+		}
+		return inconclusive(`expected one sealed result, found ${lines.length} (exit ${exitCode ?? "unknown"}; error category=${detail.category} code=${detail.code})`);
+	}
 	let facts: readonly PodaUnitProbeFacts[];
 	try {
 		facts = (JSON.parse(lines[0]!.slice(marker.length)) as { checks: readonly PodaUnitProbeFacts[] }).checks;
@@ -797,6 +837,27 @@ export async function runPodaWorkUnitModuleChecks(
 	return options.checks.map((check) =>
 		evaluatePodaUnitProbe(check, facts.find((entry) => entry.id === check.id)),
 	);
+}
+
+/** Redacts first, then bounds, the tail of what the probe printed. Local evidence only: never decides a check. */
+function redactedProbeTail(output: string): string {
+	const redacted = redactSecretsInText(output).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+	const tail = redacted.slice(-600);
+	return tail === "" ? "no output" : tail;
+}
+
+/** Closed failure category and code from redacted probe output, safe to publish in a mission result. */
+function classifyProbeOutput(output: string, exitCode: number | null): { readonly category: string; readonly code: string } {
+	const redacted = redactSecretsInText(output);
+	const codeMatch = redacted.match(/\b(ERR_[A-Z0-9_]+|[A-Z][A-Z0-9_]*_NOT_FOUND|EACCES|EPERM|ENOENT|ETIMEDOUT)\b/);
+	const code = codeMatch?.[1] ?? (exitCode === null ? "NO_EXIT_CODE" : `EXIT_${exitCode}`);
+	if (/Cannot find module|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND/i.test(redacted)) return { category: "missing_module", code: codeMatch?.[1] ?? "MODULE_NOT_FOUND" };
+	if (/SyntaxError|Unexpected token|ERR_PARSE/i.test(redacted)) return { category: "syntax_error", code };
+	if (/EACCES|EPERM|permission denied/i.test(redacted)) return { category: "permission_denied", code };
+	if (/timed out|timeout|ETIMEDOUT/i.test(redacted)) return { category: "timeout", code };
+	if (exitCode === null) return { category: "no_exit_code", code };
+	if (redacted.trim() === "") return { category: "no_output", code };
+	return { category: "runtime_error", code };
 }
 
 /** Reads the one sealed result of a probe's output, or says why there is none. */

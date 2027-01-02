@@ -4,8 +4,9 @@
  * the sandbox executor differ only in how they start, stop and clean up the process.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { PodaExecutorResponse } from "./types.js";
 import {
@@ -146,6 +147,164 @@ export function diffSnapshots(
 	return changed.sort();
 }
 
+function pathInside(folder: string, path: string): boolean {
+	const rel = relative(folder, path);
+	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * Threat model: the mission must not be able to make Pi load code the agent wrote. jiti is mounted only when it is
+ * the dependency Pi itself declares, resolved from Pi's own manifest and contained in Pi's own node_modules; a copy
+ * borrowed from a parent/project node_modules, linked outside it, or a Pi installed inside the mission workspace is refused.
+ */
+/**
+ * Physical separation is checked with real paths in both directions before any host import: neither installation
+ * may contain the other, and a link that crosses the boundary is refused because its real path lands on the wrong side.
+ */
+export function assertPodaPiOutsideWorkspace(
+	piPackageDir: string,
+	workspacePath?: string,
+): { readonly piRoot: string; readonly workspace: string | null } {
+	const piRoot = realpathSync(piPackageDir);
+	if (!workspacePath) return { piRoot, workspace: null };
+	const workspace = realpathSync(workspacePath);
+	if (pathInside(workspace, piRoot) || pathInside(piRoot, workspace)) {
+		throw new Error(
+			"Pi installation and mission workspace must be physically separate (real paths checked in both directions); refusing to import or execute Pi",
+		);
+	}
+	return { piRoot, workspace };
+}
+
+/**
+ * Checks the real path of a specific Pi module right before importing or validating it:
+ * it must stay inside Pi's real installation root and outside the mission workspace.
+ */
+export function assertPodaPiModuleRealPath(
+	piPackageDir: string,
+	modulePath: string,
+	workspacePath?: string,
+): string {
+	const { piRoot, workspace } = assertPodaPiOutsideWorkspace(piPackageDir, workspacePath);
+	const moduleRealPath = realpathSync(modulePath);
+	if (!pathInside(piRoot, moduleRealPath)) {
+		throw new Error(
+			"Pi module real path escapes Pi installation; refusing to import or execute Pi",
+		);
+	}
+	if (workspace && pathInside(workspace, moduleRealPath)) {
+		throw new Error(
+			"Pi module real path falls inside mission workspace; refusing to import or execute Pi",
+		);
+	}
+	return moduleRealPath;
+}
+
+export function resolvePiJitiDir(packageDir: string, workspaceDir?: string): string | null {
+	// A suffix (beta/rc/build) cannot be compared as an exact version: reject what cannot be compared.
+	const parseVersion = (value: string): readonly [number, number, number] | null => {
+		const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(value.trim());
+		return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+	};
+	const compare = (a: readonly [number, number, number], b: readonly [number, number, number]) =>
+		a[0] !== b[0] ? a[0] - b[0] : a[1] !== b[1] ? a[1] - b[1] : a[2] - b[2];
+	const satisfies = (version: string, range: string): boolean => {
+		const actual = parseVersion(version);
+		if (!actual) return false;
+		for (const alternative of range.split("||")) {
+			const tokens = alternative.trim().split(/\s+/).filter(Boolean);
+			let ok = tokens.length > 0;
+			let sawComparator = false;
+			for (const token of tokens) {
+				const match = /^(\^|~|>=|<=|>|<|=)?(.*)$/.exec(token)!;
+				const op = match[1] ?? "";
+				const wanted = parseVersion(match[2]!.replace(/^x$/, "0"));
+				if (!wanted || /x|\*/.test(match[2]!)) { ok = false; break; }
+				sawComparator = true;
+				if (op === "=" || !op) ok = ok && compare(actual, wanted) === 0;
+				else if (op === ">=") ok = ok && compare(actual, wanted) >= 0;
+				else if (op === "<=") ok = ok && compare(actual, wanted) <= 0;
+				else if (op === ">") ok = ok && compare(actual, wanted) > 0;
+				else if (op === "<") ok = ok && compare(actual, wanted) < 0;
+				else if (op === "^") {
+					const upper: readonly [number, number, number] = wanted[0] > 0 ? [wanted[0] + 1, 0, 0] : wanted[1] > 0 ? [0, wanted[1] + 1, 0] : [0, 0, wanted[2] + 1];
+					ok = ok && compare(actual, wanted) >= 0 && compare(actual, upper) < 0;
+				} else if (op === "~") {
+					ok = ok && compare(actual, wanted) >= 0 && compare(actual, [wanted[0], wanted[1] + 1, 0]) < 0;
+				}
+			}
+			if (ok && sawComparator) return true;
+		}
+		return false;
+	};
+	try {
+		const { piRoot: root } = assertPodaPiOutsideWorkspace(packageDir, workspaceDir);
+		const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+			name?: unknown;
+			version?: unknown;
+			dependencies?: Record<string, unknown>;
+			optionalDependencies?: Record<string, unknown>;
+		};
+		if (pkg.name !== "@earendil-works/pi-coding-agent") return null;
+		const declared = pkg.dependencies?.jiti ?? pkg.optionalDependencies?.jiti;
+		if (typeof declared !== "string") return null;
+		const resolved = createRequire(join(root, "package.json")).resolve("jiti");
+		let dir = dirname(realpathSync(resolved));
+		let jitiDir: string | null = null;
+		for (let depth = 0; depth < 12; depth += 1) {
+			const manifest = join(dir, "package.json");
+			if (existsSync(manifest)) {
+				try {
+					const parsed = JSON.parse(readFileSync(manifest, "utf8")) as { name?: unknown; version?: unknown };
+					if (parsed.name === "jiti") {
+						if (typeof parsed.version !== "string" || !satisfies(parsed.version, declared)) return null;
+						jitiDir = withRealPath(dir);
+						break;
+					}
+				} catch {
+					/* keep looking upward */
+				}
+			}
+			const parent = dirname(dir);
+			if (parent === dir) break;
+			dir = parent;
+		}
+		if (!jitiDir) return null;
+		// Every accepted layout names the node_modules that owns jiti explicitly; a folder that only happens to sit
+		// under Pi's tree is not enough.
+		const parent = dirname(root);
+		const packageNodeModules = basename(parent).startsWith("@") ? dirname(parent) : parent;
+		if (basename(packageNodeModules) !== "node_modules") return null;
+		// npm flat: <install>/node_modules/jiti beside the scoped Pi package.
+		if (dirname(jitiDir) === packageNodeModules) return jitiDir;
+		// nested: <pi-package>/node_modules/jiti inside Pi's own package.
+		if (dirname(jitiDir) === join(root, "node_modules")) return jitiDir;
+		// pnpm: Pi lives in .pnpm/<pi>@version/node_modules/... while jiti is linked from its own store package:
+		// .pnpm/jiti@version/node_modules/jiti. Both must be real paths inside the same .pnpm store.
+		const pnpmStore = basename(dirname(dirname(packageNodeModules))) === ".pnpm"
+			? dirname(dirname(packageNodeModules))
+			: null;
+		if (
+			pnpmStore !== null &&
+			basename(dirname(jitiDir)) === "node_modules" &&
+			dirname(dirname(dirname(jitiDir))) === pnpmStore &&
+			pathInside(pnpmStore, jitiDir)
+		) {
+			return jitiDir;
+		}
+	} catch {
+		/* jiti is not installed as part of this Pi installation */
+	}
+	return null;
+}
+function withRealPath(dir: string): string {
+	try {
+		return realpathSync(dir);
+	} catch {
+		return dir;
+	}
+}
+
 export function validatePiPackage(packageDir: string, expectedVersion: string): {
 	readonly version: string;
 	readonly packageBytes: number;
@@ -173,6 +332,7 @@ export function validatePiPackage(packageDir: string, expectedVersion: string): 
 	if (!existsSync(entryPath)) {
 		throw new Error(`Pi entry point missing: ${entryPath}`);
 	}
+	assertPodaPiModuleRealPath(packageDir, entryPath);
 	let packageBytes = 0;
 	let fileCount = 0;
 	const walk = (dir: string): void => {
@@ -361,8 +521,11 @@ export async function verifyPodaPiRetryDisabled(params: {
 	readonly workspacePath: string;
 	readonly agentDir: string;
 }): Promise<NonNullable<PodaExecutorResponse["piRetryEffectiveConfig"]>> {
-	const modulePath = join(params.piPackageDir, "dist", "core", "settings-manager.js");
-	const imported = (await import(pathToFileURL(modulePath).href)) as {
+	// Reject the whole execution before importing anything when Pi or the imported module crosses the boundary.
+	const { piRoot, workspace } = assertPodaPiOutsideWorkspace(params.piPackageDir, params.workspacePath);
+	const modulePath = join(piRoot, "dist", "core", "settings-manager.js");
+	const moduleRealPath = assertPodaPiModuleRealPath(piRoot, modulePath, workspace ?? undefined);
+	const imported = (await import(pathToFileURL(moduleRealPath).href)) as {
 		SettingsManager?: {
 			create: (cwd: string, agentDir?: string, options?: { projectTrusted?: boolean }) => {
 				getRetrySettings: () => { enabled: boolean; maxRetries: number };

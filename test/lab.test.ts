@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
@@ -60,11 +61,36 @@ interface FakeOptions {
 	install?: string;
 	images?: string[];
 }
+const fakeContainerId = (name: string): string => createHash("sha256").update(name).digest("hex");
+
 function fakeDocker(options: FakeOptions = {}): { docker: Docker; calls: string[][] } {
 	const calls: string[][] = [];
+	const containers = new Map<string, { id: string; labels: Record<string, string> }>();
 	const docker: Docker = async (args, opts) => {
 		calls.push(args);
 		if (options.fail?.(args)) return { code: 1, out: "boom" };
+		if (args[0] === "run" || args[0] === "create") {
+			const name = args[args.indexOf("--name") + 1] ?? "";
+			const labels: Record<string, string> = {};
+			for (let index = 1; index < args.length - 1; index += 1) {
+				if (args[index] !== "--label") continue;
+				const [key, ...rest] = (args[index + 1] ?? "").split("=");
+				if (key) labels[key] = rest.join("=");
+			}
+			const id = fakeContainerId(name);
+			containers.set(name, { id, labels });
+			containers.set(id, { id, labels });
+			return { code: 0, out: id };
+		}
+		if (args[0] === "inspect") {
+			const name = args.at(-1) ?? "";
+			const entry = containers.get(name);
+			return entry ? { code: 0, out: JSON.stringify([{ Id: entry.id, Config: { Labels: entry.labels } }]) } : { code: 1, out: "No such object" };
+		}
+		if (args[0] === "rm") {
+			for (const target of args.slice(1)) containers.delete(target);
+			return { code: 0, out: "" };
+		}
 		if (args[0] === "ps" && args[1] === "-aq") return { code: 0, out: "c1\nc2" };
 		if (args[0] === "network" && args[1] === "ls" && args[2] === "-q") return { code: 0, out: "n1" };
 		if (args[0] === "image") return { code: !options.images || options.images.includes(args.at(-1)!) ? 0 : 1, out: "" };
@@ -90,7 +116,9 @@ test("the repo's way out closes before the agent starts, and no container gets t
 	const clone = at(calls, "exec", "clone", REPO);
 	const download = calls.findIndex((c) => c.at(-1) === DOWNLOAD_SCRIPT);
 	const install = calls.findIndex((c) => c.at(-1) === INSTALL_SCRIPT);
-	const closed = at(calls, "rm", "-download");
+	const downloadName = calls.find((c) => (c[0] === "run" || c[0] === "create") && c.some((a) => a.endsWith("-download")))!;
+	const downloadId = fakeContainerId(downloadName[downloadName.indexOf("--name") + 1]!);
+	const closed = at(calls, "rm", downloadId);
 	const probe = at(calls, "exec", "host.docker.internal");
 	const agent = at(calls, "create", "-agent", "opencode/x-free");
 	const start = at(calls, "start", "-agent");

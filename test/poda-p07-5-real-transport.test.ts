@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { LAB_LABEL, runDocker } from "../src/lab.js";
+import { HOME_LABEL, LAB_LABEL, labHomeId, runDocker } from "../src/lab.js";
 import { resolveP07ImmutableLocalImage } from "../src/poda/p07-docker-isolation.js";
 import { PodaDockerPiExecutor } from "../src/poda/p07-5-docker-pi-executor.js";
 import {
@@ -232,6 +232,8 @@ test("P07.5 real transport exercises CONNECT/TLS/HTTP/SSE successfully and isola
 			upstreamName,
 			"--label",
 			`${LAB_LABEL}=${broker.runId}`,
+			"--label",
+			`${HOME_LABEL}=${labHomeId()}`,
 			"--user",
 			"0:0",
 			"--network",

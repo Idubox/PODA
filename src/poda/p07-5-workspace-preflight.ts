@@ -8,12 +8,19 @@
 import { cpSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { removeLab, runDocker, type Docker } from "../lab.js";
+import { HOME_LABEL, LAB_LABEL, labHomeId, registerLabRun, releaseLabRun, removeLab, runDocker, type Docker } from "../lab.js";
+import {
+	createPodaOwnedContainer,
+	podaOwnedContainerConfirmedGone,
+	removePodaOwnedContainer,
+	type PodaOwnedContainer,
+} from "./p07-5-docker-ownership.js";
 import {
 	buildP07HardenedDockerCreateArgs,
 	resolveP07ImmutableLocalImage,
 	type P07ImmutableLocalImage,
 } from "./p07-docker-isolation.js";
+import { preparePodaDockerDependencies, type PodaDockerDependencyPreparation } from "./p07-5-docker-dependencies.js";
 
 export interface PodaWorkspaceBuildPreflightEvidence {
 	readonly schemaVersion: 1;
@@ -68,28 +75,39 @@ export async function runPodaObserverWorkspacePreflight(options: {
 	let exitCode: number | null = null;
 	let inspect: PodaWorkspaceBuildPreflightEvidence["inspect"] = null;
 	let containerRemoved = false;
+	let owned: PodaOwnedContainer | null = null;
 	let leftovers: string[] = [];
+	let leftoversFound = false;
+	let dependencies: PodaDockerDependencyPreparation | null = null;
+	registerLabRun(runId);
 	try {
-		const created = await docker(
-			buildP07HardenedDockerCreateArgs({
-				name: containerName,
-				runId,
-				imageRef: image.immutableRef,
-				mounts: [
-					{ source: buildWorkspace, target: "/workspace", readOnly: false },
-					...(dependencyPresent
-						? [{ source: options.dependencySourceDir, target: "/workspace/node_modules", readOnly: true }]
-						: []),
-				],
-				command: ["node", "node_modules/typescript/bin/tsc", "-p", "tsconfig.json"],
-				tmpfsSizeMb: 32,
-				pidsLimit: 64,
-				memoryMb: 512,
-				cpus: 1,
-			}),
-		);
-		if (created.code !== 0) throw new Error(`preflight container create failed: ${created.out.slice(-500)}`);
-		const rawInspect = await docker(["inspect", containerName]);
+		if (dependencyPresent) {
+			dependencies = preparePodaDockerDependencies(
+				options.dependencySourceDir,
+				join(preflightRoot, "deps-plain"),
+			);
+		}
+		const createArgs = buildP07HardenedDockerCreateArgs({
+			name: containerName,
+			runId,
+			imageRef: image.immutableRef,
+			mounts: [
+				{ source: buildWorkspace, target: "/workspace", readOnly: false },
+				...(dependencyPresent && dependencies
+					? [{ source: dependencies.mountSource, target: "/workspace/node_modules", readOnly: true }]
+					: []),
+			],
+			command: ["node", "node_modules/typescript/bin/tsc", "-p", "tsconfig.json"],
+			tmpfsSizeMb: 32,
+			pidsLimit: 64,
+			memoryMb: 512,
+			cpus: 1,
+		});
+		const creation = await createPodaOwnedContainer(docker, { name: containerName, runId, createArgs });
+		owned = creation.container;
+		if (!creation.created) throw new Error(`preflight container create failed: ${creation.reason ?? "unknown"}`);
+		const createdId = owned!.id;
+		const rawInspect = await docker(["inspect", createdId]);
 		if (rawInspect.code === 0) {
 			try {
 				const parsed = JSON.parse(rawInspect.out) as Array<Record<string, unknown>>;
@@ -118,15 +136,37 @@ export async function runPodaObserverWorkspacePreflight(options: {
 				inspect = null;
 			}
 		}
-		const started = await docker(["start", "-a", containerName]);
+		const started = await docker(["start", "-a", createdId]);
 		exitCode = started.code;
 	} finally {
-		await docker(["rm", "-f", containerName]).catch(() => {});
-		const after = await docker(["inspect", containerName]);
-		containerRemoved = after.code !== 0;
-		await removeLab(runId, docker).catch(() => {});
-		const left = await docker(["ps", "-aq", "--filter", `label=idu-lab=${runId}`]);
-		leftovers = left.code === 0 ? left.out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [];
+		if (owned) {
+			await removePodaOwnedContainer(docker, owned);
+			containerRemoved = await podaOwnedContainerConfirmedGone(docker, owned);
+		}
+		let removeLabOk = true;
+		await removeLab(runId, docker).catch(() => {
+			removeLabOk = false;
+		});
+		const filter = ["--filter", `label=${LAB_LABEL}=${runId}`, "--filter", `label=${HOME_LABEL}=${labHomeId()}`];
+		let queryOk = false;
+		let networksOk = false;
+		try {
+			const left = await docker(["ps", "-aq", ...filter]);
+			if (left.code === 0) {
+				queryOk = true;
+				leftovers = left.out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+			}
+			const networks = await docker(["network", "ls", "-q", ...filter]);
+			if (networks.code === 0) networksOk = true;
+			else leftoversFound = true;
+		} catch {
+			leftoversFound = true;
+		}
+		// A failed query is not an absence: it keeps the lease for a later sweep.
+		if (!queryOk) leftoversFound = true;
+		if (leftovers.length > 0) leftoversFound = true;
+		if (removeLabOk && queryOk && networksOk && containerRemoved && !leftoversFound) releaseLabRun(runId);
+		dependencies?.cleanup();
 	}
 	return {
 		schemaVersion: 1,
@@ -139,7 +179,7 @@ export async function runPodaObserverWorkspacePreflight(options: {
 		buildPassed: exitCode === 0,
 		inspect,
 		containerRemoved,
-		leftoversFound: leftovers.length > 0,
+		leftoversFound,
 		baseFiles: listFiles(buildWorkspace).filter((file) => !file.startsWith("dist/")),
 	};
 }

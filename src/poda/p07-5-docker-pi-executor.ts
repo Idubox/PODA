@@ -11,7 +11,17 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { runDocker, type Docker } from "../lab.js";
-import { PODA_DOCKER_CLOSE_TIMEOUT_MS, podaContainerConfirmedGone, withPodaDockerDeadline } from "./p07-5-docker-close.js";
+import {
+	PODA_DOCKER_CLOSE_TIMEOUT_MS,
+	withPodaCancelableDocker,
+	withPodaDockerDeadline,
+} from "./p07-5-docker-close.js";
+import {
+	createPodaOwnedContainer,
+	podaOwnedContainerConfirmedGone,
+	removePodaOwnedContainer,
+	type PodaOwnedContainer,
+} from "./p07-5-docker-ownership.js";
 import {
 	buildP07HardenedDockerCreateArgs,
 	resolveP07ImmutableLocalImage,
@@ -29,6 +39,7 @@ import {
 	resetPodaPiAgentDir,
 	resolvePodaMaxOutputTokensPerRequest,
 	resolvePodaPiReasoningProfile,
+	resolvePiJitiDir,
 	snapshotWorkspaceFiles,
 	validatePiPackage,
 	verifyPodaPiRetryDisabled,
@@ -48,6 +59,8 @@ export {
 
 export interface PodaDockerPiExecutorOptions {
 	readonly missionId: string;
+	/** Docker run label of this execution; defaults to the mission id for legacy callers. */
+	readonly runId?: string;
 	readonly workspacePath: string;
 	readonly workspaceMountPath?: string;
 	readonly missionDir: string;
@@ -71,6 +84,7 @@ export interface PodaDockerPiExecutorOptions {
 	/** Remaining native-activity budget for the current turn; enforced reactively during streaming. */
 	readonly remainingNativeActivityEvents?: () => number;
 	readonly abortSignal?: AbortSignal;
+	readonly closeTimeoutMs?: number;
 	readonly docker?: Docker;
 	readonly nowFn?: () => string;
 	readonly onToolEvent?: (event: PodaPiToolEvent & { readonly turn: number }) => void;
@@ -194,7 +208,7 @@ async function inspectContainer(
 	const res = await docker(["inspect", name], { maxOut: 200_000 });
 	if (res.code !== 0) return null;
 	try {
-		const parsed = JSON.parse(res.out) as Array<Record<string, unknown>>;
+		const parsed = JSON.parse((res.stdout ?? res.out).trim()) as Array<Record<string, unknown>>;
 		return parsed[0] ?? null;
 	} catch {
 		return null;
@@ -216,6 +230,12 @@ function runDockerCapture(
 		readonly abortSignal?: AbortSignal;
 	},
 ): { promise: Promise<DockerCaptureResult>; kill: () => void } {
+	if (options.abortSignal?.aborted) {
+		return {
+			promise: Promise.resolve({ code: null, stdout: "", stderr: "", spawnError: null }),
+			kill: () => {},
+		};
+	}
 	const child = spawn("docker", args, {
 		stdio: ["ignore", "pipe", "pipe"],
 		windowsHide: true,
@@ -240,18 +260,28 @@ function runDockerCapture(
 			// already gone
 		}
 	};
-	if (options.abortSignal) {
-		if (options.abortSignal.aborted) kill();
-		else options.abortSignal.addEventListener("abort", kill, { once: true });
-	}
 	const promise = new Promise<DockerCaptureResult>((resolveExit) => {
+		let settled = false;
+		const finish = (result: DockerCaptureResult): void => {
+			if (settled) return;
+			settled = true;
+			if (options.abortSignal) options.abortSignal.removeEventListener("abort", onAbort);
+			resolveExit(result);
+		};
+		const onAbort = (): void => {
+			kill();
+			finish({ code: null, stdout, stderr, spawnError });
+		};
+		if (options.abortSignal) {
+			if (options.abortSignal.aborted) onAbort();
+			else options.abortSignal.addEventListener("abort", onAbort, { once: true });
+		}
 		child.on("error", (err) => {
 			spawnError = err.message;
-			resolveExit({ code: null, stdout, stderr, spawnError });
+			finish({ code: null, stdout, stderr, spawnError });
 		});
 		child.on("close", (code) => {
-			if (options.abortSignal) options.abortSignal.removeEventListener("abort", kill);
-			resolveExit({ code, stdout, stderr, spawnError });
+			finish({ code, stdout, stderr, spawnError });
 		});
 	});
 	return { promise, kill };
@@ -321,9 +351,16 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 		return this.options.upstreamMode === "real_provider";
 	}
 
-	private async resolveImage(): Promise<P07ImmutableLocalImage> {
+	private async resolveImage(docker: Docker = this.docker): Promise<P07ImmutableLocalImage> {
 		if (!this.imagePromise) {
-			this.imagePromise = resolveP07ImmutableLocalImage(this.options.imageTag ?? "node:24", this.docker);
+			const pending = resolveP07ImmutableLocalImage(this.options.imageTag ?? "node:24", docker);
+			this.imagePromise = pending;
+			try {
+				return await pending;
+			} catch (err) {
+				if (this.imagePromise === pending) this.imagePromise = null;
+				throw err;
+			}
 		}
 		return this.imagePromise;
 	}
@@ -362,13 +399,34 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			...(this.options.onSessionEvent ? { onSessionEvent: this.options.onSessionEvent } : {}),
 		});
 		let piRetryEffectiveConfig: PodaExecutorResponse["piRetryEffectiveConfig"] = null;
-		let containerCreated = false;
+		let owned: PodaOwnedContainer | null = null;
+		let resolvedImage: P07ImmutableLocalImage | null = null;
 		let before: PodaDockerContainerSummary | null = null;
 		let after: PodaDockerContainerSummary | null = null;
 		let exitCode: number | null = null;
 		let dockerTopAfterStopFailed = false;
 		let containerRemoved = false;
 		let captureKill: (() => void) | null = null;
+		const timeoutMs = Math.max(1, this.options.maxWallClockMs);
+		const closeTimeoutMs = this.options.closeTimeoutMs ?? PODA_DOCKER_CLOSE_TIMEOUT_MS;
+		const turnAbort = new AbortController();
+		turnAbortRef = turnAbort;
+		const onExternalAbort = (): void => {
+			reader.noteAbort("external_abort");
+			turnAbort.abort();
+			killContainerRef?.();
+		};
+		if (this.options.abortSignal) {
+			if (this.options.abortSignal.aborted) onExternalAbort();
+			else this.options.abortSignal.addEventListener("abort", onExternalAbort, { once: true });
+		}
+		const timer = setTimeout(() => {
+			reader.noteAbort("turn_wall_clock");
+			turnAbort.abort();
+			killContainerRef?.();
+		}, timeoutMs);
+		const cancelable = withPodaCancelableDocker(this.docker, turnAbort.signal);
+		const opDocker = cancelable.docker;
 
 		try {
 			this.resetAgentDir();
@@ -377,9 +435,14 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				workspacePath: this.options.workspacePath,
 				agentDir: this.agentDir,
 			});
-			const image = await this.resolveImage();
+			if (turnAbort.signal.aborted) throw new Error("Pi container execution aborted");
+			const image = await this.resolveImage(opDocker);
+			resolvedImage = image;
+			if (turnAbort.signal.aborted) throw new Error("Pi container execution aborted");
+			const jitiDir = resolvePiJitiDir(this.options.piPackageDir, this.options.workspacePath);
 			const mounts: Array<{ source: string; target: string; readOnly: boolean }> = [
 				{ source: this.options.piPackageDir, target: "/opt/pi", readOnly: true },
+				...(jitiDir ? [{ source: jitiDir, target: "/opt/pi-jiti/node_modules/jiti", readOnly: true }] : []),
 				{ source: this.options.workspacePath, target: "/workspace", readOnly: false },
 				{ source: this.agentDir, target: "/config", readOnly: false },
 				{ source: this.sessionDir, target: "/session", readOnly: false },
@@ -411,56 +474,47 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 					prompt: plan.prompt,
 				}),
 			];
-			const created = await this.docker(
-				buildP07HardenedDockerCreateArgs({
-					name: containerName,
-					runId: this.options.missionId,
-					imageRef: image.immutableRef,
-					networkMode: this.options.brokerNetwork,
-					networkAliases: ["worker"],
-					mounts,
-					extraEnv: {
-						PODA_WORKER_TOKEN: this.options.workerToken,
-						PODA_MISSION_ID: this.options.missionId,
-						PI_OFFLINE: "1",
-						PI_SKIP_VERSION_CHECK: "1",
-					},
-					command,
-					tmpfsSizeMb: 64,
-					pidsLimit: 128,
-					memoryMb: 768,
-					cpus: 1,
-				}),
-			);
-			if (created.code !== 0) {
-				throw new Error(`Pi container create failed: ${created.out.slice(-600)}`);
+			const createArgs = buildP07HardenedDockerCreateArgs({
+				name: containerName,
+				runId: this.options.runId ?? this.options.missionId,
+				imageRef: image.immutableRef,
+				networkMode: this.options.brokerNetwork,
+				networkAliases: ["worker"],
+				mounts,
+				extraEnv: {
+					PODA_WORKER_TOKEN: this.options.workerToken,
+					PODA_MISSION_ID: this.options.missionId,
+					PI_OFFLINE: "1",
+					PI_SKIP_VERSION_CHECK: "1",
+					...(jitiDir ? { NODE_PATH: "/opt/pi-jiti/node_modules" } : {}),
+				},
+				command,
+				tmpfsSizeMb: 64,
+				pidsLimit: 128,
+				memoryMb: 768,
+				cpus: 1,
+			});
+			const creation = await createPodaOwnedContainer(opDocker, {
+				name: containerName,
+				runId: this.options.runId ?? this.options.missionId,
+				createArgs,
+			});
+			owned = creation.container;
+			if (!creation.created) {
+				throw new Error(`Pi container create failed: ${(creation.reason ?? "unknown").slice(-600)}`);
 			}
-			containerCreated = true;
-			before = summarizeInspect(await inspectContainer(this.docker, containerName), containerName);
-			if (!before) throw new Error("Pi container inspect before start failed");
-
-			const timeoutMs = Math.max(1, this.options.maxWallClockMs);
-			const turnAbort = new AbortController();
-			turnAbortRef = turnAbort;
+			const createdId = owned!.id;
 			killContainerRef = () => {
-				void this.docker(["kill", "--signal", "SIGKILL", containerName]);
+				void withPodaDockerDeadline(this.docker, closeTimeoutMs, (call) =>
+					call(["kill", "--signal", "SIGKILL", createdId]),
+				).catch(() => {});
 			};
-			const onExternalAbort = (): void => {
-				reader.noteAbort("external_abort");
-				turnAbort.abort();
-				killContainerRef?.();
-			};
-			if (this.options.abortSignal) {
-				if (this.options.abortSignal.aborted) onExternalAbort();
-				else this.options.abortSignal.addEventListener("abort", onExternalAbort, { once: true });
-			}
-			const timer = setTimeout(() => {
-				reader.noteAbort("turn_wall_clock");
-				turnAbort.abort();
-				void this.docker(["kill", "--signal", "SIGKILL", containerName]);
-			}, timeoutMs);
+			if (turnAbort.signal.aborted) throw new Error("Pi container execution aborted");
+			before = summarizeInspect(await inspectContainer(opDocker, createdId), containerName);
+			if (!before) throw new Error("Pi container inspect before start failed");
+			if (turnAbort.signal.aborted) throw new Error("Pi container execution aborted");
 
-			const capture = runDockerCapture(["start", "-a", containerName], {
+			const capture = runDockerCapture(["start", "-a", createdId], {
 				onStdout: (chunk) => reader.push(chunk),
 				abortSignal: turnAbort.signal,
 			});
@@ -468,18 +522,18 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			const result = await capture.promise;
 			clearTimeout(timer);
 			reader.end();
-			if (this.options.abortSignal) {
-				this.options.abortSignal.removeEventListener("abort", onExternalAbort);
-			}
 			exitCode = result.code;
 			if (result.spawnError) throw new Error(`docker start failed: ${result.spawnError}`);
 
-			after = summarizeInspect(await inspectContainer(this.docker, containerName), containerName);
+			after = summarizeInspect(await inspectContainer(opDocker, createdId), containerName);
 		} catch (err) {
 			reader.noteAbort("execution_error");
 			const message = err instanceof Error ? err.message : String(err);
-			if (containerCreated) {
-				await this.docker(["kill", "--signal", "SIGKILL", containerName]).catch(() => {});
+			if (owned) {
+				const target = owned;
+				await withPodaDockerDeadline(this.docker, closeTimeoutMs, (call) =>
+					call(["kill", "--signal", "SIGKILL", target.id]),
+				).catch(() => {});
 			}
 			const workspaceAfter = snapshotWorkspaceFiles(this.options.workspacePath);
 			const changedFiles = diffSnapshots(workspaceBefore, workspaceAfter);
@@ -508,7 +562,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				meteredCostUsd: 0,
 				apiEquivalentUsd: 0,
 				latencyMs: Date.now() - startedMs,
-				agentProcessesStarted: containerCreated ? 1 : 0,
+				agentProcessesStarted: owned ? 1 : 0,
 				streamStepEventsObserved: reader.nativeActivityEvents,
 				streamEventKind: "unknown",
 				piRetryEffectiveConfig,
@@ -518,14 +572,20 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 				inferenceCountSemantics: "unknown",
 			};
 		} finally {
+			clearTimeout(timer);
+			if (this.options.abortSignal) {
+				this.options.abortSignal.removeEventListener("abort", onExternalAbort);
+			}
+			cancelable.dispose();
 			if (captureKill) captureKill();
-			if (containerCreated) {
-				await withPodaDockerDeadline(this.docker, PODA_DOCKER_CLOSE_TIMEOUT_MS, async (call) => {
-					await call(["kill", "--signal", "SIGKILL", containerName]);
-					const top = await call(["top", containerName]);
+			if (owned) {
+				const target = owned;
+				await withPodaDockerDeadline(this.docker, closeTimeoutMs, async (call) => {
+					await call(["kill", "--signal", "SIGKILL", target.id]);
+					const top = await call(["top", target.id]);
 					dockerTopAfterStopFailed = top.code !== 0;
-					await call(["rm", "-f", containerName]);
-					containerRemoved = podaContainerConfirmedGone(await call(["inspect", containerName]));
+					await removePodaOwnedContainer(call, target);
+					containerRemoved = await podaOwnedContainerConfirmedGone(call, target);
 				});
 			}
 		}
@@ -558,7 +618,7 @@ export class PodaDockerPiExecutor implements PodaExecutorAdapter {
 			sessionId,
 			resumed: plan.resumed,
 			containerName,
-			image: await this.resolveImage(),
+			image: resolvedImage ?? (await this.resolveImage(this.docker)),
 			before,
 			after,
 			exitCode,

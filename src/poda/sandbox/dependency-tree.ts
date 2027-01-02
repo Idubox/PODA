@@ -4,8 +4,9 @@
  * nested only where two of them need different copies of the same name. Node finds the copy the same way it finds the
  * original, so what runs inside the sandbox is what the tree approved, and nothing of the source is granted.
  */
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { registerLabCopy, releaseLabCopy } from "../../lab.js";
 
 export interface PodaPlainDependencyTree {
 	/** The folder copied into: an ordinary node_modules. */
@@ -20,6 +21,9 @@ export interface PodaPlainDependencyTree {
 
 /** The sandbox grants at most this many entries in one folder; a bigger tree is refused here, before copying. */
 export const PODA_PLAIN_TREE_MAX_FILES = 200_000;
+
+/** Files that can hold tokens or run programs: never copied into a dependency tree mount. */
+const PRIVATE_CONFIG_FILES = new Set([".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".pnpmrc", ".netrc", ".gitconfig"]);
 
 interface Placed {
 	/** Where the package sits in the copy, as node_modules-relative folders: ["a", "node_modules", "@s/b"]. */
@@ -116,26 +120,144 @@ export const PODA_PLAIN_TREE_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_NESTING = 64;
 
 /**
- * Copies `source` (a node_modules) into `destination`, plain. Throws, and leaves nothing behind, when a package or a
- * link inside one leads outside the tree, when a package.json cannot be read, or when the tree is bigger than the
- * sandbox grants.
+ * Copies `source` (a node_modules) into a new `destination`, plain. Throws, and leaves nothing behind, when a package
+ * or a link inside one leads outside the tree, when a package.json cannot be read, when the destination exists or has
+ * a linked ancestor, or when the tree is bigger than the sandbox grants. Node cannot remove the small race between
+ * checking a link and reading it; the copy checks the source and the destination identity before and after, and
+ * deleting a copy never follows a link.
  */
 export function materializePodaPlainDependencyTree(source: string, destination: string): PodaPlainDependencyTree {
 	if (!statSync(source).isDirectory()) throw new Error(`${source} is not a folder`);
 	const tree = realpathSync(source);
-	const target = resolve(destination);
-	if (inside(tree, target) || inside(target, tree)) throw new Error(`${destination} and ${source} overlap: the copy goes elsewhere`);
-	rmSync(destination, { recursive: true, force: true });
-	mkdirSync(destination, { recursive: true });
+	const sourceInfo = lstatSync(tree);
+	const sourceIdentity = identityOf(sourceInfo);
+	const target = prepareDestination(destination, tree, resolve(source));
+	const targetInfo = lstatSync(target);
+	const targetIdentity = identityOf(targetInfo);
+	const key = target.toLowerCase();
+	materializedOwners.set(key, targetIdentity);
 	try {
-		return materialize(source, tree, destination);
+		const result = materialize(source, tree, target, sourceIdentity);
+		if (!samePath(realpathSync(source), tree) || identityOf(lstatSync(tree)) !== sourceIdentity) {
+			throw new Error(`${source} changed while it was being copied`);
+		}
+		if (!samePath(realpathSync(target), target) || identityOf(lstatSync(target)) !== targetIdentity) {
+			throw new Error(`${destination} changed while the dependency tree was being copied`);
+		}
+		verifyNoLinks(target);
+		registerLabCopy(target);
+		// Keep the returned path the caller will pass to cleanup, which resolves to the canonical target.
+		return { ...result, path: destination };
 	} catch (err) {
-		rmSync(destination, { recursive: true, force: true });
+		materializedOwners.delete(key);
+		try {
+			removeOwnedDirectory(target, targetIdentity);
+		} catch (cleanupError) {
+			throw new Error(`${err instanceof Error ? err.message : String(err)}; the copy could not be safely removed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+		}
 		throw err;
 	}
 }
 
-function materialize(source: string, tree: string, destination: string): PodaPlainDependencyTree {
+const materializedOwners = new Map<string, string>();
+
+function identityOf(info: { dev: number; ino: number; birthtimeMs: number; isDirectory(): boolean }): string {
+	return `${info.dev}:${info.ino}:${Math.trunc(info.birthtimeMs)}:${info.isDirectory() ? "d" : "f"}`;
+}
+
+function samePath(one: string, other: string): boolean {
+	return process.platform === "win32" ? one.toLowerCase() === other.toLowerCase() : one === other;
+}
+
+function linkedAncestor(path: string): string | null {
+	const absolute = resolve(path);
+	const root = parse(absolute).root;
+	let current = root;
+	for (const part of relative(root, absolute).split(sep).filter(Boolean)) {
+		current = join(current, part);
+		try {
+			if (lstatSync(current).isSymbolicLink()) return current;
+		} catch {
+			return null;
+		}
+	}
+	return null;
+}
+
+/** A new folder under a canonicalized parent, with no linked ancestor and not overlapping the source tree. */
+function prepareDestination(destination: string, tree: string, source: string): string {
+	const absolute = resolve(destination);
+	const parent = dirname(absolute);
+	const name = basename(absolute);
+	if (!name || name === "." || name === ".." || absolute === parse(absolute).root) throw new Error(`${destination} is not a new folder destination`);
+	if (linkedAncestor(absolute) !== null) throw new Error(`${destination} has a linked ancestor`);
+	if (existsSync(absolute)) throw new Error(`${destination} already exists`);
+	mkdirSync(parent, { recursive: true });
+	if (linkedAncestor(absolute) !== null) throw new Error(`${destination} has a linked ancestor`);
+	const canonicalParent = realpathSync(parent);
+	if (!statSync(canonicalParent).isDirectory()) throw new Error(`${parent} is not a folder`);
+	const target = join(canonicalParent, name);
+	if (existsSync(target)) throw new Error(`${destination} already exists`);
+	if (inside(tree, target) || inside(target, tree) || inside(source, target) || inside(target, source)) {
+		throw new Error(`${destination} and the source overlap: the copy goes elsewhere`);
+	}
+	mkdirSync(target, { mode: 0o700 });
+	return target;
+}
+
+function removeTreeWithoutLinks(path: string): void {
+	for (const entry of readdirSync(path, { withFileTypes: true })) {
+		const child = join(path, entry.name);
+		const info = lstatSync(child);
+		if (info.isSymbolicLink()) unlinkSync(child);
+		else if (info.isDirectory()) removeTreeWithoutLinks(child);
+		else unlinkSync(child);
+	}
+	rmdirSync(path);
+}
+
+/** Deletes a copy only when it is still the directory this process created: no link is followed and a swapped path is kept. */
+function removeOwnedDirectory(path: string, expectedIdentity: string): void {
+	let present = true;
+	try {
+		lstatSync(path);
+	} catch {
+		present = false;
+	}
+	if (!present) return;
+	if (linkedAncestor(dirname(path)) !== null) throw new Error(`${path} has a linked ancestor`);
+	const info = lstatSync(path);
+	if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(`${path} is no longer a folder`);
+	if (identityOf(info) !== expectedIdentity) throw new Error(`${path} is no longer the copy that was made`);
+	if (!samePath(realpathSync(path), path)) throw new Error(`${path} changed location`);
+	removeTreeWithoutLinks(path);
+}
+
+/** Removes a plain dependency copy made by this process, checking its recorded identity and without following links. */
+export function removePodaPlainDependencyTree(path: string): void {
+	const absolute = resolve(path);
+	const key = absolute.toLowerCase();
+	const expected = materializedOwners.get(key);
+	let present = true;
+	try {
+		lstatSync(absolute);
+	} catch {
+		present = false;
+	}
+	if (!present) {
+		materializedOwners.delete(key);
+		releaseLabCopy(absolute);
+		return;
+	}
+	if (!expected) throw new Error(`refusing to remove a dependency copy without its recorded identity: ${path}`);
+	const canonical = realpathSync(absolute);
+	if (!samePath(canonical, absolute)) throw new Error(`${path} changed location`);
+	removeOwnedDirectory(absolute, expected);
+	materializedOwners.delete(key);
+	releaseLabCopy(absolute);
+}
+
+function materialize(source: string, tree: string, destination: string, sourceIdentity: string): PodaPlainDependencyTree {
 	const top = new Map<string, string>();
 	const placed = new Map<string, string>();
 	const missing = new Set<string>();
@@ -145,21 +267,33 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 		if (!inside(tree, real)) throw new Error(`${what} leads outside the dependency tree, to ${real}`);
 		return real;
 	};
+	const expectedManifests = new Map<string, string | null>();
 	const copy = (real: string, at: string): void => {
 		const to = join(destination, ...at.split("/"));
 		mkdirSync(dirname(to), { recursive: true });
 		// A package's own node_modules is not copied whole: its packages are placed one by one. Without a package.json
 		// there is no list of them, so it is copied as it is.
+		const manifestPath = join(real, "package.json");
 		const whole = readManifest(real, tree) === null;
+		if (existsSync(manifestPath)) {
+			const manifestReal = within(realpathSync(manifestPath), manifestPath);
+			expectedManifests.set(at, readFileSync(manifestReal, "utf8"));
+		} else {
+			expectedManifests.set(at, null);
+		}
 		cpSync(real, to, {
 			recursive: true,
 			dereference: true,
 			filter: (from) => {
+				const info = lstatSync(from);
+				const realFrom = info.isSymbolicLink() ? within(realpathSync(from), from) : from;
+				// Private package-manager or host configuration never travels to a container or sandbox, even through a link with another name.
+				const privateName = PRIVATE_CONFIG_FILES.has(basename(from).toLowerCase()) || PRIVATE_CONFIG_FILES.has(basename(realFrom).toLowerCase());
+				if (privateName) return false;
 				if (basename(from) === ".bin" && basename(dirname(from)) === "node_modules") return false;
 				if (!whole && relative(real, from).split(sep)[0] === "node_modules") return false;
-				const info = lstatSync(from);
 				// A link is followed only inside the tree, and what it leads to is what gets copied.
-				const target = info.isSymbolicLink() ? (within(realpathSync(from), from), statSync(from)) : info;
+				const target = info.isSymbolicLink() ? statSync(realFrom) : info;
 				files += 1;
 				if (!target.isDirectory()) bytes += target.size;
 				// Copied whole, its packages are not read one by one: the package.json of each is still checked.
@@ -169,6 +303,15 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 				return true;
 			},
 		});
+		const expected = expectedManifests.get(at);
+		const copiedManifest = join(to, "package.json");
+		if (expected !== null && expected !== undefined) {
+			if (!existsSync(copiedManifest) || readFileSync(copiedManifest, "utf8") !== expected) {
+				throw new Error(`${at}: the copied package.json does not match the approved source`);
+			}
+		} else if (expected === null && existsSync(copiedManifest)) {
+			throw new Error(`${at}: a package.json appeared in the copy that the approved source did not have`);
+		}
 		placed.set(at, real);
 	};
 	const queue: Placed[] = [];
@@ -253,6 +396,15 @@ function materialize(source: string, tree: string, destination: string): PodaPla
 	}
 	// The sandbox counts the granted folder too.
 	if (verifyNoLinks(destination) + 1 > PODA_PLAIN_TREE_MAX_FILES) throw new Error(`the dependency tree has more than ${PODA_PLAIN_TREE_MAX_FILES} entries`);
+	for (const [at, expected] of expectedManifests) {
+		const copiedManifest = join(destination, ...at.split("/"), "package.json");
+		if (expected !== null) {
+			if (!existsSync(copiedManifest) || readFileSync(copiedManifest, "utf8") !== expected) throw new Error(`${at}: the copied package.json does not match the approved source`);
+		} else if (existsSync(copiedManifest)) {
+			throw new Error(`${at}: a package.json appeared in the copy that the approved source did not have`);
+		}
+	}
+	if (!samePath(realpathSync(source), tree) || identityOf(lstatSync(tree)) !== sourceIdentity) throw new Error(`${source} changed while it was being copied`);
 	const copied = realpathSync(destination);
 	return {
 		path: destination,
